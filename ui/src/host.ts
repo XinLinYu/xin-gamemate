@@ -1,0 +1,66 @@
+export interface HostInfo {
+  version: string;
+  cefVersion: string;
+  trayAvailable: boolean;
+  windowVisible: boolean;
+}
+
+export interface GameEntry {
+  id: string;
+  name: string;
+  source: 'steam' | 'manual';
+  cover: string;
+  imported: boolean;
+}
+
+export interface Preferences {
+  view: 'grid' | 'list';
+  closeAction: 'ask' | 'hide' | 'quit';
+}
+
+type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
+  'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
+  'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set';
+
+declare global {
+  interface Window {
+    gamemateQuery?: (query: {
+      request: string;
+      persistent: boolean;
+      onSuccess: (response: string) => void;
+      onFailure: (code: number, message: string) => void;
+    }) => number;
+    gamemateQueryCancel?: (id: number) => void;
+  }
+}
+
+export function callHost<T = void>(method: HostMethod, params?: Record<string, unknown>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const query = window.gamemateQuery;
+    if (!query) {
+      reject(new Error('尚未连接桌面程序。请从 Xin GameMate 桌面入口打开。'));
+      return;
+    }
+    let id = 0;
+    const timer = method === 'library.pickManual' || method === 'library.open' ? undefined : window.setTimeout(() => {
+      window.gamemateQueryCancel?.(id);
+      reject(new Error('桌面程序暂未响应，请重新连接。'));
+    }, method === 'library.scanSteam' ? 60000 : 10000);
+    id = query({
+      request: JSON.stringify({ version: 1, method, ...(params ? { params } : {}) }),
+      persistent: false,
+      onSuccess(response) {
+        window.clearTimeout(timer);
+        try {
+          resolve(JSON.parse(response) as T);
+        } catch {
+          reject(new Error('桌面程序返回了无法识别的结果，请重新连接。'));
+        }
+      },
+      onFailure(_code, message) {
+        window.clearTimeout(timer);
+        reject(new Error(message));
+      },
+    });
+  });
+}

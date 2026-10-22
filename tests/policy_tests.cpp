@@ -1,0 +1,40 @@
+#include <iostream>
+#include "policy.h"
+
+int main() {
+  int checked = 0;
+  int failed = 0;
+  auto check = [&](bool passed, const char* name) {
+    ++checked;
+    if (!passed) { ++failed; std::cerr << "FAIL: " << name << '\n'; }
+  };
+  using namespace gamemate;
+  check(IsTrustedDocument(kUiUrl), "trusted document");
+  check(IsTrustedDocument(std::string(kUiUrl) + "#main"), "document fragment");
+  for (const char* url : {"https://app.xin-gamemate.invalid.evil/index.html",
+       "https://app.xin-gamemate.invalid@evil.test/index.html", "http://app.xin-gamemate.invalid/index.html",
+       "https://app.xin-gamemate.invalid/other.html", "https://app.xin-gamemate.invalid/index.html?x=1",
+       "file:///index.html", "about:blank", "data:text/html,hello", "https://example.com/"}) {
+    check(!IsTrustedDocument(url), url);
+  }
+  check(AssetPath(kUiUrl) == "index.html", "index resource");
+  check(AssetPath(std::string(kUiOrigin) + "/assets/main-Ab_123.js") == "assets/main-Ab_123.js", "JS asset");
+  check(AssetPath(std::string(kUiOrigin) + "/assets/main.css").has_value(), "CSS asset");
+  check(AssetPath(std::string(kUiOrigin) + "/assets/xingamemate-icon.png").has_value(), "PNG brand asset");
+  check(AssetPath(std::string(kUiOrigin) + "/assets/covers/12345678-1234-1234-1234-123456789abc.jpg").has_value(), "local cover asset");
+  check(IsEntryId("12345678-1234-1234-1234-123456789abc"), "stable game ID");
+  check(!IsEntryId("../../private-file"), "game IDs cannot address paths");
+  check(!IsEntryId("12345678_1234-1234-1234-123456789abc"), "malformed ID rejected");
+  for (const char* path : {"../logs/host.log", "assets/../secret.js", "assets/%2e%2e/secret.js",
+       "assets/%252e%252e/secret.js", "assets/a.js?path=secret", "assets/a.js/secret", "assets//a.js",
+       "assets/a\\b.js", "assets/c:/a.js", "assets/.hidden", "assets/config.json", "index.html/evil",
+       "assets/../private.png", "assets/%2e%2e/private.png"}) {
+    check(!AssetPath(std::string(kUiOrigin) + "/" + path), path);
+  }
+  check(!AssetPath("https://example.com/assets/main.js"), "external resource");
+  check(!AssetPath("https://app.xin-gamemate.invalid.evil/assets/a.js"), "spoofed asset origin");
+  for (const char* method : {"app.info", "window.hide", "window.show", "app.quit", "library.list", "library.scanSteam", "library.pickManual", "library.import", "library.open", "library.remove", "library.get", "settings.get", "settings.set"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"", "shell.exec", "file.read", "window.hide ", "App.Info", "__proto__"}) check(!IsAllowedMethod(method), method);
+  std::cout << checked << " policy checks, " << failed << " failures\n";
+  return failed ? 1 : 0;
+}

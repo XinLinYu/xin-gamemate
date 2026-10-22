@@ -1,0 +1,36 @@
+.deps/
+out/
+ui/node_modules/
+ui/dist/
+ui/*.tsbuildinfo
+cmake-build-*/
+.idea/
+.vs/
+CMakeUserPresets.json
+
+# Local design drafts, prompts, and verification notes.
+docs/design/
+docs/local/
+
+# Runtime data and temporary files.
+*.log
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.tmp
+
+# Local credentials and signing material.
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Operating-system metadata.
+.DS_Store
+Thumbs.db
+Desktop.ini
