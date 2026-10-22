@@ -3,6 +3,7 @@ export interface HostInfo {
   cefVersion: string;
   trayAvailable: boolean;
   windowVisible: boolean;
+  maximized: boolean;
 }
 
 export interface GameEntry {
@@ -19,6 +20,7 @@ export interface Preferences {
 }
 
 type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
+  'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
   'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
   'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set';
 

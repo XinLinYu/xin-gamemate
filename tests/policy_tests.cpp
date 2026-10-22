@@ -33,8 +33,10 @@ int main() {
   }
   check(!AssetPath("https://example.com/assets/main.js"), "external resource");
   check(!AssetPath("https://app.xin-gamemate.invalid.evil/assets/a.js"), "spoofed asset origin");
-  for (const char* method : {"app.info", "window.hide", "window.show", "app.quit", "library.list", "library.scanSteam", "library.pickManual", "library.import", "library.open", "library.remove", "library.get", "settings.get", "settings.set"}) check(IsAllowedMethod(method), method);
-  for (const char* method : {"", "shell.exec", "file.read", "window.hide ", "App.Info", "__proto__"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"app.info", "window.hide", "window.show", "window.minimize", "window.toggleMaximize", "window.close", "window.resolveClose", "app.quit", "library.list", "library.scanSteam", "library.pickManual", "library.import", "library.open", "library.remove", "library.get", "settings.get", "settings.set"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"", "shell.exec", "file.read", "window.hide ", "window.close ", "Window.Minimize", "window.setBounds", "App.Info", "__proto__"}) check(!IsAllowedMethod(method), method);
+  for (const char* action : {"cancel", "hide", "quit"}) check(IsCloseResponseAction(action), action);
+  for (const char* action : {"", "ask", "exit", "QUIT", "quit "}) check(!IsCloseResponseAction(action), action);
   std::cout << checked << " policy checks, " << failed << " failures\n";
   return failed ? 1 : 0;
 }

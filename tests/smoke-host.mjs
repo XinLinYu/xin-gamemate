@@ -13,11 +13,11 @@ function check(name, condition) { assert.ok(condition, name); checks.push(name);
 await mkdir(output, { recursive: true });
 
 let targets;
-for (let attempt = 0; attempt < 50; attempt++) {
+for (let attempt = 0; attempt < 150; attempt++) {
   try {
     targets = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
     if (targets.some(target => target.type === 'page')) break;
-  } catch { /* Startup has a bounded 10-second readiness window. */ }
+  } catch { /* Allow a bounded cold start for the real CEF process. */ }
   await new Promise(resolve => setTimeout(resolve, 200));
 }
 const target = targets?.find(item => item.type === 'page' && item.url.startsWith('https://app.xin-gamemate.invalid/'));
@@ -71,37 +71,101 @@ async function waitFor(expression) {
   }
   return false;
 }
+async function press(key, code, keyCode) {
+  for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode });
+}
+async function searchFor(text) {
+  await click('input[aria-label="搜索游戏"]');
+  await evaluate(`document.querySelector('input[aria-label="搜索游戏"]').select()`);
+  await press('Backspace', 'Backspace', 8);
+  if (text) await send('Input.insertText', { text });
+}
 let companionSocket;
 
 try {
   await send('Runtime.enable');
   await send('Page.enable');
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 200; attempt++) {
     if (await evaluate(`document.querySelector('.app-shell')?.dataset.hostState === 'ready'`)) break;
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   check('React connects the real library host', await evaluate(`document.querySelector('.app-shell')?.dataset.hostState === 'ready'`));
+  await call('window.show');
   check('app brand logo loads through the protected asset handler', await evaluate(`document.querySelector('.brand-icon').decode().then(() => document.querySelector('.brand-icon').naturalWidth === 1254)`));
   check('favicon uses the same approved icon', await evaluate(`(async () => { const icon = new Image(); icon.src = document.querySelector('link[rel="icon"]').href; await icon.decode(); return icon.naturalWidth === 1254 && icon.src === document.querySelector('.brand-icon').src; })()`));
   const info = (await call('app.info')).data;
-  check('versioned bridge returns host information', info.version === '0.1.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
-  check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,trayAvailable,version,windowVisible');
+  check('versioned bridge returns host information', info.version === '0.1.2-alpha' && info.cefVersion.startsWith('152.0.14+'));
+  check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,maximized,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));
+  check('integrated window controls and brand name are present', await evaluate(`document.querySelectorAll('.window-controls button').length === 3 && document.querySelector('.brand-name').textContent === 'Xin GameMate' && getComputedStyle(document.querySelector('.window-drag-region')).webkitAppRegion === 'drag'`));
+  check('brand icon and title use the enlarged bold styling without overlapping the collapse button', await evaluate(`(() => { const icon = document.querySelector('.brand-icon'); const name = document.querySelector('.brand-name'); const button = document.querySelector('.collapse-button'); return icon.width === 32 && parseFloat(getComputedStyle(name).fontSize) === 15 && Number(getComputedStyle(name).fontWeight) >= 700 && name.getBoundingClientRect().right < button.getBoundingClientRect().left; })()`));
+  await click('button[aria-label="最大化"]');
+  check('maximize control changes the real native window and updates its label', await waitFor(`document.querySelector('button[aria-label="还原窗口"]') !== null`) && (await call('app.info')).data.maximized);
+  await click('button[aria-label="还原窗口"]');
+  check('restore returns the native window to its normal state', await waitFor(`document.querySelector('button[aria-label="最大化"]') !== null`) && !(await call('app.info')).data.maximized);
   check('source filters align with the left content edge', await evaluate(`(() => { const main = document.querySelector('.main-content'); return Math.abs(document.querySelector('.source-filters').getBoundingClientRect().left - main.getBoundingClientRect().left - parseFloat(getComputedStyle(main).paddingLeft)) < 1; })()`));
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  await evaluate(`(() => { const shell = document.querySelector('.app-shell'); const record = event => { if (event.target === shell && event.propertyName === 'grid-template-columns') { window.__sidebarMotion = { easing: getComputedStyle(shell).transitionTimingFunction, duration: getComputedStyle(shell).transitionDuration }; shell.removeEventListener('transitionrun', record); } }; shell.addEventListener('transitionrun', record); })()`);
+  await click('button[aria-label="收起侧栏"]');
+  check('sidebar runs the requested Bezier transition even under reduced motion', await waitFor(`window.__sidebarMotion?.easing === 'cubic-bezier(0.22, 1, 0.36, 1)' && window.__sidebarMotion?.duration === '0.18s'`));
+  check('sidebar finishes at the compact width', await waitFor(`parseFloat(getComputedStyle(document.querySelector('.app-shell')).gridTemplateColumns) === 64`));
+  await click('button[aria-label="展开侧栏"]');
+  check('sidebar expands back without changing navigation', await waitFor(`parseFloat(getComputedStyle(document.querySelector('.app-shell')).gridTemplateColumns) === 216 && document.querySelector('button[title="游戏库"]').getAttribute('aria-current') === 'page'`));
+  await evaluate(`(() => { delete window.__sidebarMotion; const record = event => { if (event.animationName === 'content-enter') { window.__libraryMotion = true; document.removeEventListener('animationstart', record); } }; document.addEventListener('animationstart', record); })()`);
+  await evaluate(`window.__resultOrigin = { x: document.querySelector('.library-results').getBoundingClientRect().x, y: document.querySelector('.library-results').getBoundingClientRect().y }; window.__resultPositions = []; window.__snapshotFrames = []; window.__measureResults = true; const sample = () => { const rect = document.querySelector('.library-results').getBoundingClientRect(); window.__resultPositions.push({x:rect.x,y:rect.y}); const style = getComputedStyle(document.documentElement, '::view-transition-new(library-results)'); if (style.animationName === 'content-enter') window.__snapshotFrames.push({transform:style.transform,groupAnimation:getComputedStyle(document.documentElement, '::view-transition-group(library-results)').animationName}); if (window.__measureResults) requestAnimationFrame(sample); }; requestAnimationFrame(sample);`);
   await click('button[aria-label="紧凑列表"]');
+  check('view switching animates the actual result snapshot', await waitFor(`window.__libraryMotion === true`));
+  await evaluate(`delete window.__libraryMotion`);
   check('list view switches and persists through host storage', await waitFor(`document.querySelector('button[aria-label="紧凑列表"]').getAttribute('aria-pressed') === 'true'`));
   check('host remembers the selected list view', (await call('settings.get')).data.view === 'list');
   await click('button[aria-label="封面网格"]');
   check('grid view switches back', await waitFor(`document.querySelector('button[aria-label="封面网格"]').getAttribute('aria-pressed') === 'true'`));
+  await click('.source-filters button:nth-child(2)');
+  await click('.source-filters button:first-child');
+  await evaluate(`new Promise(resolve => setTimeout(() => { window.__measureResults = false; resolve(); }, 220))`);
+  check('view and source changes keep the results anchored without snapshot displacement', await evaluate(`window.__resultPositions.length > 2 && window.__resultPositions.every(point => Math.abs(point.x - window.__resultOrigin.x) < 1 && Math.abs(point.y - window.__resultOrigin.y) < 1) && window.__snapshotFrames.length > 0 && window.__snapshotFrames.every(frame => frame.transform === 'none' && frame.groupAnimation === 'none') && getComputedStyle(document.querySelector('.main-content')).scrollbarGutter === 'stable'`));
+  await send('Emulation.setEmulatedMedia', { features: [] });
   await click('button[title="设置"]');
   check('fixed settings entry opens actual preferences with the current version', await evaluate(`!!document.querySelector('#close-action') && !!document.querySelector('#library-view') && document.querySelector('.about-group p')?.textContent === ${JSON.stringify('版本 v' + info.version)}`));
+  check('redundant tray action row is removed while close preferences remain', await evaluate(`document.querySelectorAll('.setting-row').length === 2 && !document.querySelector('.settings-page').textContent.includes('隐藏主界面') && !!document.querySelector('#close-action option[value="hide"]')`));
+  check('settings use themed in-page select pickers', await evaluate(`CSS.supports('appearance', 'base-select') && [...document.querySelectorAll('select')].every(select => getComputedStyle(select).appearance === 'base-select' && getComputedStyle(select, '::picker(select)').borderRadius === '9px')`));
+  await click('#library-view');
+  check('themed options open with a selected state', await evaluate(`document.querySelector('#library-view').matches(':open') && document.querySelector('#library-view option:checked').value === 'grid'`));
+  await evaluate(`new Promise(resolve => setTimeout(resolve, 220))`);
+  await writeFile(path.join(output, 'settings-picker.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await press('ArrowDown', 'ArrowDown', 40);
+  await press('Enter', 'Enter', 13);
+  check('keyboard selection in the styled picker persists through the host', await waitFor(`document.querySelector('#library-view').value === 'list'`) && (await call('settings.get')).data.view === 'list');
+  await click('#library-view'); await press('ArrowUp', 'ArrowUp', 38); await press('Enter', 'Enter', 13);
+  check('styled picker can return to the grid selection', await waitFor(`document.querySelector('#library-view').value === 'grid'`));
   await click('button[title="游戏库"]');
   await click('.library-actions .primary-button');
   check('add-game dialog offers Steam and manual imports', await evaluate(`document.querySelector('dialog').open && document.querySelectorAll('.import-choice').length === 2`));
+  check('modal entry animates with the requested timing', await evaluate(`getComputedStyle(document.querySelector('dialog')).animationName === 'modal-enter' && getComputedStyle(document.querySelector('dialog')).animationDuration === '0.18s' && getComputedStyle(document.querySelector('.window-drag-region')).webkitAppRegion === 'no-drag'`));
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+  check('modal remains mounted for its exit transition', await evaluate(`document.querySelector('dialog')?.dataset.closing === 'true' && getComputedStyle(document.querySelector('dialog')).animationName === 'modal-leave'`));
   check('Escape closes the modal and restores focus', await waitFor(`!document.querySelector('dialog') && document.activeElement.textContent.includes('添加游戏')`));
+
+  await evaluate(`(() => {
+    window.__steamMeasurements = [];
+    window.__steamObserver = new MutationObserver(() => {
+      const dialog = document.querySelector('.steam-modal');
+      if (!dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      window.__steamMeasurements.push({width:dialog.offsetWidth,height:dialog.offsetHeight,scanning:dialog.querySelector('.steam-stage')?.getAttribute('aria-busy') === 'true'});
+    });
+    window.__steamObserver.observe(document.body, {subtree:true,childList:true,attributes:true});
+  })()`);
+  await click('.library-actions .primary-button');
+  await click('.import-choice:first-child');
+  check('real Steam scan completes in its import dialog', await waitFor(`document.querySelector('.steam-stage')?.getAttribute('aria-busy') === 'false'`));
+  check('real Steam scanning and results keep the approved dialog dimensions', await evaluate(`window.__steamMeasurements.length > 0 && window.__steamMeasurements.some(rect => rect.scanning) && window.__steamMeasurements.every(rect => rect.width === 480 && rect.height === 380)`));
+  await writeFile(path.join(output, 'steam-results.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await evaluate(`window.__steamObserver.disconnect(); delete window.__steamObserver; delete window.__steamMeasurements;`);
+  await click('dialog .modal-footer .secondary-button');
+  check('Steam return closes the dialog to the main library after its transition', await waitFor(`!document.querySelector('dialog') && document.querySelector('h1').textContent === '游戏库'`));
 
   for (const [name, request, persistent, code] of [
     ['malformed JSON', '{', false, 400],
@@ -112,6 +176,9 @@ try {
     ['arbitrary launch path', JSON.stringify({ version: 1, method: 'library.open', params: { id: '../../private' } }), false, 400],
     ['unapproved import candidate', JSON.stringify({ version: 1, method: 'library.import', params: { ids: ['00000000-0000-0000-0000-000000000000'] } }), false, 500],
     ['persistent query', JSON.stringify({ version: 1, method: 'app.info' }), true, 403],
+    ['invalid close decision', JSON.stringify({ version: 1, method: 'window.resolveClose', params: { action: 'execute', remember: false } }), false, 400],
+    ['invalid close remember type', JSON.stringify({ version: 1, method: 'window.resolveClose', params: { action: 'cancel', remember: 'yes' } }), false, 400],
+    ['close decision without a pending prompt', JSON.stringify({ version: 1, method: 'window.resolveClose', params: { action: 'quit', remember: false } }), false, 409],
   ]) {
     const result = await query(request, persistent);
     check(`bridge rejects ${name}`, !result.ok && result.code === code);
@@ -136,9 +203,31 @@ try {
     await click('.empty-state .secondary-button');
     check('clear search restores library entries', await waitFor(`document.querySelectorAll('.game-card').length === ${entries.length}`));
     await click('.source-filters button:nth-child(2)');
-    check('Steam filter contains only Steam entries', await evaluate(`Array.from(document.querySelectorAll('.game-source')).every(label => label.textContent === 'Steam') && document.querySelectorAll('.game-card').length === ${entries.filter(entry => entry.source === 'steam').length}`));
+    check('Steam filter contains only Steam entries', await waitFor(`Array.from(document.querySelectorAll('.game-source')).every(label => label.textContent === 'Steam') && document.querySelectorAll('.game-card').length === ${entries.filter(entry => entry.source === 'steam').length}`));
+    await searchFor('法环');
+    check('search suggestions match the actual current-source library entries', await waitFor(`document.querySelectorAll('[role="option"]').length === 1 && document.querySelector('[role="option"] span').textContent === '艾尔登法环' && document.querySelectorAll('.game-card').length === 1`));
+    await writeFile(path.join(output, 'search-suggestions.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    const libraryTargets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).length;
+    await press('ArrowDown', 'ArrowDown', 40);
+    check('keyboard suggestion selection keeps input focus and identifies the active option', await evaluate(`document.activeElement.getAttribute('role') === 'combobox' && document.activeElement.getAttribute('aria-activedescendant') === document.querySelector('[role="option"][aria-selected="true"]').id`));
+    await press('Enter', 'Enter', 13);
+    check('confirming a suggestion fills its name, filters and closes the popup without launching', await waitFor(`document.querySelector('input[role="combobox"]').value === '艾尔登法环' && !document.querySelector('[role="listbox"]') && document.querySelectorAll('.game-card').length === 1 && document.querySelector('button[aria-label="封面网格"]').getAttribute('aria-pressed') === 'true'`));
+    check('search confirmation creates no companion', (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).length === libraryTargets);
+    await searchFor('本机');
+    check('suggestions respect the current Steam filter', await waitFor(`!document.querySelector('[role="option"]') && document.querySelector('.search-suggestions')?.textContent.includes('没有匹配的游戏')`));
+    await press('Escape', 'Escape', 27);
+    check('Escape hides suggestions without clearing the typed query', await evaluate(`!document.querySelector('.search-suggestions') && document.querySelector('input[role="combobox"]').value === '本机'`));
     await click('.source-filters button:first-child');
+    await searchFor('本机');
+    check('all-source suggestions include matching manual entries', await waitFor(`document.querySelector('[role="option"] span')?.textContent === ${JSON.stringify(probe.name)}`));
+    await click('[role="option"]');
+    check('mouse suggestion confirmation keeps focus and uses the same filter behavior', await waitFor(`document.activeElement.getAttribute('role') === 'combobox' && !document.querySelector('.search-suggestions') && document.querySelector('input[role="combobox"]').value === ${JSON.stringify(probe.name)}`));
+    await searchFor('');
+    check('clearing search restores all real library entries', await waitFor(`document.querySelectorAll('.game-card').length === ${entries.length}`));
+    await evaluate(`window.__feedbackOrigin = { top: document.querySelector('.library-results').getBoundingClientRect().top, scroll: document.querySelector('.main-content').scrollTop };`);
     await click('button[aria-label=' + JSON.stringify('打开游戏：' + probe.name) + ']');
+    check('successful action uses a floating Toast without shifting the page', await waitFor(`document.querySelector('.toast-success')?.matches(':popover-open') && document.querySelector('.library-results').getBoundingClientRect().top === window.__feedbackOrigin.top && document.querySelector('.main-content').scrollTop === window.__feedbackOrigin.scroll`));
+    check('success Toast has the reference style and a three-second countdown', await waitFor(`(() => { const toast = document.querySelector('.toast-success'); const progress = toast?.querySelector('.toast-countdown > div'); return toast && getComputedStyle(toast).position === 'fixed' && getComputedStyle(toast).borderRadius === '15px' && progress?.getAnimations().some(animation => animation.effect.getTiming().duration === 3000); })()`));
     let companionTarget;
     for (let attempt = 0; attempt < 60; attempt++) {
       const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -176,13 +265,23 @@ try {
     check('main window remains responsive after companion hide', (await call('app.info')).ok);
     check('companion keeps its native window hidden', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'app.info'}),persistent:false,onSuccess:r=>resolve(!JSON.parse(r).windowVisible),onFailure:()=>resolve(false)}))`));
     const missing = entries.find(entry => entry.name === '失效入口验证');
+    await evaluate(`window.__feedbackOrigin = { top: document.querySelector('.library-results').getBoundingClientRect().top, scroll: document.querySelector('.main-content').scrollTop };`);
     await click('button[aria-label=' + JSON.stringify('打开游戏：' + missing.name) + ']');
     check('failed game launch reports its actual missing entry', await waitFor(`document.querySelector('[role="alert"]')?.textContent.includes('游戏入口已不存在')`));
+    check('error Toast is in the top layer without shifting content or stealing focus', await evaluate(`document.querySelector('.toast-error').matches(':popover-open') && document.querySelector('.library-results').getBoundingClientRect().top === window.__feedbackOrigin.top && document.querySelector('.main-content').scrollTop === window.__feedbackOrigin.scroll && !document.querySelector('.toast-error').contains(document.activeElement)`));
+    await evaluate(`new Promise(resolve => setTimeout(resolve, 400))`);
+    await evaluate(`document.querySelector('.toast-error button').focus()`);
+    check('keyboard focus pauses the Toast countdown', await waitFor(`document.querySelector('.toast-error')?.dataset.paused === 'true' && document.querySelector('.toast-error .toast-countdown > div').getAnimations()[0]?.playState === 'paused'`));
+    await writeFile(path.join(output, 'error-toast.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    await evaluate(`document.querySelector('input[aria-label="搜索游戏"]').focus()`);
+    check('leaving the Toast resumes its remaining countdown', await waitFor(`document.querySelector('.toast-error')?.dataset.paused === 'false' && document.querySelector('.toast-error .toast-countdown > div').getAnimations()[0]?.playState === 'running'`));
     check('failed launch does not show an unrelated companion', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'app.info'}),persistent:false,onSuccess:r=>resolve(!JSON.parse(r).windowVisible),onFailure:()=>resolve(false)}))`));
     await click('button[aria-label="关闭错误提示"]');
+    check('manual Toast dismissal plays an exit before removal', await evaluate(`document.querySelector('.toast-error')?.dataset.closing === 'true'`) && await waitFor(`!document.querySelector('.toast-error')`));
     await click('button[aria-label=' + JSON.stringify('移除游戏：' + probe.name) + ']');
     check('game removal asks for confirmation', await evaluate(`document.querySelector('dialog')?.textContent.includes('游戏安装文件会保留')`));
     await click('dialog .secondary-button');
+    check('cancel removal finishes its exit transition', await waitFor(`!document.querySelector('dialog')`));
     check('cancel removal preserves the library', (await call('library.list')).data.length === entries.length);
     await click('button[aria-label=' + JSON.stringify('移除游戏：' + probe.name) + ']');
     await click('dialog .danger-button');
@@ -199,18 +298,37 @@ try {
   check('native window is hidden', !(await call('app.info')).data.windowVisible);
   check('restore command succeeds', (await call('window.show')).ok);
   check('native window is visible again', (await call('app.info')).data.windowVisible);
+  await query(JSON.stringify({ version: 1, method: 'settings.set', params: { key: 'closeAction', value: 'ask' } }));
+  await click('button[aria-label="关闭窗口"]');
+  check('native close request opens the animated in-app prompt', await waitFor(`document.querySelector('dialog')?.textContent.includes('记住选择')`));
+  await evaluate(`new Promise(resolve => setTimeout(resolve, 220))`);
+  await writeFile(path.join(output, 'close-prompt.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await click('.remember-close input');
+  await click('.close-footer > .secondary-button');
+  check('cancel close leaves the window and remembered policy unchanged', await waitFor(`!document.querySelector('dialog')`) && (await call('app.info')).data.windowVisible && (await call('settings.get')).data.closeAction === 'ask');
+  await click('button[aria-label="关闭窗口"]');
+  await click('.remember-close input');
+  await click('.close-footer .primary-button');
+  check('remembered hide finishes the animation before hiding the native window', await waitFor(`!document.querySelector('dialog')`) && !(await call('app.info')).data.windowVisible && (await call('settings.get')).data.closeAction === 'hide');
+  await call('window.show');
+  await call('window.close');
+  check('subsequent close honors the saved tray action without prompting', await waitFor(`document.querySelector('dialog') === null`) && !(await call('app.info')).data.windowVisible);
+  await call('window.show');
+  await query(JSON.stringify({ version: 1, method: 'settings.set', params: { key: 'closeAction', value: 'ask' } }));
+  await click('button[aria-label="关闭窗口"]');
   const closed = new Promise(resolve => socket.addEventListener('close', resolve, { once: true }));
   const companionClosed = companionSocket ? new Promise(resolve => companionSocket.addEventListener('close', resolve, { once: true })) : Promise.resolve();
-  await Promise.race([call('app.quit'), closed]);
+  await click('.close-footer > div .secondary-button');
   let closeTimer;
   try {
     await Promise.race([Promise.all([closed, companionClosed]), new Promise((_resolve, reject) => {
-      closeTimer = setTimeout(() => reject(new Error('Host browser did not close after app.quit')), 7000);
+      closeTimer = setTimeout(() => reject(new Error('Host browser did not close after the exit confirmation')), 7000);
     })]);
   } finally { clearTimeout(closeTimer); }
-  check('quit command completes the CEF browser close', true);
+  check('in-app exit confirmation completes the CEF browser close', true);
   if (companionSocket) check('app quit closes both main and companion browsers', companionSocket.readyState === WebSocket.CLOSED);
-  const result = { verifiedAt: new Date().toISOString(), fixtureGames: !!probeId, info, checks, screenshots: ['ui-1120.png', 'ui-640.png', 'ui-390.png'], shutdown: 'Real CEF target(s) closed through app.quit; process exit is checked by the launcher.' };
+  check('interaction checks leave no uncaught JavaScript errors', exceptions.length === 0);
+  const result = { verifiedAt: new Date().toISOString(), fixtureGames: !!probeId, info, checks, screenshots: ['ui-1120.png', 'ui-640.png', 'ui-390.png', 'steam-results.png', 'settings-picker.png', 'close-prompt.png', ...(probeId ? ['search-suggestions.png', 'error-toast.png'] : [])], shutdown: 'Real CEF target(s) closed through the animated close confirmation; process exit is checked by the launcher.' };
   await writeFile(path.join(output, 'host-smoke.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result, null, 2));
 } catch (error) {
@@ -223,6 +341,10 @@ try {
   } catch { /* Preserve the original integration failure. */ }
   throw error;
 } finally {
+  if (socket.readyState === WebSocket.OPEN) {
+    try { await Promise.race([call('app.quit'), new Promise(resolve => socket.addEventListener('close', resolve, { once: true }))]); }
+    catch { /* Preserve test failures while still attempting the normal host exit. */ }
+  }
   socket.close();
   companionSocket?.close();
   for (const operation of pending.values()) clearTimeout(operation.timer);

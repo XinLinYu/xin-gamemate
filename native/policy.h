@@ -7,7 +7,7 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "0.1.0-alpha";
+inline constexpr char kVersion[] = "0.1.2-alpha";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));
@@ -35,10 +35,15 @@ inline std::optional<std::string> AssetPath(std::string_view url) {
 
 inline bool IsAllowedMethod(std::string_view method) {
   return method == "app.info" || method == "window.hide" ||
-         method == "window.show" || method == "app.quit" || method == "library.list" ||
+         method == "window.show" || method == "window.minimize" || method == "window.toggleMaximize" ||
+         method == "window.close" || method == "window.resolveClose" || method == "app.quit" || method == "library.list" ||
          method == "library.scanSteam" || method == "library.pickManual" || method == "library.import" ||
          method == "library.open" || method == "library.remove" || method == "library.get" ||
          method == "settings.get" || method == "settings.set";
+}
+
+inline bool IsCloseResponseAction(std::string_view action) {
+  return action == "cancel" || action == "hide" || action == "quit";
 }
 
 inline bool IsEntryId(std::string_view id) {

@@ -85,11 +85,13 @@ std::string EntriesJson(const std::vector<GameEntry>& entries) {
 
 bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> request) {
   const bool id_method = method == "library.open" || method == "library.remove" || method == "library.get";
-  if (!(id_method || method == "library.import" || method == "settings.set")) return request->GetSize() == 2;
+  if (!(id_method || method == "library.import" || method == "settings.set" || method == "window.resolveClose")) return request->GetSize() == 2;
   if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
   const auto params = request->GetDictionary("params");
   if (id_method) return params->GetSize() == 1 && params->GetType("id") == VTYPE_STRING && IsEntryId(params->GetString("id").ToString());
   if (method == "settings.set") return params->GetSize() == 2 && params->GetType("key") == VTYPE_STRING && params->GetType("value") == VTYPE_STRING;
+  if (method == "window.resolveClose") return params->GetSize() == 2 && params->GetType("action") == VTYPE_STRING &&
+      params->GetType("remember") == VTYPE_BOOL && IsCloseResponseAction(params->GetString("action").ToString());
   if (params->GetType("ids") != VTYPE_LIST || params->GetSize() < 1 || params->GetSize() > 2) return false;
   if (params->GetSize() == 2 && (params->GetType("name") != VTYPE_STRING || params->GetString("name").ToString().size() > 480)) return false;
   const auto ids = params->GetList("ids");
@@ -106,6 +108,7 @@ class ShellClient final : public CefClient,
                           public CefDownloadHandler,
                           public CefContextMenuHandler,
                           public CefPermissionHandler,
+                          public CefDragHandler,
                           public CefMessageRouterBrowserSide::Handler {
  public:
   ShellClient(HostWindow& owner, ShellApp& app, std::shared_ptr<GameLibrary> library)
@@ -118,6 +121,13 @@ class ShellClient final : public CefClient,
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  CefRefPtr<CefDragHandler> GetDragHandler() override { return this; }
+  void OnDraggableRegionsChanged(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                                 const std::vector<CefDraggableRegion>& regions) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (browser->GetIdentifier() == browser_id_ && frame->IsMain() &&
+        IsTrustedDocument(frame->GetURL().ToString()) && !owner_.exiting()) owner_.SetDraggableRegions(regions);
+  }
   void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefContextMenuParams>,
                             CefRefPtr<CefMenuModel> model) override { model->Clear(); }
 
@@ -220,15 +230,31 @@ class ShellClient final : public CefClient,
       result->SetString("cefVersion", CEF_VERSION);
       result->SetBool("trayAvailable", owner_.tray_available());
       result->SetBool("windowVisible", IsWindowVisible(owner_.handle()) != FALSE);
+      result->SetBool("maximized", owner_.maximized());
       auto output = CefValue::Create();
       output->SetDictionary(result);
       callback->Success(CefWriteJSON(output, JSON_WRITER_DEFAULT));
     } else if (method == "window.hide") {
-      if (!owner_.Hide()) callback->Failure(409, "托盘暂不可用，窗口保持可见。请通过标题栏退出。");
+      if (!owner_.Hide()) callback->Failure(409, "托盘暂不可用，窗口保持可见。请通过关闭按钮退出。");
       else callback->Success("{}");
     } else if (method == "window.show") {
       owner_.Show();
       callback->Success("{}");
+    } else if (method == "window.minimize") {
+      owner_.Minimize();
+      callback->Success("{}");
+    } else if (method == "window.toggleMaximize") {
+      owner_.ToggleMaximize();
+      callback->Success("{}");
+    } else if (method == "window.close") {
+      callback->Success("{}");
+      PostMessageW(owner_.handle(), WM_CLOSE, 0, 0);
+    } else if (method == "window.resolveClose") {
+      const auto params = dictionary->GetDictionary("params");
+      try {
+        owner_.ResolveClose(params->GetString("action").ToString(), params->GetBool("remember"));
+        callback->Success("{}");
+      } catch (const std::logic_error& reason) { callback->Failure(409, reason.what()); }
     } else if (method == "app.quit") {
       callback->Success("{}");
       PostMessageW(owner_.handle(), WM_APP + 2, 0, 0);
