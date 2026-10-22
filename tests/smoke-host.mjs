@@ -84,7 +84,7 @@ try {
   check('app brand logo loads through the protected asset handler', await evaluate(`document.querySelector('.brand-icon').decode().then(() => document.querySelector('.brand-icon').naturalWidth === 1254)`));
   check('favicon uses the same approved icon', await evaluate(`(async () => { const icon = new Image(); icon.src = document.querySelector('link[rel="icon"]').href; await icon.decode(); return icon.naturalWidth === 1254 && icon.src === document.querySelector('.brand-icon').src; })()`));
   const info = (await call('app.info')).data;
-  check('versioned bridge returns host information', info.version === '0.1.0' && info.cefVersion.startsWith('152.0.14+'));
+  check('versioned bridge returns host information', info.version === '0.1.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
   check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));
@@ -95,7 +95,7 @@ try {
   await click('button[aria-label="封面网格"]');
   check('grid view switches back', await waitFor(`document.querySelector('button[aria-label="封面网格"]').getAttribute('aria-pressed') === 'true'`));
   await click('button[title="设置"]');
-  check('fixed settings entry opens actual preferences', await evaluate(`!!document.querySelector('#close-action') && !!document.querySelector('#library-view')`));
+  check('fixed settings entry opens actual preferences with the current version', await evaluate(`!!document.querySelector('#close-action') && !!document.querySelector('#library-view') && document.querySelector('.about-group p')?.textContent === ${JSON.stringify('版本 v' + info.version)}`));
   await click('button[title="游戏库"]');
   await click('.library-actions .primary-button');
   check('add-game dialog offers Steam and manual imports', await evaluate(`document.querySelector('dialog').open && document.querySelectorAll('.import-choice').length === 2`));

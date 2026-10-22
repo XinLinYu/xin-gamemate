@@ -137,7 +137,7 @@ function LibraryApp() {
       </> : <div className="settings-page">
         <section className="settings-group"><h2>游戏库</h2><div className="setting-row"><div><label htmlFor="library-view">显示方式</label><p>记住你选择的视图。</p></div><select id="library-view" value={preferences.view} disabled={!ready || saving} onChange={event => { void savePreference('view', event.target.value as Preferences['view']); }}><option value="grid">封面网格</option><option value="list">紧凑列表</option></select></div></section>
         <section className="settings-group"><h2>窗口</h2><div className="setting-row"><div><label htmlFor="close-action">关闭主界面时</label><p>可随时恢复为每次询问。</p></div><select id="close-action" value={preferences.closeAction} disabled={!ready || saving} onChange={event => { void savePreference('closeAction', event.target.value as Preferences['closeAction']); }}><option value="ask">每次询问</option><option value="hide" disabled={!info?.trayAvailable}>隐藏到托盘</option><option value="quit">彻底退出</option></select></div><div className="setting-row"><span>系统托盘</span><button className="secondary-button" disabled={!info?.trayAvailable || loading} onClick={() => { void callHost('window.hide').catch(reason => setError(errorText(reason))); }}><ArrowDownToLine size={16} />隐藏主界面</button></div></section>
-        <section className="settings-group about-group"><img src={appLogo} width={36} height={36} alt="" /><div><h2>Xin GameMate</h2><p>{info ? '版本 ' + info.version : '尚未连接桌面程序'}</p></div></section>
+        <section className="settings-group about-group"><img src={appLogo} width={36} height={36} alt="" /><div><h2>Xin GameMate</h2><p>{info ? '版本 v' + info.version : '尚未连接桌面程序'}</p></div></section>
       </div>}
     </main>
 
