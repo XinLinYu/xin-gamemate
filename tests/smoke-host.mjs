@@ -57,9 +57,11 @@ function query(request, persistent = false) {
 const call = method => query(JSON.stringify({ version: 1, method }));
 let currentAction;
 async function click(selector) {
-  const point = await evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) throw Error('Missing test control'); const rect = element.getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; })()`);
-  currentAction = { selector, point };
+  const measure = () => evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) throw Error('Missing test control'); const rect = element.getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; })()`);
+  let point = await measure();
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+  point = await measure(); currentAction = { selector, point };
   await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
   await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
@@ -94,7 +96,7 @@ try {
   check('app brand logo loads through the protected asset handler', await evaluate(`document.querySelector('.brand-icon').decode().then(() => document.querySelector('.brand-icon').naturalWidth === 1254)`));
   check('favicon uses the same approved icon', await evaluate(`(async () => { const icon = new Image(); icon.src = document.querySelector('link[rel="icon"]').href; await icon.decode(); return icon.naturalWidth === 1254 && icon.src === document.querySelector('.brand-icon').src; })()`));
   const info = (await call('app.info')).data;
-  check('versioned bridge returns host information', info.version === '0.1.2-alpha' && info.cefVersion.startsWith('152.0.14+'));
+  check('versioned bridge returns host information', info.version === '0.3.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
   check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,maximized,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));
@@ -196,6 +198,22 @@ try {
     const entries = (await call('library.list')).data;
     const probe = entries.find(entry => entry.id === probeId);
     check('test fixture game comes from the real host database', !!probe);
+    check('imported entries remain pending compatibility verification', entries.every(entry => entry.compatibility === 'unverified'));
+    check('library listing does not expose launch paths', entries.every(entry => !('launchEntry' in entry)));
+    await click('button[aria-label=' + JSON.stringify('查看详情：' + probe.name) + ']');
+    check('game title opens its details through the real host', await waitFor(`!!document.querySelector('.game-details-modal .launch-entry')`));
+    const detail = await query(JSON.stringify({ version: 1, method: 'library.get', params: { id: probeId } }));
+    check('details use the saved launch entry and source', detail.ok && detail.data.source === probe.source && await evaluate(`document.querySelector('.launch-entry').textContent === ${JSON.stringify(detail.data.launchEntry)}`));
+    check('details separate unsent requests from unconfirmed running state', await evaluate(`document.querySelector('.launch-status').textContent.includes('本次尚未发送') && document.querySelector('.launch-status').textContent.includes('尚未确认') && !document.querySelector('.launch-status').textContent.includes('正在运行')`));
+    check('pending compatibility includes its conditions without claiming support', await evaluate(`document.querySelector('.compatibility-details').textContent.includes('待验证') && document.querySelector('.compatibility-details').textContent.includes('保护状态')`));
+    for (const [width, height] of [[1120, 760], [390, 720]]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      check(`details fit the viewport at ${width}x${height}`, await evaluate(`(() => { const dialog = document.querySelector('.game-details-modal'); const rect = dialog.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight && dialog.scrollWidth <= dialog.clientWidth; })()`));
+      await writeFile(path.join(output, `game-details-${width}.png`), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    }
+    await send('Emulation.clearDeviceMetricsOverride');
+    await press('Escape', 'Escape', 27);
+    check('closing details restores focus to the game title', await waitFor(`!document.querySelector('dialog') && document.activeElement.getAttribute('aria-label') === ${JSON.stringify('查看详情：' + probe.name)}`));
     check('game action is labelled open game', await evaluate(`Array.from(document.querySelectorAll('.open-game')).every(button => button.textContent === '打开游戏')`));
     await click('input[aria-label="搜索游戏"]');
     await send('Input.insertText', { text: 'NoSuchGame-Verification-Only' });
@@ -256,7 +274,7 @@ try {
     }
     let matched = false;
     for (let attempt = 0; attempt < 40; attempt++) {
-      matched = await companionEvaluate(`document.querySelector('h1')?.textContent === ${JSON.stringify(probe.name)}`);
+      matched = await companionEvaluate(`document.querySelector('.companion-shell')?.getAttribute('aria-label') === ${JSON.stringify(probe.name + '的游戏伴侣')}`);
       if (matched) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -264,6 +282,11 @@ try {
     check('companion can be hidden without quitting the library', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'window.hide'}),persistent:false,onSuccess:()=>resolve(true),onFailure:()=>resolve(false)}))`));
     check('main window remains responsive after companion hide', (await call('app.info')).ok);
     check('companion keeps its native window hidden', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'app.info'}),persistent:false,onSuccess:r=>resolve(!JSON.parse(r).windowVisible),onFailure:()=>resolve(false)}))`));
+    await click('button[aria-label=' + JSON.stringify('查看详情：' + probe.name) + ']');
+    check('successful launch is recorded only as a request in details', await waitFor(`document.querySelector('.launch-status')?.textContent.includes('已发出') && document.querySelector('.launch-status')?.textContent.includes('尚未确认')`));
+    check('opening a game does not promote its compatibility status', (await query(JSON.stringify({ version: 1, method: 'library.get', params: { id: probeId } }))).data.compatibility === 'unverified');
+    await press('Escape', 'Escape', 27);
+    check('details close after showing the request result', await waitFor(`!document.querySelector('dialog')`));
     const missing = entries.find(entry => entry.name === '失效入口验证');
     await evaluate(`window.__feedbackOrigin = { top: document.querySelector('.library-results').getBoundingClientRect().top, scroll: document.querySelector('.main-content').scrollTop };`);
     await click('button[aria-label=' + JSON.stringify('打开游戏：' + missing.name) + ']');
@@ -278,8 +301,16 @@ try {
     check('failed launch does not show an unrelated companion', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'app.info'}),persistent:false,onSuccess:r=>resolve(!JSON.parse(r).windowVisible),onFailure:()=>resolve(false)}))`));
     await click('button[aria-label="关闭错误提示"]');
     check('manual Toast dismissal plays an exit before removal', await evaluate(`document.querySelector('.toast-error')?.dataset.closing === 'true'`) && await waitFor(`!document.querySelector('.toast-error')`));
-    await click('button[aria-label=' + JSON.stringify('移除游戏：' + probe.name) + ']');
+    await click('button[aria-label=' + JSON.stringify('查看详情：' + missing.name) + ']');
+    check('failed launch has a separate request failure and keeps compatibility pending', await waitFor(`document.querySelector('.launch-status')?.textContent.includes('发送失败') && document.querySelector('.launch-status')?.textContent.includes('游戏入口已不存在') && document.querySelector('.compatibility-details')?.textContent.includes('待验证')`));
+    await press('Escape', 'Escape', 27);
+    check('failed-entry details close normally', await waitFor(`!document.querySelector('dialog')`));
+    await click('button[aria-label=' + JSON.stringify('查看详情：' + probe.name) + ']');
+    check('details can be reopened before removal', await waitFor(`!!document.querySelector('.game-details-modal .launch-entry')`));
+    await click('.details-remove');
+    check('details transition to exactly one removal confirmation', await waitFor(`document.querySelectorAll('dialog').length === 1 && !document.querySelector('.game-details-modal') && !!document.querySelector('dialog .danger-button')`));
     check('game removal asks for confirmation', await evaluate(`document.querySelector('dialog')?.textContent.includes('游戏安装文件会保留')`));
+    check('removal names the source and complete data boundaries', await evaluate(`(() => { const text = document.querySelector('dialog').textContent; return ['手动添加', '待办', '备忘录', '攻略标签页', 'AI 对话与摘要', '窗口设置', '游戏存档', '共享网页登录状态'].every(value => text.includes(value)); })()`));
     await click('dialog .secondary-button');
     check('cancel removal finishes its exit transition', await waitFor(`!document.querySelector('dialog')`));
     check('cancel removal preserves the library', (await call('library.list')).data.length === entries.length);
@@ -313,6 +344,7 @@ try {
   await call('window.show');
   await call('window.close');
   check('subsequent close honors the saved tray action without prompting', await waitFor(`document.querySelector('dialog') === null`) && !(await call('app.info')).data.windowVisible);
+  await writeFile(path.join(output, 'library-before-restart.json'), JSON.stringify((await call('library.list')).data, null, 2));
   await call('window.show');
   await query(JSON.stringify({ version: 1, method: 'settings.set', params: { key: 'closeAction', value: 'ask' } }));
   await click('button[aria-label="关闭窗口"]');
@@ -328,13 +360,13 @@ try {
   check('in-app exit confirmation completes the CEF browser close', true);
   if (companionSocket) check('app quit closes both main and companion browsers', companionSocket.readyState === WebSocket.CLOSED);
   check('interaction checks leave no uncaught JavaScript errors', exceptions.length === 0);
-  const result = { verifiedAt: new Date().toISOString(), fixtureGames: !!probeId, info, checks, screenshots: ['ui-1120.png', 'ui-640.png', 'ui-390.png', 'steam-results.png', 'settings-picker.png', 'close-prompt.png', ...(probeId ? ['search-suggestions.png', 'error-toast.png'] : [])], shutdown: 'Real CEF target(s) closed through the animated close confirmation; process exit is checked by the launcher.' };
+  const result = { verifiedAt: new Date().toISOString(), fixtureGames: !!probeId, info, checks, screenshots: ['ui-1120.png', 'ui-640.png', 'ui-390.png', 'steam-results.png', 'settings-picker.png', 'close-prompt.png', ...(probeId ? ['search-suggestions.png', 'error-toast.png', 'game-details-1120.png', 'game-details-390.png'] : [])], shutdown: 'Real CEF target(s) closed through the animated close confirmation; process exit is checked by the launcher.' };
   await writeFile(path.join(output, 'host-smoke.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result, null, 2));
 } catch (error) {
   await writeFile(path.join(output, 'failure-checks.json'), JSON.stringify({ error: error.message, currentAction, checks, exceptions }, null, 2));
   try {
-    const state = await evaluate(`({url:location.href,ready:document.readyState,text:document.body?.innerText,resources:performance.getEntriesByType('resource').map(resource=>({name:resource.name,duration:resource.duration}))})`);
+    const state = await evaluate(`({url:location.href,ready:document.readyState,text:document.body?.innerText,active:document.activeElement?.outerHTML,resources:performance.getEntriesByType('resource').map(resource=>({name:resource.name,duration:resource.duration}))})`);
     await writeFile(path.join(output, 'failure-state.json'), JSON.stringify({ error: error.message, exceptions, state }, null, 2));
     const screenshot = await send('Page.captureScreenshot', { format: 'png' });
     await writeFile(path.join(output, 'failure.png'), Buffer.from(screenshot.data, 'base64'));

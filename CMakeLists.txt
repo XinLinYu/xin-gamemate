@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 0.1.2 LANGUAGES C CXX)
+project(XinGameMate VERSION 0.3.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()
@@ -25,6 +25,13 @@ add_subdirectory("${CEF_LIBCEF_DLL_WRAPPER_PATH}" libcef_dll_wrapper)
 ADD_LOGICAL_TARGET(libcef_lib "${CEF_LIB_RELEASE}" "${CEF_LIB_RELEASE}")
 find_program(NPM_EXECUTABLE NAMES npm.cmd npm REQUIRED)
 find_program(POWERSHELL_EXECUTABLE NAMES pwsh REQUIRED)
+include(FetchContent)
+FetchContent_Declare(minhook
+  URL "https://codeload.github.com/TsudaKageyu/minhook/tar.gz/refs/tags/v1.3.4"
+  URL_HASH SHA256=1aebeae4ca898330c507860acc2fca2eb335fe446a3a2b8444c3bf8b2660a14e
+  SOURCE_DIR "${CMAKE_SOURCE_DIR}/.deps/minhook"
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(minhook)
 
 add_custom_target(gamemate_ui
   COMMAND "${NPM_EXECUTABLE}" run build
@@ -33,19 +40,27 @@ add_custom_target(gamemate_ui
   VERBATIM)
 
 add_library(XinGameMate SHARED
-  native/main.cpp native/runtime.cpp native/host_window.cpp native/shell_app.cpp native/game_library.cpp)
+  native/main.cpp native/runtime.cpp native/host_window.cpp native/shell_app.cpp native/game_library.cpp native/local_data.cpp
+  native/offscreen_view.cpp native/web_client.cpp native/overlay_session.cpp native/game_sessions.cpp)
 SET_LIBRARY_TARGET_PROPERTIES(XinGameMate)
 target_compile_definitions(XinGameMate PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_compile_options(XinGameMate PRIVATE /EHsc /permissive- /utf-8)
 target_link_options(XinGameMate PRIVATE /IGNORE:4199)
-target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 dwmapi winsqlite3)
+target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 dwmapi winsqlite3 imm32 crypt32)
 set_target_properties(XinGameMate PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
 add_dependencies(XinGameMate gamemate_ui)
 
+add_library(gamemate_overlay SHARED native/overlay_hook.cpp native/overlay_renderer.cpp)
+target_compile_definitions(gamemate_overlay PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+target_compile_options(gamemate_overlay PRIVATE /EHsc /permissive- /utf-8)
+target_link_libraries(gamemate_overlay PRIVATE minhook d3d11 d3d12 dxgi d3dcompiler imm32)
+set_target_properties(gamemate_overlay PROPERTIES OUTPUT_NAME "XinGameMate.Overlay"
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
+
 add_custom_target(gamemate_runtime ALL
-  DEPENDS XinGameMate
+  DEPENDS XinGameMate gamemate_overlay
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/bootstrap.exe" "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.exe"
   COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -NonInteractive -File "${CMAKE_SOURCE_DIR}/scripts/set-app-icon.ps1"
           -ExecutablePath "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.exe" -IconPath "${CMAKE_SOURCE_DIR}/native/resources/xingamemate.ico"
@@ -54,6 +69,7 @@ add_custom_target(gamemate_runtime ALL
   COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:XinGameMate>/licenses"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CEF_ROOT}/LICENSE.txt" "$<TARGET_FILE_DIR:XinGameMate>/licenses/CEF.txt"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CEF_ROOT}/README.txt" "$<TARGET_FILE_DIR:XinGameMate>/licenses/CEF-README.txt"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${minhook_SOURCE_DIR}/LICENSE.txt" "$<TARGET_FILE_DIR:XinGameMate>/licenses/MinHook.txt"
   VERBATIM)
 foreach(binary ${CEF_BINARY_FILES})
   add_custom_command(TARGET gamemate_runtime POST_BUILD
@@ -76,10 +92,43 @@ target_compile_options(policy_tests PRIVATE /W4 /WX /utf-8)
 add_test(NAME host_policy COMMAND policy_tests)
 set_tests_properties(host_policy PROPERTIES TIMEOUT 15)
 
-add_executable(game_library_tests tests/game_library_tests.cpp native/game_library.cpp native/runtime.cpp)
+add_executable(game_library_tests tests/game_library_tests.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
 target_include_directories(game_library_tests PRIVATE native)
 target_compile_definitions(game_library_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(game_library_tests PRIVATE /EHsc /utf-8)
-target_link_libraries(game_library_tests PRIVATE winsqlite3 shell32 ole32 advapi32 uuid)
+target_link_libraries(game_library_tests PRIVATE winsqlite3 shell32 ole32 advapi32 uuid crypt32)
 add_test(NAME game_library COMMAND game_library_tests)
 set_tests_properties(game_library PROPERTIES TIMEOUT 20)
+
+add_executable(local_data_tests tests/local_data_tests.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
+target_include_directories(local_data_tests PRIVATE native)
+target_compile_definitions(local_data_tests PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_options(local_data_tests PRIVATE /EHsc /W4 /WX /utf-8)
+target_link_libraries(local_data_tests PRIVATE winsqlite3 shell32 ole32 advapi32 uuid crypt32)
+add_test(NAME local_data COMMAND local_data_tests)
+set_tests_properties(local_data PROPERTIES TIMEOUT 30)
+
+add_executable(overlay_tests tests/overlay_tests.cpp)
+target_include_directories(overlay_tests PRIVATE native)
+target_compile_definitions(overlay_tests PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_options(overlay_tests PRIVATE /EHsc /utf-8)
+target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi)
+add_dependencies(overlay_tests gamemate_overlay)
+add_test(NAME native_overlay COMMAND overlay_tests "$<TARGET_FILE:gamemate_overlay>")
+set_tests_properties(native_overlay PROPERTIES TIMEOUT 60)
+
+foreach(fixture GameMateSessionGame GameMateSessionGameOther GameMateSessionLauncher)
+  add_executable(${fixture} WIN32 tests/session_fixture.cpp)
+  target_compile_definitions(${fixture} PRIVATE NOMINMAX UNICODE _UNICODE)
+  target_compile_options(${fixture} PRIVATE /EHsc /utf-8)
+  target_link_libraries(${fixture} PRIVATE shell32)
+endforeach()
+target_compile_definitions(GameMateSessionLauncher PRIVATE SESSION_LAUNCHER)
+add_executable(game_sessions_tests tests/game_sessions_tests.cpp native/game_sessions.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
+target_include_directories(game_sessions_tests PRIVATE native)
+target_compile_definitions(game_sessions_tests PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_options(game_sessions_tests PRIVATE /EHsc /W4 /WX /utf-8)
+target_link_libraries(game_sessions_tests PRIVATE winsqlite3 shell32 ole32 advapi32 uuid crypt32)
+add_dependencies(game_sessions_tests GameMateSessionGame GameMateSessionGameOther GameMateSessionLauncher)
+add_test(NAME game_sessions COMMAND game_sessions_tests "$<TARGET_FILE:GameMateSessionGame>" "$<TARGET_FILE:GameMateSessionGameOther>" "$<TARGET_FILE:GameMateSessionLauncher>")
+set_tests_properties(game_sessions PROPERTIES TIMEOUT 45)

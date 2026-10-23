@@ -1,0 +1,232 @@
+// Real CEF + real owned fixture processes. No overlay is loaded by these checks.
+import assert from 'node:assert/strict';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import path from 'node:path';
+
+const [phase, profile, output, portText, hostPidText, firstPidText, secondPidText, firstProgram, secondProgram, fallbackProgram] = process.argv.slice(2);
+if (!['prepare', 'save', 'restore'].includes(phase) || !profile || !output) throw new Error('Invalid session verification arguments');
+await mkdir(output, { recursive: true });
+const fixtureFile = path.join(output, 'fixture.json');
+if (phase === 'prepare') {
+  await mkdir(profile, { recursive: true });
+  const database = new DatabaseSync(path.join(profile, 'library.sqlite3'));
+  const entries = [firstProgram, secondProgram, fallbackProgram].map((program, index) => ({ id: randomUUID(), name: index < 2 ? '同名测试游戏' : '本机入口验证', launch: path.resolve(program) }));
+  try {
+    database.exec("CREATE TABLE games(id TEXT PRIMARY KEY,name TEXT NOT NULL,source TEXT NOT NULL,launch TEXT NOT NULL,identity TEXT NOT NULL UNIQUE,cover TEXT NOT NULL DEFAULT ''); CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);");
+    const insert = database.prepare("INSERT INTO games(id,name,source,launch,identity,cover) VALUES(?,?,'manual',?,?,'')");
+    for (const entry of entries) insert.run(entry.id, entry.name, entry.launch, 'manual:' + entry.launch.toLowerCase());
+  } finally { database.close(); }
+  await writeFile(fixtureFile, JSON.stringify({ first: entries[0].id, second: entries[1].id, fallback: entries[2].id }, null, 2));
+  console.log('Prepared isolated session fixture');
+  process.exit(0);
+}
+const fixture = JSON.parse(await readFile(fixtureFile, 'utf8'));
+const port = Number(portText), hostPid = Number(hostPidText), firstPid = Number(firstPidText), secondPid = Number(secondPidText);
+const checks = [], skipped = [], clients = [], extraGames = [];
+const check = (name, condition) => { assert.ok(condition, name); checks.push(name); };
+const pages = async () => (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
+async function waitUntil(operation, message) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try { if (await operation()) return; } catch { /* A real navigation may replace the V8 context. */ }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(message);
+}
+class Client {
+  constructor(socket) {
+    this.socket = socket; this.next = 0; this.pending = new Map(); this.exceptions = [];
+    socket.addEventListener('message', event => {
+      const message = JSON.parse(event.data);
+      if (message.method === 'Runtime.exceptionThrown') this.exceptions.push(message.params.exceptionDetails.text);
+      const task = this.pending.get(message.id); if (!task) return;
+      clearTimeout(task.timer); this.pending.delete(message.id);
+      if (message.error) task.reject(new Error(message.error.message)); else task.resolve(message.result);
+    });
+  }
+  send(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = ++this.next;
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Session check timed out: ' + method)); }, 7000);
+      this.pending.set(id, { timer, resolve, reject }); this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evaluate(expression) {
+    const result = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
+    return result.result.value;
+  }
+  call(method, params) {
+    const request = JSON.stringify({ version: 1, method, ...(params ? { params } : {}) });
+    return this.evaluate(`new Promise(resolve => window.gamemateQuery({request:${JSON.stringify(request)},persistent:false,onSuccess:r=>resolve({ok:true,data:JSON.parse(r)}),onFailure:(code,message)=>resolve({ok:false,code,message})}))`);
+  }
+  async wait(expression) { await waitUntil(() => this.evaluate(expression), 'Missing expected session UI state'); }
+  async click(selector) {
+    await this.evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) throw Error('Missing session control'); element.scrollIntoView({block:'center',inline:'nearest'}); })()`);
+    await this.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    const point = await this.evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) throw Error('Missing session control'); const rect = element.getBoundingClientRect(); if (!rect.width || !rect.height || element.matches(':disabled')) throw Error('Session control is not actionable'); return {x:rect.x+rect.width/2,y:rect.y+rect.height/2}; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) await this.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+  }
+  async screenshot(name) { await writeFile(path.join(output, name), Buffer.from((await this.send('Page.captureScreenshot', { format: 'png' })).data, 'base64')); }
+  close() { for (const task of this.pending.values()) clearTimeout(task.timer); this.socket.close(); }
+}
+async function connect(target) {
+  const socket = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
+  const client = new Client(socket); clients.push(client); await client.send('Runtime.enable'); await client.send('Page.enable'); return client;
+}
+let main, companion;
+async function companionClient() {
+  if (companion) return companion;
+  let target;
+  await waitUntil(async () => { target = (await pages()).find(item => /#(companion|association)\//.test(item.url)); return !!target; }, 'Companion did not open');
+  companion = await connect(target); return companion;
+}
+function reveal(pid, foreground = false) {
+  const result = spawnSync(firstProgram, [foreground ? '--foreground-reveal' : '--reveal', String(hostPid), String(pid)], { windowsHide: true, timeout: 7000, stdio: 'ignore' });
+  if (result.error) throw result.error;
+  return result.status;
+}
+async function revealEntry(pid, id) {
+  check('targeted real process window is accepted by the bounded session test entry', reveal(pid) === 0);
+  const client = await companionClient();
+  await client.wait(`location.hash === ${JSON.stringify('#companion/' + id)} && !!document.querySelector('.companion-nav')`);
+  return client;
+}
+async function pageIs(page) { await companion.wait(`document.querySelector('.companion-nav button[aria-current="page"]')?.textContent === ${JSON.stringify(page === 'records' ? '记录' : '搜索')}`); }
+async function candidate() {
+  await companion.wait(`document.querySelector('.association-modal')?.open && document.querySelector('.association-modal')?.dataset.closing !== 'true' && !!document.querySelector('.association-modal .launch-entry')?.getBoundingClientRect().width`);
+  await waitUntil(async () => (await companion.call('app.info')).data.windowVisible, 'Association document is not visible in the native companion');
+  return companion.evaluate(`location.hash.split('/')[1]`);
+}
+async function chooseEntry(id) {
+  await companion.evaluate(`(() => { const select = document.querySelector('#association-game'); select.value = ${JSON.stringify(id)}; select.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+  await companion.wait(`document.querySelector('.association-entry')?.textContent.includes('GameMateSessionGameOther.exe')`);
+  await companion.click('.association-confirm input');
+}
+try {
+  let target;
+  await waitUntil(async () => { target = (await pages()).find(item => item.url === 'https://app.xin-gamemate.invalid/index.html'); return !!target; }, 'Host did not start');
+  main = await connect(target);
+  await main.wait(`document.querySelector('.app-shell')?.dataset.hostState === 'ready'`);
+  await waitUntil(async () => {
+    const state = (await main.call('session.status')).data;
+    return state.entries.some(entry => entry.id === (phase === 'save' ? fixture.first : fixture.second) && entry.status === 'running');
+  }, 'Existing game processes were not recognized');
+  check('background discovery never opens a companion', (await pages()).filter(item => /#(companion|association)\//.test(item.url)).length === 0);
+  check('public status does not expose process handles or executable paths', !(JSON.stringify((await main.call('session.status')).data).includes(firstProgram)));
+  if (phase === 'save') {
+    const initial = (await main.call('session.status')).data;
+    check('same-name installations are independently running', [fixture.first, fixture.second].every(id => initial.entries.some(entry => entry.id === id && entry.status === 'running')));
+    check('records for both entries save independently', (await main.call('data.write', { id: fixture.first, key: 'records', value: 'A original records' })).ok && (await main.call('data.write', { id: fixture.second, key: 'records', value: 'B original records' })).ok);
+    await main.screenshot('library-running.png');
+    const foreground = reveal(firstPid, true);
+    if (foreground === 3) { skipped.push('Windows did not grant the fixture foreground focus; explicit-window route is tested separately.'); await revealEntry(firstPid, fixture.first); }
+    else { check('real foreground is captured before creating the companion', foreground === 0); await companionClient(); await companion.wait(`location.hash === ${JSON.stringify('#companion/' + fixture.first)} && !!document.querySelector('.companion-nav')`); }
+    await pageIs('records');
+    check('first reveal selects the foreground installation', (await companion.call('session.current')).data.id === fixture.first);
+    await revealEntry(secondPid, fixture.second); await pageIs('records');
+    check('switching the foreground installation selects its own entry', (await companion.call('session.current')).data.id === fixture.second);
+    await revealEntry(firstPid, fixture.first);
+    await companion.wait(`!document.querySelector('button[aria-label="关联当前游戏"]').disabled`);
+    await companion.click('button[aria-label="关联当前游戏"]');
+    const token = await candidate();
+    check('association displays the captured program path', await companion.evaluate(`document.querySelector('.association-modal .launch-entry').textContent.endsWith('GameMateSessionGame.exe')`));
+    await chooseEntry(fixture.second);
+    check('association footer remains visible in the native companion viewport', await companion.evaluate(`(() => { const rect = document.querySelector('.association-modal .modal-footer').getBoundingClientRect(); return rect.bottom <= innerHeight && rect.top >= 0; })()`));
+    await companion.screenshot('correct-match.png');
+    await companion.click('.association-modal .primary-button');
+    await companion.wait(`location.hash === ${JSON.stringify('#companion/' + fixture.second)} && !!document.querySelector('.companion-nav')`);
+    check('manual correction changes the current entry through the normal UI', (await companion.call('session.current')).data.id === fixture.second);
+    check('correction preserves each original record', (await main.call('data.read', { id: fixture.first, key: 'records' })).data.value === 'A original records' && (await main.call('data.read', { id: fixture.second, key: 'records' })).data.value === 'B original records');
+    check('consumed association token cannot be reused', !(await companion.call('session.bind', { token, id: fixture.first })).ok);
+    for (const [name, method, params] of [
+      ['arbitrary executable', 'session.bind', { token, id: fixture.first, executable: firstProgram }],
+      ['arbitrary HWND', 'session.candidate', { token, hwnd: 123 }],
+      ['reserved match namespace', 'data.write', { id: fixture.first, key: 'recognition.injected', value: firstProgram }],
+      ['invalid page', 'session.page', { id: fixture.second, page: 'execute' }],
+    ]) { const result = await companion.call(method, params); check('bridge rejects ' + name, !result.ok && result.code === 400); }
+    check('main window cannot initiate companion association', !(await main.call('session.correct')).ok);
+    await companion.click('.companion-nav button:nth-child(2)'); await pageIs('search');
+    await companion.evaluate('window.__module05PageMarker = 1');
+    await companion.click('button[aria-label="最小化为悬浮图标"]');
+    await companion.wait(`!!document.querySelector('.floating-entry')`);
+    await revealEntry(firstPid, fixture.second); await pageIs('search');
+    check('same-session reveal preserves the existing renderer and last page', await companion.evaluate('window.__module05PageMarker === 1'));
+    check('temporary library opening is accepted', (await main.call('library.open', { id: fixture.fallback })).ok);
+    await companion.wait(`location.hash === ${JSON.stringify('#companion/' + fixture.fallback)} && !!document.querySelector('.companion-nav')`);
+    await revealEntry(firstPid, fixture.second); await pageIs('search');
+    check('temporary viewing does not overwrite the saved installation match', (await companion.call('session.current')).data.id === fixture.second);
+  } else {
+    await revealEntry(firstPid, fixture.second); await pageIs('records');
+    check('software restart restores correction but resets first page to records', (await companion.call('session.current')).data.id === fixture.second);
+    check('both entry records survive the full host restart', (await main.call('data.read', { id: fixture.first, key: 'records' })).data.value === 'A original records' && (await main.call('data.read', { id: fixture.second, key: 'records' })).data.value === 'B original records');
+    await companion.wait(`!document.querySelector('button[aria-label="关联当前游戏"]').disabled`);
+    await companion.click('button[aria-label="关联当前游戏"]'); const canceled = await candidate();
+    const before = (await main.call('library.list')).data.map(entry => entry.id);
+    check('native close request cancels an association instead of collapsing an empty canvas', (await companion.call('window.close')).ok);
+    await companion.wait(`location.hash === ${JSON.stringify('#companion/' + fixture.second)} && !!document.querySelector('.companion-nav')`);
+    check('canceling association preserves the entry set', JSON.stringify((await main.call('library.list')).data.map(entry => entry.id)) === JSON.stringify(before));
+    check('canceled association token cannot write later', !(await companion.call('session.bind', { token: canceled, id: fixture.first })).ok);
+    await companion.wait(`!document.querySelector('button[aria-label="关联当前游戏"]').disabled`);
+    await companion.click('button[aria-label="关联当前游戏"]'); const removed = await candidate();
+    check('removing a pending target entry succeeds', (await main.call('library.remove', { id: fixture.second })).ok);
+    check('deletion invalidates the old confirmation', !(await companion.call('session.bind', { token: removed, id: fixture.second })).ok);
+    check('expired confirmation can still be closed natively', (await companion.call('window.close')).ok);
+    await waitUntil(async () => !(await companion.call('app.info')).data.windowVisible, 'Expired association close did not hide the window');
+    const database = new DatabaseSync(path.join(profile, 'library.sqlite3'), { readOnly: true });
+    try { check('removal deletes the saved process match by cascade', database.prepare("SELECT count(*) AS n FROM entry_data WHERE key GLOB 'recognition.*'").get().n === 0); } finally { database.close(); }
+    check('unimported process opens a confirmation only on explicit reveal', reveal(secondPid) === 0);
+    const unimported = await candidate();
+    check('opening current-game confirmation does not import it', (await main.call('library.list')).data.length === before.length - 1);
+    await companion.click('.association-modal .secondary-button');
+    await waitUntil(async () => !(await companion.call('app.info')).data.windowVisible, 'Cancel did not hide an unassociated companion');
+    check('canceling current-game addition leaves entries unchanged', (await main.call('library.list')).data.length === before.length - 1);
+    check('canceled current-game token cannot add later', !(await companion.call('session.addCurrent', { token: unimported, name: 'late addition' })).ok);
+    check('current-game confirmation can be reopened', reveal(secondPid) === 0); await candidate();
+    await companion.click('.association-modes button:nth-child(2)');
+    await companion.click('.association-confirm input');
+    await companion.screenshot('add-current.png');
+    await companion.click('.association-modal .primary-button');
+    await companion.wait(`location.hash.startsWith('#companion/') && !!document.querySelector('.companion-nav')`); await pageIs('records');
+    const addedId = (await companion.call('session.current')).data.id;
+    check('confirmed addition creates a fresh stable entry ID', addedId !== fixture.second && (await main.call('library.list')).data.some(entry => entry.id === addedId));
+    check('fresh entry has no deleted records', (await main.call('data.read', { id: addedId, key: 'records' })).data.value === null);
+    check('other entry records survive removal and re-addition', (await main.call('data.read', { id: fixture.first, key: 'records' })).data.value === 'A original records');
+    await companion.click('.companion-nav button:nth-child(2)'); await pageIs('search');
+    await companion.evaluate('window.__sameEntryRestartMarker = 1');
+    await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'running'), 'Confirmed current game did not become running');
+    process.kill(secondPid);
+    await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'exited'), 'Exited process was not observed');
+    check('another running game prevents premature collapse', await companion.evaluate(`!document.querySelector('.companion-shell').classList.contains('is-collapsed')`));
+    check('main window can remain hidden during gameplay', (await main.call('window.hide')).ok);
+    process.kill(firstPid);
+    await companion.wait(`!!document.querySelector('.floating-entry')`);
+    check('confirmed last game exit collapses to a desktop entry', await companion.evaluate(`document.querySelector('.companion-shell').classList.contains('is-collapsed')`));
+    check('last game exit never reopens the main window', !(await main.call('app.info')).data.windowVisible);
+    check('manual hide succeeds', (await companion.call('window.hide')).ok);
+    const extra = spawn(secondProgram, [], { windowsHide: true, stdio: 'ignore' }); extraGames.push(extra);
+    await new Promise((resolve, reject) => { extra.once('spawn', resolve); extra.once('error', reject); });
+    await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'running'), 'Restarted game was not discovered');
+    check('background restart keeps a manually hidden companion hidden', !(await companion.call('app.info')).data.windowVisible);
+    await revealEntry(extra.pid, addedId); await pageIs('records');
+    check('same-entry new play session restores records without replacing the renderer', await companion.evaluate('window.__sameEntryRestartMarker === 1'));
+    check('manual hide after reveal succeeds', (await companion.call('window.hide')).ok);
+    extra.kill();
+    await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'exited'), 'Restarted fixture exit was not observed');
+    check('exit preserves the manually hidden entry choice', !(await companion.call('app.info')).data.windowVisible);
+  }
+  check('session interactions leave no uncaught JavaScript errors', clients.every(client => client.exceptions.length === 0));
+  await writeFile(path.join(output, phase + '.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, scope: 'Real CEF, SQLite and self-built process windows; no real game or overlay rendering validation.' }, null, 2));
+  console.log(`${checks.length} real CEF session checks passed (${phase}); ${skipped.length} foreground checks skipped`);
+} catch (error) {
+  await writeFile(path.join(output, phase + '-failure.json'), JSON.stringify({ error: error.message, checks, skipped, exceptions: clients.flatMap(client => client.exceptions) }, null, 2));
+  try { await (companion ?? main)?.screenshot(phase + '-failure.png'); } catch { /* Preserve the original failure. */ }
+  throw error;
+} finally {
+  for (const child of extraGames) if (child.exitCode === null && child.signalCode === null) child.kill();
+  if (main?.socket.readyState === WebSocket.OPEN) { try { await main.call('app.quit'); } catch { /* Launcher verifies final process state. */ } }
+  for (const client of clients) client.close();
+}

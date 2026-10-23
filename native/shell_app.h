@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <set>
+#include "game_sessions.h"
 #include "include/cef_app.h"
 #include "include/cef_thread.h"
 #include "include/wrapper/cef_message_router.h"
@@ -10,18 +11,22 @@
 namespace gamemate {
 class HostWindow;
 class GameLibrary;
+class OverlaySession;
+struct WebState;
 
 class ShellApp final : public CefApp,
                        public CefBrowserProcessHandler,
                        public CefRenderProcessHandler {
  public:
   ShellApp();
-  void Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data);
+  void Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data, bool test_mode);
   void ReleaseWindow();
   void RequestQuit();
   bool OpenCompanion(const std::string& id);
   void ForgetCompanion(const std::string& id);
   CefRefPtr<CefTaskRunner> LaunchRunner();
+  std::string CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
+  std::string SessionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
   CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
   void OnContextInitialized() override;
@@ -42,12 +47,34 @@ class ShellApp final : public CefApp,
   std::unique_ptr<HostWindow> companion_;
   std::string companion_id_;
   std::shared_ptr<GameLibrary> library_;
+  std::shared_ptr<GameSessions> sessions_;
+  std::shared_ptr<std::atomic<bool>> session_poll_alive_;
+  std::optional<GameProcess> active_target_, pending_target_;
+  std::string pending_token_, association_previous_id_;
+  bool companion_hidden_ = true;
+  unsigned last_running_ = 0;
   CefRefPtr<CefRequestContext> context_;
+  CefRefPtr<CefRequestContext> web_context_;
+  CefRefPtr<CefBrowser> web_browser_;
+  std::shared_ptr<WebState> web_state_;
+  std::unique_ptr<OverlaySession> overlay_;
+  std::string web_url_;
+  bool web_pending_ = false;
+  bool web_closing_ = false;
   CefRefPtr<CefThread> launch_thread_;
   int browser_count_ = 0;
   bool quitting_ = false;
+  bool test_mode_ = false;
   bool CreateBrowserFor(HostWindow& window, const std::string& url);
+  bool EnsureCompanion(const std::string& url);
+  bool RevealForeground(HWND target);
+  void BeginAssociation(const GameProcess& target);
+  void PollSessions();
   void BrowserClosed();
+  void CloseWeb();
+  void EnsureWebBrowser();
+  void SetWebVisible(bool visible);
+  void CollapseCompanion(bool collapsed);
   CefRefPtr<CefMessageRouterRendererSide> renderer_router_;
   std::set<int> trusted_browsers_;
   IMPLEMENT_REFCOUNTING(ShellApp);

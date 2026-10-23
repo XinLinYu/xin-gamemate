@@ -1,0 +1,129 @@
+#include "overlay_renderer.h"
+#include <d3dcompiler.h>
+
+namespace gamemate::overlay {
+using Microsoft::WRL::ComPtr;
+namespace {
+constexpr char kShader[] = R"(
+struct Vertex { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
+Vertex VSMain(uint id : SV_VertexID) {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  Vertex o; o.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o;
+}
+Texture2D image : register(t0); SamplerState imageSampler : register(s0);
+float4 PSMain(Vertex input) : SV_TARGET { return image.Sample(imageSampler, input.uv); }
+float4 CursorMain(Vertex input) : SV_TARGET {
+  float2 p = input.uv * float2(18, 24);
+  float edge = min(p.x, min(p.y * .75 - p.x, 20 - p.x * .4 - p.y));
+  float alpha = saturate(edge + .5); if (alpha == 0) discard;
+  float value = saturate(edge - .8); return float4(value, value, value, 1) * alpha;
+}
+)";
+}
+void Renderer::Reset() {
+  texture_.Reset(); view_.Reset(); vertex_.Reset(); pixel_.Reset(); cursor_.Reset(); blend_.Reset();
+  sampler_.Reset(); raster_.Reset(); state_.Reset(); on12_.Reset(); context_.Reset(); device_.Reset();
+  width_ = height_ = 0; frame_ = -1;
+  queue_.Reset();
+}
+HRESULT Renderer::Initialize(IDXGISwapChain* chain) {
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  HRESULT hr = chain->GetDevice(IID_PPV_ARGS(&device));
+  if (SUCCEEDED(hr)) device->GetImmediateContext(&context);
+  else {
+    ComPtr<ID3D12Device> device12;
+    if (FAILED(chain->GetDevice(IID_PPV_ARGS(&device12)))) return E_NOINTERFACE;
+    UINT size = sizeof(ID3D12CommandQueue*);
+    if (FAILED(chain->GetPrivateData(kPresentationQueue, &size, queue_.GetAddressOf())) || !queue_) return E_PENDING;
+    ComPtr<ID3D12Device> queue_device;
+    if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&queue_device))) || queue_device.Get() != device12.Get()) return E_INVALIDARG;
+    IUnknown* queues[]{queue_.Get()};
+    hr = D3D11On12CreateDevice(device12.Get(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, queues, 1, 0, &device, &context, nullptr);
+    if (FAILED(hr)) return hr;
+    if (FAILED(hr = device.As(&on12_))) return hr;
+  }
+  if (FAILED(hr = device.As(&device_)) || FAILED(hr = context.As(&context_))) return hr;
+  const D3D_FEATURE_LEVEL level = device_->GetFeatureLevel();
+  if (FAILED(hr = device_->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &state_))) return hr;
+  ComPtr<ID3DBlob> vs, ps, error;
+  if (FAILED(hr = D3DCompile(kShader, sizeof(kShader), nullptr, nullptr, nullptr, "VSMain", "vs_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &error)) ||
+      FAILED(hr = D3DCompile(kShader, sizeof(kShader), nullptr, nullptr, nullptr, "PSMain", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &error))) return hr;
+  if (FAILED(hr = device_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex_)) ||
+      FAILED(hr = device_->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel_))) return hr;
+  ComPtr<ID3DBlob> cursor;
+  if (FAILED(hr = D3DCompile(kShader, sizeof(kShader), nullptr, nullptr, nullptr, "CursorMain", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cursor, &error)) ||
+      FAILED(hr = device_->CreatePixelShader(cursor->GetBufferPointer(), cursor->GetBufferSize(), nullptr, &cursor_))) return hr;
+  D3D11_BLEND_DESC blend{};
+  auto& target = blend.RenderTarget[0]; target.BlendEnable = TRUE;
+  target.SrcBlend = D3D11_BLEND_ONE; target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA; target.BlendOp = D3D11_BLEND_OP_ADD;
+  target.SrcBlendAlpha = D3D11_BLEND_ONE; target.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA; target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+  target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+  if (FAILED(hr = device_->CreateBlendState(&blend, &blend_))) return hr;
+  D3D11_SAMPLER_DESC sampler{}; sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+  sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sampler.MaxLOD = D3D11_FLOAT32_MAX;
+  if (FAILED(hr = device_->CreateSamplerState(&sampler, &sampler_))) return hr;
+  D3D11_RASTERIZER_DESC raster{}; raster.FillMode = D3D11_FILL_SOLID; raster.CullMode = D3D11_CULL_NONE; raster.DepthClipEnable = TRUE; raster.ScissorEnable = TRUE;
+  return device_->CreateRasterizerState(&raster, &raster_);
+}
+HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
+  if (!Read(shared.visible)) return S_FALSE;
+  HRESULT hr = S_OK;
+  if (!device_) { if (FAILED(hr = Initialize(chain))) { Reset(); return hr; } }
+  if (InterlockedCompareExchange(&shared.frame_lock, 1, 0)) return S_FALSE;
+  if (!ValidSize(shared.width, shared.height)) { InterlockedExchange(&shared.frame_lock, 0); return S_FALSE; }
+  if (width_ != shared.width || height_ != shared.height) {
+    texture_.Reset(); view_.Reset(); width_ = shared.width; height_ = shared.height; frame_ = -1;
+    D3D11_TEXTURE2D_DESC desc{}; desc.Width = width_; desc.Height = height_; desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    hr = device_->CreateTexture2D(&desc, nullptr, &texture_);
+    if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(texture_.Get(), nullptr, &view_);
+    if (FAILED(hr)) { width_ = height_ = 0; InterlockedExchange(&shared.frame_lock, 0); return hr; }
+  }
+  const LONG current_frame = Read(shared.frame_number);
+  if (frame_ != current_frame) { context_->UpdateSubresource(texture_.Get(), 0, nullptr, shared.pixels, width_ * 4, 0); frame_ = current_frame; }
+  InterlockedExchange(&shared.frame_lock, 0);
+  ComPtr<ID3D11Resource> buffer;
+  if (on12_) {
+    ComPtr<IDXGISwapChain3> chain3; ComPtr<ID3D12Resource> resource;
+    if (FAILED(hr = chain->QueryInterface(IID_PPV_ARGS(&chain3))) || FAILED(hr = chain->GetBuffer(chain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&resource)))) return hr;
+    D3D11_RESOURCE_FLAGS flags{D3D11_BIND_RENDER_TARGET};
+    hr = on12_->CreateWrappedResource(resource.Get(), &flags, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT, IID_PPV_ARGS(&buffer));
+  } else hr = chain->GetBuffer(0, IID_PPV_ARGS(&buffer));
+  if (FAILED(hr)) return hr;
+  ComPtr<ID3D11RenderTargetView> target;
+  if (FAILED(hr = device_->CreateRenderTargetView(buffer.Get(), nullptr, &target))) return hr;
+  ComPtr<ID3DDeviceContextState> previous;
+  context_->SwapDeviceContextState(state_.Get(), &previous);
+  ID3D11Resource* wrapped[]{buffer.Get()};
+  if (on12_) on12_->AcquireWrappedResources(wrapped, 1);
+  D3D11_VIEWPORT viewport{static_cast<float>(shared.left), static_cast<float>(shared.top), static_cast<float>(width_), static_cast<float>(height_), 0, 1};
+  context_->RSSetViewports(1, &viewport); context_->RSSetState(raster_.Get());
+  const LONG entry_size = Read(shared.entry_size);
+  const D3D11_RECT clip{shared.left, shared.top, shared.left + (Read(shared.collapsed) ? std::min<LONG>(width_, entry_size) : width_),
+                        shared.top + (Read(shared.collapsed) ? std::min<LONG>(height_, entry_size) : height_)};
+  context_->RSSetScissorRects(1, &clip);
+  auto* rtv = target.Get(); context_->OMSetRenderTargets(1, &rtv, nullptr); context_->OMSetBlendState(blend_.Get(), nullptr, ~0u);
+  context_->OMSetDepthStencilState(nullptr, 0);
+  context_->IASetInputLayout(nullptr); context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context_->VSSetShader(vertex_.Get(), nullptr, 0); context_->PSSetShader(pixel_.Get(), nullptr, 0);
+  context_->GSSetShader(nullptr, nullptr, 0); context_->HSSetShader(nullptr, nullptr, 0); context_->DSSetShader(nullptr, nullptr, 0);
+  auto* view = view_.Get(); auto* sampler = sampler_.Get(); context_->PSSetShaderResources(0, 1, &view); context_->PSSetSamplers(0, 1, &sampler);
+  context_->Draw(3, 0);
+  const HWND window = reinterpret_cast<HWND>(shared.target_window);
+  CURSORINFO cursor{sizeof(cursor)};
+  if (!Read(shared.collapsed) && Read(shared.interactive) && GetForegroundWindow() == window && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) {
+    POINT point{}; GetCursorPos(&point); ScreenToClient(window, &point);
+    const D3D11_VIEWPORT pointer{static_cast<float>(point.x), static_cast<float>(point.y), 18, 24, 0, 1};
+    const D3D11_RECT pointer_clip{point.x, point.y, point.x + 18, point.y + 24}; context_->RSSetScissorRects(1, &pointer_clip);
+    context_->RSSetViewports(1, &pointer); context_->PSSetShader(cursor_.Get(), nullptr, 0); context_->Draw(3, 0);
+  }
+  context_->ClearState();
+  if (on12_) { on12_->ReleaseWrappedResources(wrapped, 1); context_->Flush(); }
+  context_->SwapDeviceContextState(previous.Get(), nullptr);
+  InterlockedExchange(&shared.api, on12_ ? 12 : 11);
+  BOOL fullscreen = FALSE; if (SUCCEEDED(chain->GetFullscreenState(&fullscreen, nullptr))) InterlockedExchange(&shared.fullscreen, fullscreen ? 1 : 0);
+  InterlockedIncrement(&shared.presents);
+  return S_OK;
+}
+}

@@ -7,7 +7,7 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "0.1.2-alpha";
+inline constexpr char kVersion[] = "0.3.0-alpha";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));
@@ -39,7 +39,14 @@ inline bool IsAllowedMethod(std::string_view method) {
          method == "window.close" || method == "window.resolveClose" || method == "app.quit" || method == "library.list" ||
          method == "library.scanSteam" || method == "library.pickManual" || method == "library.import" ||
          method == "library.open" || method == "library.remove" || method == "library.get" ||
-         method == "settings.get" || method == "settings.set";
+         method == "settings.get" || method == "settings.set" ||
+         method == "browser.open" || method == "browser.bounds" || method == "browser.action" ||
+         method == "browser.status" || method == "overlay.status" || method == "overlay.mode" ||
+         method == "data.read" || method == "data.write" || method == "credentials.status" ||
+         method == "credentials.save" || method == "credentials.remove" ||
+         method == "session.status" || method == "session.current" || method == "session.page" ||
+         method == "session.correct" || method == "session.candidate" || method == "session.bind" ||
+         method == "session.addCurrent" || method == "session.cancel";
 }
 
 inline bool IsCloseResponseAction(std::string_view action) {
@@ -52,6 +59,15 @@ inline bool IsEntryId(std::string_view id) {
     if (index == 8 || index == 13 || index == 18 || index == 23) { if (id[index] != '-') return false; }
     else if (!((id[index] >= '0' && id[index] <= '9') || (id[index] >= 'a' && id[index] <= 'f') ||
                (id[index] >= 'A' && id[index] <= 'F'))) return false;
+  }
+  return true;
+}
+
+inline bool IsDataKey(std::string_view key) {
+  if (key.empty() || key.size() > 64) return false;
+  for (const unsigned char c : key) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) return false;
   }
   return true;
 }

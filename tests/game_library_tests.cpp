@@ -6,6 +6,7 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include "game_library.h"
+#include "local_data.h"
 
 namespace {
 void Write(const std::filesystem::path& path, const std::string& text) {
@@ -56,14 +57,29 @@ int main() {
       steam_id = discovered[0].id;
       library.Import({steam_id});
       check(library.List().size() == 1, "explicit Steam selection imports");
+      library.data().WriteEntry(steam_id, "records", "keep existing entry records");
       check(library.ScanSteamAt(steam)[0].id == steam_id, "rescan preserves stable entry identity");
       library.Import({steam_id});
       check(library.List().size() == 1, "reimport does not duplicate game");
+      check(library.data().ReadEntry(steam_id, "records") == "keep existing entry records", "Steam reimport preserves associated data");
       const auto manual = library.PrepareManual(program);
       manual_id = manual.id;
       library.Import({manual_id}, "Test Game");
       check(library.List().size() == 2, "same title from different sources stays independent");
       check(library.PrepareManual(program).id == manual_id, "manual path dedup preserves ID");
+      check(library.PrepareManual(target).id == manual_id, "program and plain shortcut resolve to the same imported installation");
+      check(library.PrepareManual(target).name == "Test Game", "duplicate preview uses the existing entry display name");
+      library.data().WriteEntry(manual_id, "records", "manual entry records");
+      library.Import({manual_id}, "Must not rename an existing entry");
+      check(library.Find(manual_id).name == "Test Game", "duplicate manual import preserves the saved display name");
+      check(library.Find(manual_id).launch == manual.launch, "duplicate manual import preserves the saved shortcut entry");
+      check(library.data().ReadEntry(manual_id, "records") == "manual entry records", "duplicate manual import preserves its associated data");
+      check(library.Find(manual_id).launch == manual.launch, "deduplication keeps the originally selected shortcut launch flow");
+      const auto variant = root / L"different-entry.lnk";
+      if (FAILED(link->SetArguments(L"--another-game")) || FAILED(shortcut->Save(variant.c_str(), TRUE))) throw std::runtime_error("Cannot save argument shortcut fixture");
+      check(library.PrepareManual(variant).id != manual_id, "shortcut arguments prevent speculative installation merging");
+      if (FAILED(link->SetArguments(L"")) || FAILED(link->SetWorkingDirectory(root.c_str())) || FAILED(shortcut->Save(variant.c_str(), TRUE))) throw std::runtime_error("Cannot save working-directory shortcut fixture");
+      check(library.PrepareManual(variant).id != manual_id, "different shortcut working directories remain independent");
       rejects([&]() { library.PrepareManual(root / L"not-a-game.txt"); }, "invalid manual target rejected");
       rejects([&]() { library.Import({manual_id}, "   "); }, "blank display name rejected");
       rejects([&]() { library.Import({manual_id, "unknown"}); }, "unknown candidate prevents partial import");
@@ -84,10 +100,19 @@ int main() {
       check(restored.Preference("view", "grid") == "list", "view preference restores");
       check(restored.Preference("closeAction", "ask") == "hide", "close preference restores");
       check(restored.Find(steam_id).name == "Test Game", "entry keeps its name and identity");
+      check(restored.data().ReadEntry(steam_id, "records") == "keep existing entry records", "reimported Steam records survive reopen");
       restored.Remove(steam_id);
       check(restored.List().size() == 1 && restored.List()[0].id == manual_id, "removing one source leaves the other");
+      const auto manual_candidate = restored.PrepareManual(program);
+      check(manual_candidate.id == manual_id, "candidate refers to the existing entry before deletion");
+      restored.Remove(manual_id);
+      rejects([&]() { restored.Import({manual_id}); }, "deleted candidate cannot revive its original entry ID");
+      const auto new_candidate = restored.PrepareManual(program);
+      check(new_candidate.id != manual_id, "reselecting a deleted installation assigns a fresh entry ID");
+      restored.Import({new_candidate.id});
+      check(restored.List().size() == 1 && restored.List()[0].id == new_candidate.id, "reimport creates a new independent entry");
       std::filesystem::remove(program);
-      rejects([&]() { restored.Launch(nullptr, manual_id); }, "missing program reports failure");
+      rejects([&]() { restored.Launch(nullptr, new_candidate.id); }, "missing program reports failure");
     }
     std::cout << checks << " game library checks passed" << std::endl;
   } catch (const std::exception& reason) {

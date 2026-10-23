@@ -1,0 +1,377 @@
+#include <windows.h>
+#include <windowsx.h>
+#include <imm.h>
+#include <atomic>
+#include <mutex>
+#include <tuple>
+#include <vector>
+#include <cstddef>
+#include <MinHook.h>
+#include "overlay_renderer.h"
+
+using namespace gamemate::overlay;
+using Microsoft::WRL::ComPtr;
+namespace {
+using Present = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using Resize = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using CreateChain = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using CreateHwndChain = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+std::atomic<Shared*> shared_state{nullptr};
+std::atomic<unsigned> callbacks{0};
+std::atomic<bool> running{false};
+Present original_present11 = nullptr, original_present12 = nullptr;
+Resize original_resize11 = nullptr, original_resize12 = nullptr;
+CreateChain original_create_chain = nullptr;
+CreateHwndChain original_create_hwnd_chain = nullptr;
+SHORT (WINAPI* original_async_key)(int) = nullptr;
+SHORT (WINAPI* original_key_state)(int) = nullptr;
+BOOL (WINAPI* original_keyboard_state)(PBYTE) = nullptr;
+BOOL (WINAPI* original_cursor_pos)(int, int) = nullptr;
+BOOL (WINAPI* original_clip_cursor)(const RECT*) = nullptr;
+HCURSOR (WINAPI* original_set_cursor)(HCURSOR) = nullptr;
+UINT (WINAPI* original_raw_input)(HRAWINPUT, UINT, LPVOID, PUINT, UINT) = nullptr;
+UINT (WINAPI* original_raw_buffer)(PRAWINPUT, PUINT, UINT) = nullptr;
+WNDPROC original_window_proc = nullptr;
+HWND target_window = nullptr;
+HIMC game_ime = nullptr, overlay_ime = nullptr;
+UINT ime_message = 0;
+SRWLOCK cursor_lock = SRWLOCK_INIT;
+RECT game_clip{};
+bool has_game_clip = false;
+std::mutex graphics_mutex;
+Renderer renderer;
+std::atomic<bool> held_keys[256]{};
+std::atomic<bool> floating_pressed{false}, floating_suppressed{false}, floating_raw_up{false};
+HWND subclass_window = nullptr;
+bool retained_subclass = false;
+std::atomic<bool> subclass_installed{false};
+std::atomic<bool> install_requested{false};
+LONG initialization_error = 0;
+std::vector<void*> hook_targets;
+struct Callback { Callback() { ++callbacks; } ~Callback() { --callbacks; } };
+void Fail(HRESULT error) { if (auto* shared = shared_state.load()) { InterlockedExchange(&shared->render_error, error); InterlockedExchange(&shared->visible, 0); } }
+bool Interacting(Shared* shared) {
+  return shared && Read(shared->alive) && Read(shared->visible) && !Read(shared->collapsed) && Read(shared->interactive) && Read(shared->presents) > 0 && !Read(shared->render_error) && GetForegroundWindow() == target_window;
+}
+bool Floating(Shared* shared) {
+  return shared && Read(shared->alive) && Read(shared->visible) && Read(shared->collapsed) && Read(shared->presents) > 0 && !Read(shared->render_error) && GetForegroundWindow() == target_window;
+}
+bool InsideEntry(Shared* shared, POINT point) {
+  const LONG size = Read(shared->entry_size);
+  return point.x >= shared->left && point.y >= shared->top && point.x < shared->left + size && point.y < shared->top + size;
+}
+bool SuppressFloatingLeft() {
+  auto* shared = shared_state.load();
+  if (!Floating(shared)) return false;
+  POINT point{}; GetCursorPos(&point); ScreenToClient(target_window, &point);
+  return floating_suppressed.load() || (!held_keys[VK_LBUTTON] && InsideEntry(shared, point));
+}
+uint32_t Modifiers() {
+  uint32_t flags = 0;
+  const auto state = [](int key) { return original_key_state ? original_key_state(key) : GetKeyState(key); };
+  for (const auto [key, flag] : {std::pair{VK_SHIFT, 1u << 1}, {VK_CONTROL, 1u << 2}, {VK_MENU, 1u << 3}, {VK_LBUTTON, 1u << 4}, {VK_MBUTTON, 1u << 5}, {VK_RBUTTON, 1u << 6}}) if (state(key) & 0x8000) flags |= flag;
+  if (state(VK_CAPITAL) & 1) flags |= 1;
+  if (state(VK_NUMLOCK) & 1) flags |= 1u << 8;
+  return flags;
+}
+LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  Callback active;
+  if (message == ime_message) {
+    if (wparam == 4) {
+      if (reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window, GWLP_WNDPROC)) == WindowProc) SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original_window_proc));
+      else retained_subclass = true;
+      subclass_installed = false;
+      return 1;
+    }
+    if (wparam == 2) {
+      for (int key = 8; key < 256; ++key) if (held_keys[key] || (original_async_key && (original_async_key(key) & 0x8000))) {
+        held_keys[key] = false;
+        CallWindowProcW(original_window_proc, window, key == VK_MENU ? WM_SYSKEYUP : WM_KEYUP, key, (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | 0xc0000001);
+      }
+      for (const auto [key, up] : {std::pair{VK_LBUTTON, WM_LBUTTONUP}, {VK_RBUTTON, WM_RBUTTONUP}, {VK_MBUTTON, WM_MBUTTONUP}}) if (held_keys[key] || (original_async_key && (original_async_key(key) & 0x8000))) { held_keys[key] = false; CallWindowProcW(original_window_proc, window, up, 0, 0); }
+      AcquireSRWLockExclusive(&cursor_lock); has_game_clip = GetClipCursor(&game_clip) != FALSE; ReleaseSRWLockExclusive(&cursor_lock);
+      original_clip_cursor(nullptr);
+      return 1;
+    }
+    if (wparam == 3) {
+      if (GetForegroundWindow() == target_window) { AcquireSRWLockShared(&cursor_lock); original_clip_cursor(has_game_clip ? &game_clip : nullptr); ReleaseSRWLockShared(&cursor_lock); }
+      return 1;
+    }
+    if (wparam == 1) {
+      floating_pressed = false; floating_suppressed = false; floating_raw_up = false;
+      for (int key = 1; key < 256; ++key) held_keys[key] = original_async_key && (original_async_key(key) & 0x8000);
+      if (!overlay_ime) { overlay_ime = ImmCreateContext(); if (overlay_ime) game_ime = ImmAssociateContext(window, overlay_ime); }
+    }
+    if (!wparam && overlay_ime) { ImmAssociateContext(window, game_ime); ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
+    return 1;
+  }
+  auto* shared = shared_state.load();
+  if (message == WM_KILLFOCUS || message == WM_CANCELMODE) { floating_pressed = false; floating_suppressed = false; floating_raw_up = false; }
+  if (Floating(shared)) {
+    const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    if (message == WM_SETCURSOR && SuppressFloatingLeft()) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+      const bool inside = InsideEntry(shared, point);
+      floating_pressed = inside; floating_suppressed = inside; floating_raw_up = false;
+      if (inside) return 0;
+    }
+    if (message == WM_LBUTTONUP && floating_pressed.exchange(false)) {
+      floating_suppressed = false; floating_raw_up = true;
+      if (InsideEntry(shared, point)) { Input input; input.message = kExpand; Push(*shared, input); }
+      return 0;
+    }
+    if (floating_suppressed && message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) wparam &= ~static_cast<WPARAM>(MK_LBUTTON);
+  }
+  if (shared && Interacting(shared)) {
+    if (message == WM_SETCURSOR) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
+    if (message == WM_INPUT) return DefWindowProcW(window, message, wparam, lparam);
+    Input input; input.message = message; input.wparam = wparam; input.lparam = lparam; input.modifiers = Modifiers();
+    if (message == WM_IME_COMPOSITION) {
+      const HIMC context = ImmGetContext(window);
+      if (context) {
+        for (const auto [flag, type] : {std::pair{GCS_RESULTSTR, kImeCommit}, std::pair{GCS_COMPSTR, kImeUpdate}}) if (lparam & flag) {
+          const auto bytes = ImmGetCompositionStringW(context, flag, nullptr, 0);
+          if (bytes >= 0 && bytes <= sizeof(input.text)) {
+            input.message = type; input.length = static_cast<unsigned>(bytes / sizeof(wchar_t));
+            ImmGetCompositionStringW(context, flag, input.text, bytes); Push(*shared, input);
+          }
+        }
+        COMPOSITIONFORM form{}; form.dwStyle = CFS_POINT; form.ptCurrentPos = {shared->left + Read(shared->ime_x), shared->top + Read(shared->ime_y)};
+        ImmSetCompositionWindow(context, &form); ImmReleaseContext(window, context);
+      }
+      return 0;
+    }
+    if (message == WM_IME_ENDCOMPOSITION) { input.message = kImeCancel; Push(*shared, input); }
+    if (message >= WM_KEYFIRST && message <= WM_KEYLAST) { Push(*shared, input); return 0; }
+    if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) {
+      input.modifiers &= ~((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
+      if (wparam & MK_SHIFT) input.modifiers |= 1u << 1;
+      if (wparam & MK_CONTROL) input.modifiers |= 1u << 2;
+      if (wparam & MK_LBUTTON) input.modifiers |= 1u << 4;
+      if (wparam & MK_MBUTTON) input.modifiers |= 1u << 5;
+      if (wparam & MK_RBUTTON) input.modifiers |= 1u << 6;
+      POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) ScreenToClient(window, &point);
+      input.x = point.x - shared->left; input.y = point.y - shared->top;
+      Push(*shared, input); return 0;
+    }
+  }
+  if (shared && (message == WM_KILLFOCUS || message == WM_CANCELMODE)) { Input input; input.message = kCaptureLost; Push(*shared, input); }
+  if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_KEYUP || message == WM_SYSKEYUP) && wparam < 256) held_keys[wparam] = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+  for (const auto [key, down, up] : {std::tuple{VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP}, {VK_RBUTTON, WM_RBUTTONDOWN, WM_RBUTTONUP}, {VK_MBUTTON, WM_MBUTTONDOWN, WM_MBUTTONUP}}) { if (message == down) held_keys[key] = true; if (message == up) held_keys[key] = false; }
+  return CallWindowProcW(original_window_proc, window, message, wparam, lparam);
+}
+LRESULT CALLBACK InstallOnWindow(int code, WPARAM wparam, LPARAM lparam) {
+  if (code >= 0 && install_requested.load()) {
+    const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
+    if (message->hwnd == target_window && message->message == ime_message && message->wParam == 100) {
+      // Both replacing the procedure and saving the previous procedure happen
+      // on the owning UI thread, so it cannot dispatch into a half-installed hook.
+      original_window_proc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(target_window, GWLP_WNDPROC));
+      const auto previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(target_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WindowProc)));
+      if (previous) { original_window_proc = previous; subclass_window = target_window; subclass_installed = true; }
+    }
+  }
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+SHORT WINAPI AsyncKey(int key) { Callback active; return Interacting(shared_state.load()) || (key == VK_LBUTTON && SuppressFloatingLeft()) ? 0 : original_async_key(key); }
+SHORT WINAPI KeyState(int key) { Callback active; return Interacting(shared_state.load()) || (key == VK_LBUTTON && SuppressFloatingLeft()) ? 0 : original_key_state(key); }
+BOOL WINAPI KeyboardState(PBYTE keys) { Callback active; const BOOL result = original_keyboard_state(keys); if (result && keys) { if (Interacting(shared_state.load())) std::memset(keys, 0, 256); else if (SuppressFloatingLeft()) keys[VK_LBUTTON] = 0; } return result; }
+BOOL WINAPI CursorPos(int x, int y) { Callback active; return Interacting(shared_state.load()) ? TRUE : original_cursor_pos(x, y); }
+BOOL WINAPI Clip(const RECT* rect) {
+  Callback active;
+  if (!Interacting(shared_state.load())) return original_clip_cursor(rect);
+  AcquireSRWLockExclusive(&cursor_lock); has_game_clip = rect != nullptr; if (rect) game_clip = *rect; ReleaseSRWLockExclusive(&cursor_lock);
+  return original_clip_cursor(nullptr);
+}
+HCURSOR WINAPI SetCursorHook(HCURSOR cursor) { Callback active; return original_set_cursor(Interacting(shared_state.load()) ? LoadCursorW(nullptr, IDC_ARROW) : cursor); }
+void ClearRawInput(RAWINPUT* input, UINT size) {
+  if (!Interacting(shared_state.load())) {
+    if (Floating(shared_state.load()) && input->header.dwType == RIM_TYPEMOUSE && size >= offsetof(RAWINPUT, data) + sizeof(RAWMOUSE)) {
+      auto& flags = input->data.mouse.usButtonFlags;
+      if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) floating_raw_up = false;
+      if (SuppressFloatingLeft()) flags &= ~(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP);
+      else if ((flags & RI_MOUSE_LEFT_BUTTON_UP) && floating_raw_up.exchange(false)) flags &= ~RI_MOUSE_LEFT_BUTTON_UP;
+    }
+    return;
+  }
+  if (input->header.dwType == RIM_TYPEMOUSE && size >= offsetof(RAWINPUT, data) + sizeof(RAWMOUSE)) input->data.mouse = {};
+  else if (input->header.dwType == RIM_TYPEKEYBOARD && size >= offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD)) { input->data.keyboard = {}; input->data.keyboard.VKey = 255; }
+}
+UINT WINAPI RawInput(HRAWINPUT handle, UINT command, LPVOID data, PUINT size, UINT header_size) {
+  Callback active;
+  const auto result = original_raw_input(handle, command, data, size, header_size);
+  if (command == RID_INPUT && data && result != UINT_MAX && result >= sizeof(RAWINPUTHEADER)) {
+    ClearRawInput(static_cast<RAWINPUT*>(data), result);
+  }
+  return result;
+}
+UINT WINAPI RawBuffer(PRAWINPUT data, PUINT size, UINT header_size) {
+  // The Windows SDK's 64-bit NEXTRAWINPUTBLOCK macro uses this type name.
+  using QWORD = uint64_t;
+  Callback active; const UINT capacity = size ? *size : 0;
+  const auto result = original_raw_buffer(data, size, header_size);
+  auto* shared = shared_state.load();
+  if (data && result != UINT_MAX && (Interacting(shared) || Floating(shared))) {
+    auto* input = data; const auto* end = reinterpret_cast<unsigned char*>(data) + capacity;
+    for (UINT index = 0; index < result && reinterpret_cast<unsigned char*>(input) + sizeof(RAWINPUTHEADER) <= end; ++index) {
+      const UINT bytes = input->header.dwSize;
+      if (bytes < sizeof(RAWINPUTHEADER) || reinterpret_cast<unsigned char*>(input) + bytes > end) break;
+      ClearRawInput(input, bytes); input = NEXTRAWINPUTBLOCK(input);
+    }
+  }
+  return result;
+}
+void Draw(IDXGISwapChain* chain) {
+  auto* shared = shared_state.load();
+  if (!shared || !Read(shared->alive) || !Read(shared->visible)) return;
+  DXGI_SWAP_CHAIN_DESC desc{};
+  if (FAILED(chain->GetDesc(&desc)) || desc.OutputWindow != target_window) return;
+  std::unique_lock lock(graphics_mutex, std::try_to_lock); if (!lock.owns_lock()) return;
+  const HRESULT result = renderer.Draw(chain, *shared);
+  if (FAILED(result) && result != E_PENDING) { InterlockedExchange(&shared->render_error, result); InterlockedExchange(&shared->visible, 0); }
+}
+HRESULT STDMETHODCALLTYPE Present11(IDXGISwapChain* chain, UINT interval, UINT flags) { Callback active; if (!(flags & DXGI_PRESENT_TEST)) { try { Draw(chain); } catch (...) { Fail(E_FAIL); } } return original_present11(chain, interval, flags); }
+HRESULT STDMETHODCALLTYPE Present12(IDXGISwapChain* chain, UINT interval, UINT flags) { Callback active; if (!(flags & DXGI_PRESENT_TEST)) { try { Draw(chain); } catch (...) { Fail(E_FAIL); } } return original_present12(chain, interval, flags); }
+HRESULT ResizeChain(Resize original, IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) {
+  { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
+  return original(chain, count, width, height, format, flags);
+}
+HRESULT STDMETHODCALLTYPE Resize11(IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) { Callback active; return ResizeChain(original_resize11, chain, count, width, height, format, flags); }
+HRESULT STDMETHODCALLTYPE Resize12(IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) { Callback active; return ResizeChain(original_resize12, chain, count, width, height, format, flags); }
+void RememberQueue(IUnknown* device, IDXGISwapChain* chain) {
+  if (!chain || !device) return;
+  ComPtr<ID3D12CommandQueue> queue;
+  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))) && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) chain->SetPrivateDataInterface(kPresentationQueue, queue.Get());
+}
+HRESULT STDMETHODCALLTYPE CreateSwapChain(IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** chain) {
+  Callback active; const HRESULT result = original_create_chain(factory, device, desc, chain);
+  if (SUCCEEDED(result) && chain) RememberQueue(device, *chain);
+  return result;
+}
+HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IDXGIFactory2* factory, IUnknown* device, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** chain) {
+  Callback active; const HRESULT result = original_create_hwnd_chain(factory, device, window, desc, fullscreen, output, chain);
+  if (SUCCEEDED(result) && chain) RememberQueue(device, *chain);
+  return result;
+}
+template<class T> bool Hook(void* target, T callback, T& original) {
+  const auto result = MH_CreateHook(target, reinterpret_cast<void*>(callback), reinterpret_cast<void**>(&original));
+  if (result != MH_OK) initialization_error = 0x20000000 + result;
+  else hook_targets.push_back(target);
+  return result == MH_OK;
+}
+bool InstallGraphics() {
+  const HINSTANCE instance = GetModuleHandleW(nullptr);
+  WNDCLASSW wc{}; wc.hInstance = instance; wc.lpszClassName = L"XinGameMate.GraphicsProbe"; wc.lpfnWndProc = DefWindowProcW;
+  RegisterClassW(&wc);
+  HWND window = CreateWindowW(wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, instance, nullptr);
+  if (!window) return false;
+  DXGI_SWAP_CHAIN_DESC desc{}; desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 1;
+  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount = 2; desc.OutputWindow = window; desc.Windowed = TRUE; desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+  ComPtr<IDXGISwapChain> chain; ComPtr<ID3D11Device> device;
+  HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, nullptr);
+  if (FAILED(hr)) initialization_error = hr;
+  bool ok = false; void* present11 = nullptr; void* resize11 = nullptr;
+  if (SUCCEEDED(hr)) {
+    auto** table = *reinterpret_cast<void***>(chain.Get()); present11 = table[8]; resize11 = table[13];
+    ok = Hook(table[8], Present11, original_present11) && Hook(table[13], Resize11, original_resize11);
+  }
+  chain.Reset(); device.Reset();
+  ComPtr<ID3D12Device> device12; ComPtr<ID3D12CommandQueue> queue; ComPtr<IDXGIFactory> factory;
+  D3D12_COMMAND_QUEUE_DESC queue_desc{}; queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device12))) &&
+      SUCCEEDED(device12->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) && SUCCEEDED(CreateDXGIFactory(IID_PPV_ARGS(&factory)))) {
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    hr = factory->CreateSwapChain(queue.Get(), &desc, &chain);
+    if (SUCCEEDED(hr)) {
+      auto** table = *reinterpret_cast<void***>(chain.Get());
+      if (table[8] != present11) ok = ok && Hook(table[8], Present12, original_present12);
+      if (table[13] != resize11) ok = ok && Hook(table[13], Resize12, original_resize12);
+    } else { initialization_error = hr; ok = false; }
+  }
+  if (factory) {
+    auto** table = *reinterpret_cast<void***>(factory.Get());
+    ok = ok && Hook(table[10], CreateSwapChain, original_create_chain);
+    ComPtr<IDXGIFactory2> factory2;
+    if (SUCCEEDED(factory.As(&factory2))) { auto** methods = *reinterpret_cast<void***>(factory2.Get()); ok = ok && Hook(methods[15], CreateSwapChainForHwnd, original_create_hwnd_chain); }
+  }
+  chain.Reset(); queue.Reset(); device12.Reset(); factory.Reset();
+  DestroyWindow(window); UnregisterClassW(wc.lpszClassName, instance);
+  return ok;
+}
+}
+
+// Initialization is an explicit exported worker, never DllMain: CEF, Direct3D,
+// hooks, waits and window operations must not run under the loader lock.
+extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
+  if (running.exchange(true)) return ERROR_ALREADY_EXISTS;
+  initialization_error = 0;
+  const auto* name = static_cast<const wchar_t*>(parameter);
+  HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+  auto* shared = mapping ? static_cast<Shared*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared))) : nullptr;
+  if (!shared || !Valid(*shared)) { if (shared) UnmapViewOfFile(shared); if (mapping) CloseHandle(mapping); running = false; return ERROR_INVALID_DATA; }
+  if (retained_subclass && IsWindow(subclass_window)) {
+    InterlockedExchange(&shared->error, ERROR_BUSY); InterlockedExchange(&shared->ready, -1);
+    UnmapViewOfFile(shared); CloseHandle(mapping); running = false; return ERROR_BUSY;
+  }
+  target_window = reinterpret_cast<HWND>(shared->target_window);
+  retained_subclass = false;
+  DWORD pid = 0; GetWindowThreadProcessId(target_window, &pid);
+  HANDLE host = OpenProcess(SYNCHRONIZE, FALSE, shared->host_pid);
+  bool ok = host && IsWindow(target_window) && pid == GetCurrentProcessId();
+  bool subclassed = false;
+  ime_message = RegisterWindowMessageW(L"XinGameMate.Overlay.IME.v1");
+  const auto initialized = MH_Initialize();
+  if (initialized == MH_ERROR_ALREADY_INITIALIZED) { for (void* target : hook_targets) MH_RemoveHook(target); hook_targets.clear(); }
+  ok = ok && (initialized == MH_OK || initialized == MH_ERROR_ALREADY_INITIALIZED) && InstallGraphics();
+  ok = ok && Hook(reinterpret_cast<void*>(GetAsyncKeyState), AsyncKey, original_async_key) &&
+      Hook(reinterpret_cast<void*>(GetKeyState), KeyState, original_key_state) && Hook(reinterpret_cast<void*>(GetKeyboardState), KeyboardState, original_keyboard_state) &&
+      Hook(reinterpret_cast<void*>(SetCursorPos), CursorPos, original_cursor_pos) && Hook(reinterpret_cast<void*>(ClipCursor), Clip, original_clip_cursor) &&
+      Hook(reinterpret_cast<void*>(SetCursor), SetCursorHook, original_set_cursor) &&
+      Hook(reinterpret_cast<void*>(GetRawInputData), RawInput, original_raw_input) && Hook(reinterpret_cast<void*>(GetRawInputBuffer), RawBuffer, original_raw_buffer);
+  if (ok) {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(InstallOnWindow), &module);
+    subclass_installed = false; install_requested = true;
+    const HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, InstallOnWindow, module, GetWindowThreadProcessId(target_window, nullptr));
+    DWORD_PTR response = 0;
+    if (hook) { SendMessageTimeoutW(target_window, ime_message, 100, 0, SMTO_ABORTIFHUNG, 1000, &response); UnhookWindowsHookEx(hook); }
+    install_requested = false;
+    ok = subclass_installed.load();
+    subclassed = ok;
+  }
+  if (ok) {
+    shared_state = shared;
+    DWORD_PTR response = 0; SendMessageTimeoutW(target_window, ime_message, 1, 0, SMTO_ABORTIFHUNG, 1000, &response);
+    ok = MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+  }
+  InterlockedExchange(&shared->error, ok ? 0 : initialization_error ? initialization_error : ERROR_NOT_SUPPORTED);
+  InterlockedExchange(&shared->ready, ok ? 1 : -1);
+  bool previous_interaction = false;
+  while (ok && Read(shared->alive) && IsWindow(target_window) && WaitForSingleObject(host, 0) == WAIT_TIMEOUT) {
+    const bool interactive = Interacting(shared);
+    if (interactive != previous_interaction) {
+      if (interactive) {
+        DWORD_PTR released = 0; SendMessageTimeoutW(target_window, ime_message, 2, 0, SMTO_ABORTIFHUNG, 1000, &released);
+      } else {
+        DWORD_PTR restored = 0; SendMessageTimeoutW(target_window, ime_message, 3, 0, SMTO_ABORTIFHUNG, 1000, &restored);
+        Input input; input.message = kCaptureLost; Push(*shared, input);
+      }
+      previous_interaction = interactive;
+    }
+    Sleep(10);
+  }
+  shared_state = nullptr;
+  DWORD_PTR response = 0;
+  if (subclassed && IsWindow(target_window)) { SendMessageTimeoutW(target_window, ime_message, 3, 0, SMTO_ABORTIFHUNG, 1000, &response); SendMessageTimeoutW(target_window, ime_message, 0, 0, SMTO_ABORTIFHUNG, 1000, &response); }
+  MH_DisableHook(MH_ALL_HOOKS);
+  if (subclassed && IsWindow(target_window)) { SendMessageTimeoutW(target_window, ime_message, 4, 0, SMTO_ABORTIFHUNG, 1000, &response); if (subclass_installed.load()) retained_subclass = true; }
+  while (callbacks.load()) Sleep(1);
+  { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
+  InterlockedExchange(&shared->ready, 0);
+  if (host) CloseHandle(host);
+  UnmapViewOfFile(shared); CloseHandle(mapping); running = false;
+  // Stay mapped but inert until the game exits. Unloading while a third-party
+  // window subclass still chains to our procedure would invalidate its code.
+  return ok ? ERROR_SUCCESS : ERROR_NOT_SUPPORTED;
+}

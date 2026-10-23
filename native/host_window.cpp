@@ -79,6 +79,7 @@ bool HostWindow::Create(HINSTANCE instance) {
                          monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
                          width, height, nullptr, nullptr, instance, this);
   if (!hwnd_) { Log("window.create_failed", static_cast<int>(GetLastError())); return false; }
+  if (companion_) surface_ = new OffscreenView(hwnd_);
   const BOOL dark = FALSE;
   DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
   if (!companion_) {
@@ -123,6 +124,9 @@ void HostWindow::RemoveTray() {
 }
 
 void HostWindow::Show() {
+  if (collapsed_ && collapse_requested_) { collapse_requested_(false); return; }
+  if (surface_) surface_->SetInteraction(true);
+  if (shown_) shown_();
   ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(hwnd_);
   if (browser_) browser_->GetHost()->SetFocus(true);
@@ -132,11 +136,54 @@ void HostWindow::Show() {
 bool HostWindow::Hide() {
   if ((!tray_available_ && !companion_) || exiting_) return false;
   ShowWindow(hwnd_, SW_HIDE);
+  if (hidden_) hidden_();
   Log("window.hidden");
   return true;
 }
 
-void HostWindow::Minimize() { ShowWindow(hwnd_, SW_MINIMIZE); }
+void HostWindow::Minimize() {
+  if (companion_ && collapse_requested_) collapse_requested_(true);
+  else ShowWindow(hwnd_, SW_MINIMIZE);
+}
+
+void HostWindow::SetCollapsed(bool collapsed) {
+  if (!companion_ || collapsed_ == collapsed || exiting_) return;
+  RECT previous{}; GetWindowRect(hwnd_, &previous);
+  const auto style = GetWindowLongPtrW(hwnd_, GWL_STYLE), ex_style = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+  if (collapsed) { expanded_bounds_ = previous; expanded_style_ = style; expanded_ex_style_ = ex_style; }
+  const auto set_style = [&](int index, LONG_PTR value) {
+    SetLastError(ERROR_SUCCESS);
+    return SetWindowLongPtrW(hwnd_, index, value) != 0 || GetLastError() == ERROR_SUCCESS;
+  };
+  collapsed_ = collapsed;
+  if (surface_) surface_->SetCollapsed(collapsed);
+  const int size = MulDiv(44, GetDpiForWindow(hwnd_), 96);
+  const RECT bounds = collapsed ? RECT{previous.left, previous.top, previous.left + size, previous.top + size} : expanded_bounds_;
+  const auto next_ex_style = collapsed ? (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW : expanded_ex_style_;
+  if (!set_style(GWL_STYLE, collapsed ? (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP : expanded_style_) ||
+      !set_style(GWL_EXSTYLE, next_ex_style) ||
+      !SetWindowPos(hwnd_, collapsed || (next_ex_style & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                    bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_FRAMECHANGED | SWP_NOACTIVATE)) {
+    const auto error = GetLastError();
+    collapsed_ = !collapsed;
+    set_style(GWL_STYLE, style); set_style(GWL_EXSTYLE, ex_style);
+    if (surface_) surface_->SetCollapsed(collapsed_);
+    SetWindowPos(hwnd_, ex_style & WS_EX_TOPMOST ? HWND_TOPMOST : HWND_NOTOPMOST, previous.left, previous.top,
+                 previous.right - previous.left, previous.bottom - previous.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    Log("companion.collapse_failed", error);
+    throw std::runtime_error("无法调整伴侣窗口，请重试。");
+  }
+  if (!collapsed) ResizeBrowser();
+  ExecuteUiScript(collapsed
+      ? "window.dispatchEvent(new CustomEvent('gamemate-companion-state',{detail:{collapsed:true}}));"
+      : "window.dispatchEvent(new CustomEvent('gamemate-companion-state',{detail:{collapsed:false}}));");
+}
+
+void HostWindow::SetSessionPage(const std::string& page) {
+  ExecuteUiScript(page == "search"
+      ? "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'search'}}));"
+      : "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'records'}}));");
+}
 
 void HostWindow::ToggleMaximize() { ShowWindow(hwnd_, maximized() ? SW_RESTORE : SW_MAXIMIZE); }
 
@@ -164,6 +211,7 @@ void HostWindow::SetDraggableRegions(const std::vector<CefDraggableRegion>& regi
 
 void HostWindow::BrowserCreated(CefRefPtr<CefBrowser> browser) {
   browser_ = browser;
+  if (surface_) surface_->SetBrowser(browser);
   ResizeBrowser();
   UpdateChildHitTesting(true);
   if (!pending_url_.empty()) browser_->GetMainFrame()->LoadURL(pending_url_);
@@ -178,13 +226,15 @@ void HostWindow::BrowserClosed() {
   close_dialog_open_ = false;
   UpdateChildHitTesting(false);
   browser_ = nullptr;
+  if (surface_) { surface_->SetBrowser(nullptr); if (hwnd_) DestroyWindow(hwnd_); }
   RemoveTray();
   Log("browser.closed");
   closed_();
 }
 
 void HostWindow::ResizeBrowser() {
-  if (!browser_) return;
+  if (!browser_ || collapsed_) return;
+  if (surface_) { surface_->Resize(); return; }
   RECT bounds{};
   GetClientRect(hwnd_, &bounds);
   SetWindowPos(browser_->GetHost()->GetWindowHandle(), nullptr, 0, 0, bounds.right, bounds.bottom,
@@ -216,7 +266,7 @@ void HostWindow::Navigate(const std::string& url, const std::wstring& title) {
 
 void HostWindow::ConfirmClose() {
   if (exiting_ || close_dialog_open_) return;
-  if (companion_) { Hide(); return; }
+  if (companion_) { if (!close_requested_ || !close_requested_()) Minimize(); return; }
   std::string action = "ask";
   try { action = library_->Preference("closeAction", "ask"); }
   catch (...) { Log("settings.close_action_unavailable"); }
@@ -256,13 +306,13 @@ void HostWindow::UiLoading() {
   ui_ready_ = false;
   close_dialog_open_ = false;
   if (draggable_region_) SetRectRgn(draggable_region_, 0, 0, 0, 0);
-  SetTimer(hwnd_, kUiReadyTimer, 10000, nullptr);
+  SetTimer(hwnd_, kUiReadyTimer, 30000, nullptr);
 }
 
 void HostWindow::UiReady() { ui_ready_ = true; KillTimer(hwnd_, kUiReadyTimer); }
 
 bool HostWindow::ExecuteUiScript(const char* script) {
-  if (companion_ || !ui_ready_ || exiting_ || !browser_) return false;
+  if (!ui_ready_ || exiting_ || !browser_) return false;
   const auto frame = browser_->GetMainFrame();
   if (!frame || !frame->IsMain() || !IsTrustedDocument(frame->GetURL().ToString())) return false;
   frame->ExecuteJavaScript(script, kUiUrl, 1);
@@ -381,7 +431,18 @@ LRESULT CALLBACK HostWindow::WindowProc(HWND hwnd, UINT message, WPARAM wparam, 
 
 LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
   if (taskbar_created_ && message == taskbar_created_) { AddTray(); return 0; }
+  LRESULT surface_result = 0;
+  if (surface_ && surface_->HandleMessage(message, wparam, lparam, surface_result)) return surface_result;
   switch (message) {
+    case WM_PAINT:
+      if (surface_) { PAINTSTRUCT paint{}; const auto dc = BeginPaint(hwnd_, &paint); surface_->Paint(dc); EndPaint(hwnd_, &paint); return 0; }
+      return DefWindowProcW(hwnd_, message, wparam, lparam);
+    case WM_PRINTCLIENT:
+      if (surface_) { surface_->Paint(reinterpret_cast<HDC>(wparam)); return 0; }
+      return DefWindowProcW(hwnd_, message, wparam, lparam);
+    case WM_ERASEBKGND:
+      if (surface_) return 1;
+      return DefWindowProcW(hwnd_, message, wparam, lparam);
     case WM_NCCALCSIZE:
       if (!companion_ && wparam) return 0;
       return DefWindowProcW(hwnd_, message, wparam, lparam);
@@ -402,7 +463,9 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_GETMINMAXINFO: {
       auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
       const UINT dpi = GetDpiForWindow(hwnd_);
+      if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); limits->ptMinTrackSize = limits->ptMaxTrackSize = {size, size}; return 0; }
       limits->ptMinTrackSize = {MulDiv(companion_ ? 400 : 640, dpi, 96), MulDiv(460, dpi, 96)};
+      if (companion_) limits->ptMaxTrackSize = {overlay::kMaxWidth, overlay::kMaxHeight};
       if (!companion_) {
         MONITORINFO monitor{sizeof(monitor)};
         if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) {

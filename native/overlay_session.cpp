@@ -1,0 +1,308 @@
+#include "overlay_session.h"
+
+#include <tlhelp32.h>
+#include <objbase.h>
+#include <stdexcept>
+#include "include/cef_parser.h"
+#include "game_library.h"
+#include "game_sessions.h"
+#include "runtime.h"
+
+namespace gamemate {
+namespace {
+constexpr wchar_t kClass[] = L"XinGameMate.OverlayControl";
+std::filesystem::path HookPath() {
+  wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+  return std::filesystem::path(path).parent_path() / L"XinGameMate.Overlay.dll";
+}
+uintptr_t RemoteModule(DWORD pid, const std::wstring& name) {
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
+  MODULEENTRY32W entry{sizeof(entry)}; uintptr_t result = 0;
+  if (Module32FirstW(snapshot, &entry)) do { if (_wcsicmp(entry.szModule, name.c_str()) == 0) { result = reinterpret_cast<uintptr_t>(entry.modBaseAddr); break; } } while (Module32NextW(snapshot, &entry));
+  CloseHandle(snapshot); return result;
+}
+}
+OverlaySession::OverlaySession(HINSTANCE instance, bool test_mode, std::function<void(bool)> visibility_changed, std::function<void(bool)> collapse_requested)
+    : test_mode_(test_mode), visibility_changed_(std::move(visibility_changed)), collapse_requested_(std::move(collapse_requested)) {
+  WNDCLASSW wc{}; wc.lpfnWndProc = WindowProc; wc.hInstance = instance; wc.lpszClassName = kClass;
+  RegisterClassW(&wc);
+  window_ = CreateWindowW(kClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
+  if (!window_) { error_ = "无法创建覆盖控制窗口。"; return; }
+  const bool toggle = RegisterHotKey(window_, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != FALSE;
+  const bool mode = RegisterHotKey(window_, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M') != FALSE;
+  hotkeys_ = toggle && mode;
+  if (!hotkeys_) { UnregisterHotKey(window_, 1); UnregisterHotKey(window_, 2); error_ = "覆盖快捷键被占用，请关闭占用 Ctrl+Alt+Space 或 Ctrl+Alt+M 的程序后重开软件。"; Log("overlay.hotkey_failed", GetLastError()); }
+  SetTimer(window_, 1, 16, nullptr);
+}
+OverlaySession::~OverlaySession() {
+  Stop();
+  if (surface_) { surface_->SetFrameSink({}); surface_->SetImeSink({}); }
+  if (window_) { KillTimer(window_, 1); UnregisterHotKey(window_, 1); UnregisterHotKey(window_, 2); DestroyWindow(window_); }
+  UnregisterClassW(kClass, GetModuleHandleW(nullptr));
+}
+void OverlaySession::Select(HWND desktop, CefRefPtr<OffscreenView> surface, const GameEntry& entry) {
+  desktop_ = desktop;
+  allowed_target_.clear(); allow_directory_ = false;
+  if (entry.source == "steam" && entry.identity.starts_with("steam:")) {
+    allowed_target_ = CefString(entry.identity.substr(6)).ToWString(); allow_directory_ = true;
+  } else if (entry.source == "manual") {
+    allowed_target_ = ResolveLaunchProgram(entry);
+  }
+  if (surface_ != surface) {
+    if (surface_) { surface_->SetFrameSink({}); surface_->SetImeSink({}); }
+    surface_ = surface;
+    if (surface_) surface_->SetFrameSink([this](const void* pixels, int width, int height) { if (shared_) overlay::Publish(*shared_, pixels, width, height); });
+    if (surface_) surface_->SetImeSink([this](int x, int y) { if (shared_) { InterlockedExchange(&shared_->ime_x, x); InterlockedExchange(&shared_->ime_y, y); } });
+  }
+}
+void OverlaySession::Stop() {
+  if (shared_) InterlockedExchange(&shared_->alive, 0);
+  if (worker_.joinable()) worker_.join();
+  if (remote_thread_) {
+    const auto result = WaitForSingleObject(remote_thread_, 3000);
+    if (result == WAIT_OBJECT_0 && process_ && remote_parameter_) VirtualFreeEx(process_, remote_parameter_, 0, MEM_RELEASE);
+    else if (result != WAIT_OBJECT_0) Log("overlay.detach_pending", result);
+    CloseHandle(remote_thread_); remote_thread_ = nullptr;
+  } else if (process_ && remote_parameter_) VirtualFreeEx(process_, remote_parameter_, 0, MEM_RELEASE);
+  remote_parameter_ = nullptr;
+  if (process_) { CloseHandle(process_); process_ = nullptr; }
+  if (shared_) { UnmapViewOfFile(shared_); shared_ = nullptr; }
+  if (mapping_) { CloseHandle(mapping_); mapping_ = nullptr; }
+  if (surface_) surface_->SetInteraction(true);
+  std::lock_guard lock(mutex_); phase_ = "idle"; if (hotkeys_) error_.clear();
+}
+void OverlaySession::SetMode(bool interactive) {
+  interactive = interactive && !collapsed_;
+  if (shared_) InterlockedExchange(&shared_->interactive, interactive ? 1 : 0);
+  if (surface_) surface_->SetInteraction(interactive);
+}
+bool OverlaySession::attached() const {
+  return shared_ && overlay::Read(shared_->alive) && overlay::Read(shared_->ready) == 1 && overlay::Read(shared_->presents) > 0 && !overlay::Read(shared_->render_error);
+}
+void OverlaySession::SetCollapsed(bool collapsed) {
+  collapsed_ = collapsed;
+  if (shared_) {
+    InterlockedExchange(&shared_->entry_size, MulDiv(44, GetDpiForWindow(desktop_), 96));
+    InterlockedExchange(&shared_->collapsed, collapsed ? 1 : 0);
+    InterlockedExchange(&shared_->visible, 1);
+    SetMode(!collapsed);
+  } else if (surface_) surface_->SetInteraction(true);
+  visibility_changed_(!collapsed);
+}
+void OverlaySession::RequestCollapse(bool collapsed) {
+  try { collapse_requested_(collapsed); }
+  catch (const std::exception& reason) { std::lock_guard lock(mutex_); error_ = reason.what(); Log("overlay.collapse_failed"); }
+}
+void OverlaySession::Hide() {
+  if (shared_) InterlockedExchange(&shared_->visible, 0);
+  if (surface_) surface_->SetInteraction(false);
+  visibility_changed_(false);
+}
+bool OverlaySession::MatchesTarget(HWND target, bool test_target) {
+  const auto captured = GameSessions::Capture(target);
+  return captured && MatchesProcess(*captured, test_target);
+}
+bool OverlaySession::MatchesProcess(const GameProcess& target, bool test_target) {
+  std::error_code error;
+  const auto path = std::filesystem::weakly_canonical(target.executable, error);
+  if (error) return false;
+  if (test_target) {
+    if (!test_mode_) return false;
+    const auto expected = std::filesystem::weakly_canonical(HookPath().parent_path().parent_path().parent_path() / L"Release" / L"overlay_tests.exe", error);
+    return !error && _wcsicmp(path.c_str(), expected.c_str()) == 0;
+  }
+  for (const auto& confirmed : confirmed_targets_) {
+    const auto allowed = std::filesystem::weakly_canonical(confirmed, error);
+    if (!error && _wcsicmp(path.c_str(), allowed.c_str()) == 0) return true;
+  }
+  if (allowed_target_.empty()) return false;
+  const auto allowed = std::filesystem::weakly_canonical(allowed_target_, error);
+  if (error) return false;
+  if (!allow_directory_) return _wcsicmp(path.c_str(), allowed.c_str()) == 0;
+  auto target_text = path.wstring(), allowed_text = allowed.wstring();
+  std::transform(target_text.begin(), target_text.end(), target_text.begin(), towlower);
+  std::transform(allowed_text.begin(), allowed_text.end(), allowed_text.begin(), towlower);
+  if (allowed_text.back() != L'\\') allowed_text += L'\\';
+  return target_text.starts_with(allowed_text);
+}
+void OverlaySession::Toggle(HWND target, bool test_target) {
+  if (!surface_ || !desktop_) return;
+  HWND foreground = target ? target : GetAncestor(GetForegroundWindow(), GA_ROOT);
+  DWORD pid = 0; GetWindowThreadProcessId(foreground, &pid);
+  if (!test_target && reveal_target_ && (foreground != reveal_target_->window || !GameSessions::IsCurrent(*reveal_target_))) {
+    std::lock_guard lock(mutex_); error_ = "唤出前的游戏进程已变化，请重新唤出。"; return;
+  }
+  if (shared_ && overlay::Read(shared_->ready) == 1 && overlay::Read(shared_->presents) > 0 && !overlay::Read(shared_->render_error) && overlay::Read(shared_->alive) && IsWindow(reinterpret_cast<HWND>(shared_->target_window)) && (foreground == reinterpret_cast<HWND>(shared_->target_window) || pid == GetCurrentProcessId())) {
+    RequestCollapse(overlay::Read(shared_->visible) && !collapsed_);
+    return;
+  }
+  if (!foreground || pid == GetCurrentProcessId()) {
+    RequestCollapse(IsWindowVisible(desktop_) && !collapsed_);
+    return;
+  }
+  const auto captured = !test_target && reveal_target_ ? reveal_target_ : GameSessions::Capture(foreground);
+  if (!captured || !MatchesProcess(*captured, test_target)) {
+    std::lock_guard lock(mutex_); error_ = "当前前台程序与所选游戏不匹配。请切回该游戏；手动添加时请选择实际游戏程序。";
+    Log("overlay.target_mismatch"); return;
+  }
+  if (collapsed_) RequestCollapse(false);
+  Stop();
+  if (!GameSessions::IsCurrent(*captured)) { std::lock_guard lock(mutex_); error_ = "原游戏进程已变化，请重新唤出。"; return; }
+  // Preparing a different companion can activate its desktop window. Return focus
+  // to the original, validated process before waiting for game presentation.
+  if (IsIconic(foreground)) ShowWindow(foreground, SW_RESTORE);
+  if (GetAncestor(GetForegroundWindow(), GA_ROOT) != foreground && !SetForegroundWindow(foreground)) {
+    std::lock_guard lock(mutex_); error_ = "Windows 未允许将焦点交回游戏，请切回游戏后重新唤出。"; return;
+  }
+  GUID guid{}; CoCreateGuid(&guid); wchar_t token[40]{}; StringFromGUID2(guid, token, 40);
+  const std::wstring name = L"Local\\XinGameMate.Overlay." + std::wstring(token);
+  mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(overlay::Shared), name.c_str());
+  shared_ = mapping_ ? static_cast<overlay::Shared*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlay::Shared))) : nullptr;
+  if (!shared_) { std::lock_guard lock(mutex_); phase_ = "failed"; error_ = "无法创建覆盖画面通道。"; return; }
+  new (shared_) overlay::Shared;
+  shared_->entry_size = MulDiv(44, GetDpiForWindow(desktop_), 96);
+  shared_->host_pid = GetCurrentProcessId(); shared_->target_window = reinterpret_cast<uint64_t>(foreground);
+  surface_->SetFrameSink([this](const void* pixels, int width, int height) { if (shared_) overlay::Publish(*shared_, pixels, width, height); });
+  attach_started_ = GetTickCount64();
+  {
+    std::lock_guard lock(mutex_); phase_ = "attaching"; error_.clear();
+  }
+  worker_ = std::thread([this, foreground, name, captured]() {
+    try {
+      if (!GameSessions::IsCurrent(*captured)) throw std::runtime_error("原游戏进程已变化，请重新唤出。");
+      Attach(foreground, name, captured->created);
+    }
+    catch (const std::exception& reason) { InterlockedExchange(&shared_->alive, 0); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = reason.what(); Log("overlay.attach_failed", GetLastError()); }
+  });
+}
+void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint64_t created) {
+  DWORD pid = 0; GetWindowThreadProcessId(target, &pid);
+  process_ = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
+  if (!process_) throw std::runtime_error("无法接入当前程序。请保持正常游戏权限和保护设置；该环境的覆盖能力尚未验证。");
+  FILETIME started{}, ended{}, kernel_time{}, user_time{};
+  if (!GetProcessTimes(process_, &started, &ended, &kernel_time, &user_time) ||
+      ((static_cast<uint64_t>(started.dwHighDateTime) << 32) | started.dwLowDateTime) != created) throw std::runtime_error("原游戏进程已变化，请重新唤出。");
+  USHORT machine = 0, native = 0;
+  if (!IsWow64Process2(process_, &machine, &native) || machine != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_AMD64) throw std::runtime_error("当前覆盖组件仅支持 Windows x64 程序。");
+  const auto dll = HookPath();
+  if (!std::filesystem::is_regular_file(dll)) throw std::runtime_error("原生覆盖组件缺失，请重新构建或恢复程序文件。");
+  const std::wstring path = dll.wstring();
+  const size_t bytes = (path.size() + 1) * sizeof(wchar_t);
+  void* remote_path = VirtualAllocEx(process_, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  if (!remote_path || !WriteProcessMemory(process_, remote_path, path.c_str(), bytes, nullptr)) { if (remote_path) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw std::runtime_error("无法准备原生覆盖组件。"); }
+  const auto kernel = GetModuleHandleW(L"kernel32.dll");
+  const auto loader = GetProcAddress(kernel, "LoadLibraryW");
+  HMODULE loader_module = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(loader), &loader_module);
+  wchar_t loader_name[MAX_PATH]{}; GetModuleFileNameW(loader_module, loader_name, MAX_PATH);
+  const uintptr_t remote_base = RemoteModule(pid, std::filesystem::path(loader_name).filename().wstring());
+  const auto remote_loader = reinterpret_cast<LPTHREAD_START_ROUTINE>(remote_base + reinterpret_cast<uintptr_t>(loader) - reinterpret_cast<uintptr_t>(loader_module));
+  HANDLE load = remote_base ? CreateRemoteThread(process_, nullptr, 0, remote_loader, remote_path, 0, nullptr) : nullptr;
+  if (!load) { VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw std::runtime_error("当前程序不允许加载覆盖组件，接入未完成。"); }
+  const auto wait = WaitForSingleObject(load, 3000); CloseHandle(load);
+  if (wait == WAIT_OBJECT_0) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE);
+  else throw std::runtime_error("覆盖组件加载超时，接入未完成。");
+  const uintptr_t module = RemoteModule(pid, dll.filename().wstring());
+  if (!module) throw std::runtime_error("覆盖组件未能加载，当前环境尚未通过兼容验证。");
+  HMODULE local = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+  const auto entry = local ? GetProcAddress(local, "StartOverlay") : nullptr;
+  const uintptr_t offset = entry ? reinterpret_cast<uintptr_t>(entry) - reinterpret_cast<uintptr_t>(local) : 0;
+  if (local) FreeLibrary(local);
+  if (!offset) throw std::runtime_error("覆盖组件入口不完整，请重新构建。");
+  // Derive the random mapping name from its creation, never from a predictable
+  // PID. The worker receives an owned remote copy until it has exited.
+  const size_t name_bytes = (mapping_name.size() + 1) * sizeof(wchar_t);
+  remote_parameter_ = VirtualAllocEx(process_, nullptr, name_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  if (!remote_parameter_ || !WriteProcessMemory(process_, remote_parameter_, mapping_name.c_str(), name_bytes, nullptr)) throw std::runtime_error("无法建立覆盖通道。");
+  remote_thread_ = CreateRemoteThread(process_, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(module + offset), remote_parameter_, 0, nullptr);
+  if (!remote_thread_) throw std::runtime_error("无法启动覆盖组件，接入未完成。");
+  for (unsigned attempt = 0; attempt < 400 && overlay::Read(shared_->alive); ++attempt) {
+    const auto ready = overlay::Read(shared_->ready);
+    if (ready == 1) { PostMessageW(window_, WM_APP + 1, 0, 0); return; }
+    if (ready == -1 || WaitForSingleObject(remote_thread_, 0) == WAIT_OBJECT_0) break;
+    Sleep(10);
+  }
+  throw std::runtime_error("当前图形呈现路径未能接入，覆盖效果尚未验证。");
+}
+void OverlaySession::Poll() {
+  if (!shared_ || !surface_) return;
+  const auto failure = overlay::Read(shared_->render_error);
+  if (failure) {
+    std::lock_guard lock(mutex_);
+    if (phase_ != "failed") { phase_ = "failed"; error_ = "图形覆盖绘制失败，请重新唤出伴侣后重试。当前游戏兼容性仍待验证。"; Log("overlay.render_failed", failure); }
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (phase_ == "attaching" && overlay::Read(shared_->presents) > 0 && !failure) {
+      phase_ = "attached"; ShowWindow(desktop_, SW_HIDE); visibility_changed_(!collapsed_); Log("overlay.presenting");
+    } else if (phase_ == "attaching" && GetTickCount64() - attach_started_ > 8000) {
+      phase_ = "failed"; error_ = "当前画面通道未能接入，请重新唤出伴侣后重试。该游戏的覆盖兼容性待验证。";
+      InterlockedExchange(&shared_->alive, 0); Log("overlay.no_presentation");
+    }
+  }
+  overlay::Input input;
+  for (unsigned count = 0; count < overlay::kInputCapacity && overlay::Pop(*shared_, input); ++count) {
+    if (input.message == overlay::kExpand) { if (collapsed_ && overlay::Read(shared_->visible)) RequestCollapse(false); }
+    else surface_->SendInput(input);
+  }
+  if (overlay::Read(shared_->dropped_inputs)) { overlay::Input cancel; cancel.message = overlay::kCaptureLost; surface_->SendInput(cancel); InterlockedExchange(&shared_->dropped_inputs, 0); Log("overlay.input_queue_full"); }
+}
+std::string OverlaySession::Status() {
+  auto result = CefDictionaryValue::Create();
+  { std::lock_guard lock(mutex_); result->SetString("phase", phase_); result->SetString("error", error_); }
+  result->SetBool("hotkeys", hotkeys_);
+  result->SetBool("collapsed", collapsed_);
+  result->SetBool("visible", shared_ && overlay::Read(shared_->visible));
+  result->SetBool("interactive", !shared_ || overlay::Read(shared_->interactive));
+  result->SetInt("api", shared_ ? overlay::Read(shared_->api) : 0);
+  result->SetInt("presents", shared_ ? overlay::Read(shared_->presents) : 0);
+  result->SetBool("dxgiFullscreen", shared_ && overlay::Read(shared_->fullscreen));
+  result->SetInt("renderError", shared_ ? overlay::Read(shared_->render_error) : 0);
+  result->SetInt("initializationError", shared_ ? overlay::Read(shared_->error) : 0);
+  result->SetInt("inputRead", shared_ ? overlay::Read(shared_->input_read) : 0);
+  result->SetInt("inputWrite", shared_ ? overlay::Read(shared_->input_write) : 0);
+  result->SetInt("frameWidth", shared_ ? shared_->width : 0);
+  result->SetInt("frameHeight", shared_ ? shared_->height : 0);
+  result->SetInt("frames", shared_ ? overlay::Read(shared_->frame_number) : 0);
+  result->SetInt("uiFrames", surface_ ? surface_->ui_frames() : 0);
+  result->SetInt("webFrames", surface_ ? surface_->web_frames() : 0);
+  wchar_t target_class[128]{};
+  if (shared_) GetClassNameW(reinterpret_cast<HWND>(shared_->target_window), target_class, 128);
+  result->SetString("targetClass", target_class);
+  auto value = CefValue::Create(); value->SetDictionary(result); return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+}
+LRESULT CALLBACK OverlaySession::WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  auto* self = reinterpret_cast<OverlaySession*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+  if (message == WM_NCCREATE) { self = static_cast<OverlaySession*>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self)); }
+  if (!self) return DefWindowProcW(window, message, wparam, lparam);
+  if (message == WM_HOTKEY) {
+    if (wparam == 1) {
+      const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+      self->reveal_target_.reset();
+      try { if (!self->reveal_requested_ || self->reveal_requested_(foreground)) self->Toggle(foreground); }
+      catch (const std::exception& reason) { std::lock_guard lock(self->mutex_); self->error_ = reason.what(); Log("session.reveal_failed"); }
+    }
+    else if (wparam == 2 && self->shared_ && !self->collapsed_) self->SetMode(!overlay::Read(self->shared_->interactive));
+    return 0;
+  }
+  if (message == WM_APP + 66 && self->MatchesTarget(reinterpret_cast<HWND>(lparam), true)) { self->Toggle(reinterpret_cast<HWND>(lparam), true); return 0; }
+  if ((message == WM_APP + 67 || message == WM_APP + 68) && self->test_mode_ && self->reveal_requested_) {
+    // Session tests route a real, explicitly built window without loading an overlay.
+    const auto target = GameSessions::Capture(message == WM_APP + 68 ? GetForegroundWindow() : reinterpret_cast<HWND>(lparam));
+    const auto root = HookPath().parent_path().parent_path().parent_path() / L"Release";
+    if (target && (CanonicalProgramPath(target->executable) == CanonicalProgramPath(root / L"GameMateSessionGame.exe") ||
+        CanonicalProgramPath(target->executable) == CanonicalProgramPath(root / L"GameMateSessionGameOther.exe"))) {
+      self->reveal_target_.reset();
+      try { if (self->reveal_requested_(target->window)) self->RequestCollapse(false); }
+      catch (const std::exception&) { Log("session.test_reveal_failed"); }
+    }
+    return 0;
+  }
+  if (message == WM_TIMER) { self->Poll(); return 0; }
+  if (message == WM_APP + 1) {
+    Log("overlay.component_ready"); return 0;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+}

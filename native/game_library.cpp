@@ -12,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include "runtime.h"
+#include "local_data.h"
 
 namespace gamemate {
 namespace {
@@ -46,34 +47,28 @@ std::string Identity(const std::filesystem::path& path) {
   return Utf8(canonical);
 }
 
-class Statement {
- public:
-  Statement(sqlite3* db, const char* sql) : db_(db) {
-    if (sqlite3_prepare_v2(db, sql, -1, &value_, nullptr) != SQLITE_OK) Fail();
-  }
-  ~Statement() { sqlite3_finalize(value_); }
-  void Bind(int position, const std::string& text) {
-    if (sqlite3_bind_text(value_, position, text.data(), static_cast<int>(text.size()), SQLITE_TRANSIENT) != SQLITE_OK) Fail();
-  }
-  bool Row() {
-    const int code = sqlite3_step(value_);
-    if (code != SQLITE_ROW && code != SQLITE_DONE) Fail();
-    return code == SQLITE_ROW;
-  }
-  std::string Text(int column) const {
-    const auto* value = sqlite3_column_text(value_, column);
-    return value ? reinterpret_cast<const char*>(value) : "";
-  }
- private:
-  [[noreturn]] void Fail() {
-    Log("library.database_failed", sqlite3_errcode(db_));
-    throw std::runtime_error("游戏库暂时无法读写，请检查磁盘空间后重试。");
-  }
-  sqlite3* db_;
-  sqlite3_stmt* value_ = nullptr;
-};
-
-void Execute(sqlite3* db, const char* sql) { Statement statement(db, sql); statement.Row(); }
+// Resolve only plain program shortcuts for deduplication; keep the saved launch entry.
+// Arguments or a different working directory may represent a different installation.
+std::string ManualIdentity(const std::filesystem::path& path) {
+  const auto original = Identity(path);
+  auto extension = path.extension().wstring();
+  std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+  if (extension != L".lnk") return original;
+  Microsoft::WRL::ComPtr<IShellLinkW> link;
+  Microsoft::WRL::ComPtr<IPersistFile> file;
+  wchar_t target[32768]{}, directory[32768]{}, arguments[2]{};
+  if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+      FAILED(link.As(&file)) || FAILED(file->Load(path.c_str(), STGM_READ)) ||
+      link->GetPath(target, 32768, nullptr, 0) != S_OK ||
+      FAILED(link->GetArguments(arguments, 2)) || arguments[0] ||
+      FAILED(link->GetWorkingDirectory(directory, 32768))) return original;
+  const std::filesystem::path program(target);
+  extension = program.extension().wstring();
+  std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+  if (!program.is_absolute() || extension != L".exe" ||
+      (directory[0] && Identity(directory) != Identity(program.parent_path()))) return original;
+  return Identity(program);
+}
 
 struct KeyValue {
   std::string value;
@@ -137,26 +132,33 @@ std::filesystem::path SteamRoot() {
 GameEntry ReadEntry(Statement& query) {
   return {query.Text(0), query.Text(1), query.Text(2), query.Text(3), query.Text(4), query.Text(5), true};
 }
+void SaveProcessBinding(sqlite3* database, const std::string& id, const std::string& path) {
+  Statement remove(database, "DELETE FROM entry_data WHERE key GLOB 'recognition.*' AND value=?");
+  remove.Bind(1, path); remove.Row();
+  Statement insert(database, "INSERT INTO entry_data(game_id,key,value) VALUES(?,?,?)");
+  insert.Bind(1, id); insert.Bind(2, "recognition." + NewId()); insert.Bind(3, path); insert.Row();
+}
 }  // namespace
 
-GameLibrary::GameLibrary(const std::filesystem::path& data) : data_(data) {
-  std::filesystem::create_directories(data_ / L"covers");
-  const auto file = Utf8((data_ / L"library.sqlite3").wstring());
-  if (sqlite3_open_v2(file.c_str(), &database_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
-    Log("library.open_failed", database_ ? sqlite3_errcode(database_) : -1);
-    sqlite3_close_v2(database_);
-    database_ = nullptr;
-    throw std::runtime_error("无法打开游戏库，请检查数据目录权限。");
-  }
-  sqlite3_busy_timeout(database_, 1500);
-  try {
-    Execute(database_, "PRAGMA foreign_keys=ON");
-    Execute(database_, "CREATE TABLE IF NOT EXISTS games(id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, launch TEXT NOT NULL, identity TEXT NOT NULL UNIQUE, cover TEXT NOT NULL DEFAULT '')");
-    Execute(database_, "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-  } catch (...) { sqlite3_close_v2(database_); database_ = nullptr; throw; }
+std::string CanonicalProgramPath(const std::filesystem::path& path) { return Identity(path); }
+
+std::filesystem::path ResolveLaunchProgram(const GameEntry& entry) {
+  if (entry.source != "manual") return {};
+  const std::filesystem::path path(Wide(entry.launch));
+  if (_wcsicmp(path.extension().c_str(), L".lnk") != 0) return path;
+  Microsoft::WRL::ComPtr<IShellLinkW> link;
+  Microsoft::WRL::ComPtr<IPersistFile> file;
+  wchar_t target[32768]{};
+  if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+      FAILED(link.As(&file)) || FAILED(file->Load(path.c_str(), STGM_READ)) ||
+      link->GetPath(target, 32768, nullptr, 0) != S_OK || !std::filesystem::path(target).is_absolute()) return {};
+  return target;
 }
 
-GameLibrary::~GameLibrary() { sqlite3_close_v2(database_); }
+GameLibrary::GameLibrary(const std::filesystem::path& data)
+    : storage_(std::make_unique<LocalData>(data)), database_(storage_->database()), data_(data), mutex_(storage_->mutex()) {}
+
+GameLibrary::~GameLibrary() = default;
 
 std::vector<GameEntry> GameLibrary::List() {
   std::lock_guard lock(mutex_);
@@ -167,8 +169,10 @@ std::vector<GameEntry> GameLibrary::List() {
 }
 
 GameEntry GameLibrary::Remember(GameEntry entry) {
+  const auto manual_identity = entry.source == "manual" ? ManualIdentity(Wide(entry.launch)) : std::string{};
   for (const auto& existing : List()) {
-    if (existing.identity == entry.identity) { entry.id = existing.id; entry.imported = true; break; }
+    if (existing.identity == entry.identity || (entry.source == "manual" && existing.source == "manual" &&
+        ManualIdentity(Wide(existing.launch)) == manual_identity)) { entry.id = existing.id; entry.name = existing.name; entry.imported = true; break; }
   }
   if (entry.id.empty()) entry.id = NewId();
   candidates_[entry.id] = entry;
@@ -259,7 +263,7 @@ GameEntry GameLibrary::PrepareManual(const std::filesystem::path& path) {
   return Remember({{}, Utf8(path.stem().wstring()), "manual", Utf8(path.wstring()), "manual:" + Identity(path)});
 }
 
-std::vector<GameEntry> GameLibrary::Import(const std::vector<std::string>& ids, const std::string& name) {
+std::vector<GameEntry> GameLibrary::Import(const std::vector<std::string>& ids, const std::string& name, const std::filesystem::path& confirmed_process) {
   std::lock_guard lock(mutex_);
   if (ids.empty() || ids.size() > 512 || name.size() > 480) throw std::runtime_error("请选择需要添加的游戏。");
   if (!name.empty()) {
@@ -267,6 +271,11 @@ std::vector<GameEntry> GameLibrary::Import(const std::vector<std::string>& ids, 
     if (display.size() > 120 || std::all_of(display.begin(), display.end(), iswspace)) throw std::runtime_error("请填写 1 至 120 字的游戏名称。");
   }
   for (const auto& id : ids) if (!candidates_.contains(id)) throw std::runtime_error("选择已失效，请重新选择游戏。");
+  std::string matched_path;
+  if (!confirmed_process.empty()) {
+    if (ids.size() != 1 || !confirmed_process.is_absolute() || _wcsicmp(confirmed_process.extension().c_str(), L".exe") != 0 || !std::filesystem::is_regular_file(confirmed_process)) throw std::runtime_error("原游戏程序已变化，请重新唤出。");
+    matched_path = CanonicalProgramPath(confirmed_process);
+  }
   Execute(database_, "BEGIN IMMEDIATE");
   try {
     for (const auto& id : ids) {
@@ -275,6 +284,7 @@ std::vector<GameEntry> GameLibrary::Import(const std::vector<std::string>& ids, 
       insert.Bind(1, entry.id); insert.Bind(2, ids.size() == 1 && !name.empty() ? name : entry.name);
       insert.Bind(3, entry.source); insert.Bind(4, entry.launch); insert.Bind(5, entry.identity); insert.Bind(6, entry.cover);
       insert.Row();
+      if (!matched_path.empty()) SaveProcessBinding(database_, entry.id, matched_path);
     }
     Execute(database_, "COMMIT");
   } catch (...) { Execute(database_, "ROLLBACK"); throw; }
@@ -292,12 +302,39 @@ GameEntry GameLibrary::Find(const std::string& id) {
 void GameLibrary::Remove(const std::string& id) {
   std::lock_guard lock(mutex_);
   const auto entry = Find(id);
-  Statement query(database_, "DELETE FROM games WHERE id=?");
-  query.Bind(1, id); query.Row();
+  Execute(database_, "BEGIN IMMEDIATE");
+  try {
+    Statement query(database_, "DELETE FROM games WHERE id=?");
+    query.Bind(1, id); query.Row();
+    Execute(database_, "COMMIT");
+  } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+  candidates_.erase(id);
   if (!entry.cover.empty()) {
     std::error_code error;
     std::filesystem::remove(data_ / L"covers" / (entry.id + ".jpg"), error);
+    if (error) Log("library.cover_cleanup_failed", error.value());
   }
+}
+
+std::vector<ProcessBinding> GameLibrary::ProcessBindings() {
+  std::lock_guard lock(mutex_);
+  Statement query(database_, "SELECT game_id,value FROM entry_data WHERE key GLOB 'recognition.*'");
+  std::vector<ProcessBinding> bindings;
+  while (query.Row()) bindings.push_back({query.Text(0), query.Text(1)});
+  return bindings;
+}
+
+void GameLibrary::BindProcess(const std::string& id, const std::filesystem::path& executable) {
+  if (!executable.is_absolute() || _wcsicmp(executable.extension().c_str(), L".exe") != 0 || !std::filesystem::is_regular_file(executable)) throw std::runtime_error("游戏程序已不存在，请切回游戏后重新关联。");
+  const auto path = CanonicalProgramPath(executable);
+  std::lock_guard lock(mutex_);
+  Find(id);
+  Execute(database_, "BEGIN IMMEDIATE");
+  try {
+    SaveProcessBinding(database_, id, path);
+    Execute(database_, "COMMIT");
+  } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+  Log("session.match_saved");
 }
 
 DWORD GameLibrary::Launch(HWND owner, const std::string& id) {

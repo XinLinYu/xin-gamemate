@@ -49,9 +49,10 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   }
   gamemate::SetLogFile(data / L"logs" / L"host.log");
   gamemate::Log("app.starting");
-  app->Configure(instance, assets, data);
+  app->Configure(instance, assets, data, test_mode);
   CefSettings settings;
   settings.command_line_args_disabled = true;
+  settings.windowless_rendering_enabled = true;
   settings.log_severity = LOGSEVERITY_ERROR;
   CefString(&settings.log_file) = (data / L"logs" / L"cef.log").wstring();
   CefString(&settings.root_cache_path) = (data / L"cef").wstring();

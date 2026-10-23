@@ -12,6 +12,37 @@ export interface GameEntry {
   source: 'steam' | 'manual';
   cover: string;
   imported: boolean;
+  compatibility: 'unverified' | 'verified' | 'unsupported';
+}
+
+export interface GameDetails extends GameEntry {
+  launchEntry: string;
+  compatibilityReason: string;
+  compatibilityConditions: string;
+}
+
+export interface PlaySession {
+  id: string;
+  status: 'unconfirmed' | 'running' | 'exited';
+  processes: number;
+  generation: number;
+  firstReveal: boolean;
+  page: 'records' | 'search';
+}
+
+export interface SessionStatus {
+  entries: PlaySession[];
+  currentId: string;
+  error: string;
+  canCorrect: boolean;
+}
+
+export interface AssociationCandidate {
+  name: string;
+  executable: string;
+  launcher: boolean;
+  platformClient: boolean;
+  suggestions: string[];
 }
 
 export interface Preferences {
@@ -22,7 +53,21 @@ export interface Preferences {
 type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
   'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
-  'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set';
+  'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set' |
+  'browser.open' | 'browser.bounds' | 'browser.action' | 'browser.status' | 'overlay.status' | 'overlay.mode' |
+  'data.read' | 'data.write' | 'credentials.status' | 'credentials.save' | 'credentials.remove' |
+  'session.status' | 'session.current' | 'session.page' | 'session.correct' |
+  'session.candidate' | 'session.bind' | 'session.addCurrent' | 'session.cancel';
+
+export interface OverlayStatus {
+  phase: 'idle' | 'attaching' | 'attached' | 'failed';
+  error: string;
+  hotkeys: boolean;
+  interactive: boolean;
+  collapsed: boolean;
+  api: number;
+  presents: number;
+}
 
 declare global {
   interface Window {

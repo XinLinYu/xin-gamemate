@@ -25,6 +25,12 @@ int main() {
   check(IsEntryId("12345678-1234-1234-1234-123456789abc"), "stable game ID");
   check(!IsEntryId("../../private-file"), "game IDs cannot address paths");
   check(!IsEntryId("12345678_1234-1234-1234-123456789abc"), "malformed ID rejected");
+  check(IsDataKey("records.memo-1"), "bounded data key");
+  for (const auto& key : {std::string(), std::string("../private"), std::string("name with spaces"), std::string(65, 'x'), std::string("nul\0key", 7)}) check(!IsDataKey(key), "invalid data key rejected");
+  for (const char* method : {"data.read", "data.write", "credentials.status", "credentials.save", "credentials.remove"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"credentials.read", "credentials.use", "data.execute"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"session.status", "session.current", "session.page", "session.correct", "session.candidate", "session.bind", "session.addCurrent", "session.cancel"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"session.attachPid", "session.exec", "session.bindPath"}) check(!IsAllowedMethod(method), method);
   for (const char* path : {"../logs/host.log", "assets/../secret.js", "assets/%2e%2e/secret.js",
        "assets/%252e%252e/secret.js", "assets/a.js?path=secret", "assets/a.js/secret", "assets//a.js",
        "assets/a\\b.js", "assets/c:/a.js", "assets/.hidden", "assets/config.json", "index.html/evil",

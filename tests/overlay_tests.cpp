@@ -1,0 +1,320 @@
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#include <filesystem>
+#include <iostream>
+#include <fstream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+#include "overlay_protocol.h"
+
+using namespace gamemate::overlay;
+using Microsoft::WRL::ComPtr;
+namespace {
+int checks = 0;
+bool game_key_down = false;
+unsigned game_left_down = 0, game_left_up = 0;
+WNDPROC third_party_previous = nullptr;
+ComPtr<ID3D12Device> diagnostic_device;
+LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_APP + 100) return game_key_down ? 1 : 0;
+  if (message == WM_APP + 101) return MAKELONG(game_left_down, game_left_up);
+  if (message == WM_LBUTTONDOWN) ++game_left_down;
+  if (message == WM_LBUTTONUP) ++game_left_up;
+  if (message == WM_KEYDOWN && wparam == 'W') game_key_down = true;
+  if (message == WM_KEYUP && wparam == 'W') game_key_down = false;
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+LRESULT CALLBACK ThirdPartyProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) { return CallWindowProcW(third_party_previous, window, message, wparam, lparam); }
+void Check(bool condition, const char* text) { if (!condition) throw std::runtime_error(text); ++checks; std::cout << "PASS " << text << '\n'; }
+void RequireAt(HRESULT result, int line) {
+  if (SUCCEEDED(result)) return;
+  if (diagnostic_device) {
+    std::cerr << "Device removal reason: " << std::hex << diagnostic_device->GetDeviceRemovedReason() << std::dec << '\n';
+    ComPtr<ID3D12InfoQueue> info;
+    if (SUCCEEDED(diagnostic_device.As(&info))) for (UINT64 index = 0; index < info->GetNumStoredMessages(); ++index) {
+      SIZE_T size = 0; info->GetMessage(index, nullptr, &size); std::vector<unsigned char> bytes(size);
+      auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data()); if (SUCCEEDED(info->GetMessage(index, message, &size))) std::cerr << message->pDescription << '\n';
+    }
+  }
+  throw std::runtime_error("Direct3D operation failed at line " + std::to_string(line) + ": " + std::to_string(result));
+}
+#define Require(result) RequireAt(result, __LINE__)
+void Pump() { MSG message{}; while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); } }
+bool FocusTarget(HWND window) {
+  MSG message{}; PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+  const DWORD current = GetCurrentThreadId();
+  const DWORD target = GetWindowThreadProcessId(window, nullptr);
+  const DWORD foreground = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+  const bool target_attached = target && target != current && AttachThreadInput(current, target, TRUE);
+  const bool attached = foreground && foreground != current && AttachThreadInput(current, foreground, TRUE);
+  BringWindowToTop(window); SetForegroundWindow(window); SetFocus(window);
+  if (attached) AttachThreadInput(current, foreground, FALSE);
+  if (target_attached) AttachThreadInput(current, target, FALSE);
+  return GetForegroundWindow() == window;
+}
+struct Mapping {
+  std::wstring name = L"Local\\XinGameMate.OverlayTest." + std::to_wstring(GetCurrentProcessId());
+  HANDLE handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Shared), name.c_str());
+  Shared* data = handle ? static_cast<Shared*>(MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared))) : nullptr;
+  Mapping() { if (!data) throw std::runtime_error("mapping failed"); new (data) Shared; data->host_pid = GetCurrentProcessId(); }
+  ~Mapping() { UnmapViewOfFile(data); CloseHandle(handle); }
+};
+void ProtocolTests() {
+  Mapping mapping; auto& shared = *mapping.data;
+  Check(Valid(shared), "shared protocol identity");
+  Check(!ValidSize(0, 20) && !ValidSize(kMaxWidth + 1, 1) && ValidSize(32, 16), "frame sizes are bounded");
+  std::vector<unsigned char> pixels(32 * 16 * 4, 127);
+  Check(Publish(shared, pixels.data(), 32, 16) && shared.width == 32 && shared.height == 16, "BGRA frame publication");
+  shared.frame_lock = 1; Check(!Publish(shared, pixels.data(), 32, 16), "contended frame publication never waits"); shared.frame_lock = 0;
+  Input input; input.message = WM_CHAR; input.wparam = L'测';
+  bool enqueued = true;
+  for (unsigned i = 0; i < kInputCapacity - 1; ++i) enqueued = Push(shared, input) && enqueued;
+  Check(enqueued, "bounded input enqueue");
+  Check(!Push(shared, input) && shared.dropped_inputs == 1, "full queue reports dropped input");
+  bool ordered = true;
+  for (unsigned i = 0; i < kInputCapacity - 1; ++i) { Input result; ordered = Pop(shared, result) && result.wparam == L'测' && ordered; }
+  Check(ordered, "input ordering and Unicode");
+  Check(!Pop(shared, input), "empty queue does not manufacture input");
+}
+struct Graphics {
+  HWND window = nullptr;
+  ComPtr<IDXGISwapChain3> chain;
+  ComPtr<ID3D11Device> device11;
+  ComPtr<ID3D11DeviceContext> context11;
+  ComPtr<ID3D12Device> device12;
+  ComPtr<ID3D12CommandQueue> queue, second_queue;
+  ComPtr<ID3D12Fence> fence;
+  UINT64 serial = 0;
+  explicit Graphics(bool twelve) {
+    const auto instance = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{}; wc.lpfnWndProc = TargetProc; wc.hInstance = instance; wc.lpszClassName = L"XinGameMate.OverlayTestTarget"; RegisterClassW(&wc);
+    window = CreateWindowW(wc.lpszClassName, L"Xin GameMate graphics verification", WS_OVERLAPPEDWINDOW, 0, 0, 900, 700, nullptr, nullptr, instance, nullptr);
+    DXGI_SWAP_CHAIN_DESC desc{}; desc.BufferDesc.Width = 900; desc.BufferDesc.Height = 700; desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount = twelve ? 2 : 1; desc.OutputWindow = window; desc.Windowed = TRUE;
+    desc.SwapEffect = twelve ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_SEQUENTIAL;
+    ComPtr<IDXGISwapChain> initial;
+    if (twelve) {
+      ComPtr<ID3D12Debug> debug; if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+      Require(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device12)));
+      diagnostic_device = device12;
+      D3D12_COMMAND_QUEUE_DESC command{}; command.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+      Require(device12->CreateCommandQueue(&command, IID_PPV_ARGS(&queue)));
+      Require(device12->CreateCommandQueue(&command, IID_PPV_ARGS(&second_queue)));
+      Require(device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+      ComPtr<IDXGIFactory> factory; Require(CreateDXGIFactory(IID_PPV_ARGS(&factory))); Require(factory->CreateSwapChain(queue.Get(), &desc, &initial));
+    } else Require(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &initial, &device11, nullptr, &context11));
+    Require(initial.As(&chain));
+  }
+  ~Graphics() { if (chain) chain->SetFullscreenState(FALSE, nullptr); if (window) DestroyWindow(window); UnregisterClassW(L"XinGameMate.OverlayTestTarget", GetModuleHandleW(nullptr)); }
+  void RecreateDx12Chain() {
+    Wait(); chain.Reset();
+    ComPtr<IDXGIFactory2> factory; Require(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width = 900; desc.Height = 700; desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount = 2; desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGISwapChain1> created; Require(factory->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr, &created)); Require(created.As(&chain));
+  }
+  void Wait() {
+    Require(queue->Signal(fence.Get(), ++serial));
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr); Require(fence->SetEventOnCompletion(serial, event));
+    const auto result = WaitForSingleObject(event, 5000); CloseHandle(event); Check(result == WAIT_OBJECT_0, "DX12 queue drains");
+  }
+  unsigned Pixel(ID3D12Resource* resource, UINT x, UINT y) {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; UINT64 size = 0;
+    auto desc = resource->GetDesc(); device12->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &size);
+    D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{}; buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; buffer.Width = size; buffer.Height = 1; buffer.DepthOrArraySize = buffer.MipLevels = 1; buffer.SampleDesc.Count = 1; buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> readback;
+    Require(device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+    ComPtr<ID3D12CommandAllocator> allocator; ComPtr<ID3D12GraphicsCommandList> list;
+    Require(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    Require(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+    D3D12_RESOURCE_BARRIER barrier{}; barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; barrier.Transition.pResource = resource; barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT; barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION source{}; source.pResource = resource; source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION destination{}; destination.pResource = readback.Get(); destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; destination.PlacedFootprint = footprint;
+    list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter); list->ResourceBarrier(1, &barrier); Require(list->Close());
+    ID3D12CommandList* lists[]{list.Get()}; queue->ExecuteCommandLists(1, lists); Wait();
+    unsigned char* bytes = nullptr; D3D12_RANGE range{0, static_cast<SIZE_T>(size)}; Require(readback->Map(0, &range, reinterpret_cast<void**>(&bytes)));
+    unsigned result = 0; std::memcpy(&result, bytes + footprint.Offset + static_cast<size_t>(y) * footprint.Footprint.RowPitch + x * 4, 4);
+    D3D12_RANGE written{0, 0}; readback->Unmap(0, &written); return result;
+  }
+  unsigned PresentPixel(UINT x = 32, UINT y = 32, bool clear = false) {
+    const UINT index = chain->GetCurrentBackBufferIndex();
+    if (device11) {
+      ComPtr<ID3D11Texture2D> buffer, readback;
+      Require(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)));
+      D3D11_TEXTURE2D_DESC desc{}; buffer->GetDesc(&desc); desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = desc.MiscFlags = 0; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      Require(device11->CreateTexture2D(&desc, nullptr, &readback));
+      if (clear) { ComPtr<ID3D11RenderTargetView> target; Require(device11->CreateRenderTargetView(buffer.Get(), nullptr, &target)); const float background[]{0, 1, 0, 1}; context11->ClearRenderTargetView(target.Get(), background); }
+      context11->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP);
+      Require(chain->Present(0, 0));
+      D3D11_PRIMITIVE_TOPOLOGY topology; context11->IAGetPrimitiveTopology(&topology); Check(topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP, "DX11 graphics state restored after overlay");
+      context11->CopyResource(readback.Get(), buffer.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped{}; Require(context11->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+      unsigned result = 0; std::memcpy(&result, static_cast<unsigned char*>(mapped.pData) + y * mapped.RowPitch + x * 4, 4); context11->Unmap(readback.Get(), 0); return result;
+    }
+    ComPtr<ID3D12Resource> buffer; Require(chain->GetBuffer(index, IID_PPV_ARGS(&buffer)));
+    // Even an empty DIRECT submission must be observed before Present.
+    ComPtr<ID3D12CommandAllocator> allocator; ComPtr<ID3D12GraphicsCommandList> list;
+    Require(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    Require(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+    ComPtr<ID3D12DescriptorHeap> targets;
+    if (clear) {
+      D3D12_DESCRIPTOR_HEAP_DESC heap{}; heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; heap.NumDescriptors = 1;
+      Require(device12->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&targets)));
+      const auto target = targets->GetCPUDescriptorHandleForHeapStart(); device12->CreateRenderTargetView(buffer.Get(), nullptr, target);
+      D3D12_RESOURCE_BARRIER barrier{}; barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; barrier.Transition.pResource = buffer.Get();
+      barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT; barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+      list->ResourceBarrier(1, &barrier); const float background[]{0, 1, 0, 1}; list->ClearRenderTargetView(target, background, 0, nullptr);
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter); list->ResourceBarrier(1, &barrier);
+    }
+    Require(list->Close());
+    ID3D12CommandList* lists[]{list.Get()}; queue->ExecuteCommandLists(1, lists);
+    ComPtr<ID3D12CommandAllocator> second_allocator; ComPtr<ID3D12GraphicsCommandList> second_list;
+    Require(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&second_allocator)));
+    Require(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, second_allocator.Get(), nullptr, IID_PPV_ARGS(&second_list))); Require(second_list->Close());
+    ID3D12CommandList* second_lists[]{second_list.Get()}; second_queue->ExecuteCommandLists(1, second_lists);
+    Require(chain->Present(0, 0)); Wait(); return Pixel(buffer.Get(), x, y);
+  }
+};
+void RenderTests(const std::filesystem::path& dll, bool twelve) {
+  Graphics graphics(twelve); Mapping mapping;
+  mapping.data->target_window = reinterpret_cast<uint64_t>(graphics.window);
+  std::vector<unsigned char> pixels(256 * 128 * 4);
+  for (size_t i = 0; i < pixels.size(); i += 4) { pixels[i + 2] = 255; pixels[i + 3] = 255; }
+  Check(Publish(*mapping.data, pixels.data(), 256, 128), "test frame published");
+  HMODULE module = LoadLibraryW(dll.c_str()); if (!module) throw std::runtime_error("overlay DLL did not load");
+  const auto start = reinterpret_cast<DWORD(WINAPI*)(void*)>(GetProcAddress(module, "StartOverlay")); Check(start != nullptr, "explicit overlay worker export");
+  DWORD result = ERROR_IO_PENDING;
+  std::thread worker([&]() { result = start(mapping.name.data()); });
+  try {
+    for (unsigned attempt = 0; attempt < 500 && Read(mapping.data->ready) == 0; ++attempt) { Pump(); Sleep(10); }
+    if (Read(mapping.data->ready) != 1) std::cerr << "Native initialization code: " << std::hex << Read(mapping.data->error) << std::dec << '\n';
+    Check(Read(mapping.data->ready) == 1, "native graphics hooks initialize outside loader lock");
+    if (twelve) {
+      graphics.PresentPixel();
+      Check(Read(mapping.data->presents) == 0, "DX12 without a confirmed presentation queue is left untouched");
+      graphics.RecreateDx12Chain();
+    }
+    SendMessageW(graphics.window, WM_KEYDOWN, 'W', 1);
+    Check(game_key_down, "synthetic target records a held game key");
+    SendMessageW(graphics.window, RegisterWindowMessageW(L"XinGameMate.Overlay.IME.v1"), 2, 0);
+    Check(!game_key_down, "input handoff releases keys already held by the game");
+    unsigned color = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) { color = graphics.PresentPixel(); Pump(); if ((color & 0x00ffffff) == 0x000000ff) break; }
+    Check(Read(mapping.data->api) == (twelve ? 12 : 11), "correct graphics backend selected");
+    Check((color & 0x00ffffff) == 0x000000ff, "BGRA browser frame reaches the real swap-chain back buffer");
+    Check(Read(mapping.data->presents) > 0, "overlay draw counted");
+    for (const LONG size : {44, 66}) {
+      for (int y = 0; y < 128; ++y) for (int x = 0; x < 256; ++x) {
+        const auto offset = (static_cast<size_t>(y) * 256 + x) * 4;
+        pixels[offset] = x < size && y < size ? 0 : 255;
+        pixels[offset + 2] = x < size && y < size ? 255 : 0;
+      }
+      Check(Publish(*mapping.data, pixels.data(), 256, 128), "distinct floating entry frame published");
+      InterlockedExchange(&mapping.data->entry_size, size); InterlockedExchange(&mapping.data->collapsed, 1);
+      Check((graphics.PresentPixel(24 + size - 2, 32, true) & 0x00ffffff) == 0x000000ff, "floating entry crops the source instead of shrinking the whole page");
+      Check((graphics.PresentPixel(24 + size + 2, 32, true) & 0x00ffffff) == 0x0000ff00, "pixels outside the floating entry remain the game background");
+    }
+    InterlockedExchange(&mapping.data->collapsed, 0);
+    for (size_t i = 0; i < pixels.size(); i += 4) { pixels[i] = 0; pixels[i + 2] = 255; }
+    Check(Publish(*mapping.data, pixels.data(), 256, 128), "expanded frame restored");
+    Check((graphics.PresentPixel(96, 32, true) & 0x00ffffff) == 0x000000ff, "expansion restores the full content rectangle");
+    const LONG count = Read(mapping.data->presents); InterlockedExchange(&mapping.data->visible, 0); graphics.PresentPixel();
+    Check(Read(mapping.data->presents) == count, "hidden overlay does no drawing");
+    InterlockedExchange(&mapping.data->visible, 1);
+    if (graphics.context11) graphics.context11->ClearState(); else graphics.Wait();
+    Require(graphics.chain->ResizeBuffers(twelve ? 2 : 1, 800, 600, DXGI_FORMAT_UNKNOWN, 0));
+    Check((graphics.PresentPixel() & 0x00ffffff) == 0x000000ff, "resize releases back buffers and restores overlay");
+    if (twelve) third_party_previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(graphics.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ThirdPartyProc)));
+    InterlockedExchange(&mapping.data->alive, 0);
+    while (Read(mapping.data->ready) != 0) { Pump(); Sleep(10); }
+    worker.join();
+    Check(result == ERROR_SUCCESS && Read(mapping.data->ready) == 0, "detachment restores hooks and closes shared view");
+    graphics.PresentPixel(); Check(true, "target keeps presenting after detachment");
+    if (twelve) {
+      mapping.data->alive = 1; DWORD retry_result = 0;
+      std::thread retry([&]() { retry_result = start(mapping.name.data()); });
+      Sleep(30); mapping.data->alive = 0; retry.join();
+      Check(retry_result == ERROR_BUSY, "retained third-party subclass cannot form a reattachment loop");
+      SetWindowLongPtrW(graphics.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TargetProc));
+    }
+  } catch (...) { InterlockedExchange(&mapping.data->alive, 0); while (Read(mapping.data->ready) != 0) { Pump(); Sleep(10); } if (worker.joinable()) worker.join(); throw; }
+  // The worker deliberately keeps its inert DLL resident, matching production.
+}
+}
+int wmain(int argc, wchar_t** argv) {
+  try {
+    if (argc == 3 && std::wstring(argv[1]) == L"--floating") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "floating input belongs to the explicit test target");
+      Check(FocusTarget(window), "floating input target owns foreground focus");
+      const auto before = SendMessageW(window, WM_APP + 101, 0, 0);
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(200, 200)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(46, 46));
+      const auto outside = SendMessageW(window, WM_APP + 101, 0, 0);
+      Check(LOWORD(outside) == LOWORD(before) + 1 && HIWORD(outside) == HIWORD(before) + 1, "a gesture that starts outside the entry stays with the game");
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(46, 46)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(200, 200));
+      Check(SendMessageW(window, WM_APP + 101, 0, 0) == outside, "an entry gesture released outside is consumed without a game click");
+      return 0;
+    }
+    if (argc == 4 && std::wstring(argv[1]) == L"--lease") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "lease target belongs to this test");
+      Check(FocusTarget(window), "lease target owns foreground focus");
+      SendMessageW(window, WM_KEYDOWN, 'W', 1);
+      const bool received = SendMessageW(window, WM_APP + 100, 0, 0) != 0;
+      SendMessageW(window, WM_KEYUP, 'W', 0xc0000001);
+      Check(received == (std::wstring(argv[3]) == L"pass"), "game key delivery follows the input lease"); return 0;
+    }
+    if (argc == 6 && std::wstring(argv[1]) == L"--input") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "input belongs to the explicit graphics test target");
+      const int x = std::wcstol(argv[3], nullptr, 10), y = std::wcstol(argv[4], nullptr, 10);
+      Check(FocusTarget(window), "native input target owns foreground focus");
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+      for (const wchar_t* text = argv[5]; *text; ++text) SendMessageW(window, WM_CHAR, *text, 1);
+      return 0;
+    }
+    if (argc == 4 && std::wstring(argv[1]) == L"--capture") {
+      HWND window = FindWindowW(L"XinGameMate.CompanionWindow", nullptr);
+      DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "capture belongs to the explicit test host");
+      RECT rect{}; GetClientRect(window, &rect); const int width = rect.right, height = rect.bottom;
+      BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+      void* pixels = nullptr; HDC dc = CreateCompatibleDC(nullptr); HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0); HGDIOBJ previous = SelectObject(dc, bitmap);
+      const BOOL printed = PrintWindow(window, dc, PW_CLIENTONLY);
+      Check(printed != FALSE, "native companion renders through PrintWindow");
+      const auto* captured = static_cast<const unsigned*>(pixels);
+      Check(std::any_of(captured, captured + static_cast<size_t>(width) * height, [](unsigned pixel) { return (pixel & 0x00ffffff) != 0; }), "native companion capture contains rendered content");
+      for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) static_cast<unsigned char*>(pixels)[(static_cast<size_t>(y) * width + x) * 4 + 3] = 255;
+      BITMAPFILEHEADER file{}; file.bfType = 0x4d42; file.bfOffBits = sizeof(file) + sizeof(info.bmiHeader); file.bfSize = file.bfOffBits + width * height * 4;
+      std::ofstream output(std::filesystem::path(argv[3]), std::ios::binary); output.write(reinterpret_cast<const char*>(&file), sizeof(file)); output.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader)); output.write(static_cast<const char*>(pixels), width * height * 4);
+      SelectObject(dc, previous); DeleteObject(bitmap); DeleteDC(dc); return output ? 0 : 1;
+    }
+    if (argc == 3 && std::wstring(argv[1]) == L"--serve") {
+      const DWORD host = std::wcstoul(argv[2], nullptr, 10);
+      Graphics graphics(false); ShowWindow(graphics.window, SW_SHOWDEFAULT); ShowWindow(graphics.window, SW_SHOW); FocusTarget(graphics.window);
+      const ULONGLONG started = GetTickCount64(); bool attached = false;
+      while (GetTickCount64() - started < 120000 && IsWindow(graphics.window)) {
+        Pump(); graphics.chain->Present(1, 0);
+        if (!attached && GetTickCount64() - started > 1000) {
+          HWND controller = FindWindowExW(HWND_MESSAGE, nullptr, L"XinGameMate.OverlayControl", nullptr); DWORD owner = 0; GetWindowThreadProcessId(controller, &owner);
+          if (owner == host) { SetForegroundWindow(graphics.window); PostMessageW(controller, WM_APP + 66, 0, reinterpret_cast<LPARAM>(graphics.window)); attached = true; }
+        }
+        Sleep(10);
+      }
+      return 0;
+    }
+    ProtocolTests();
+    if (argc != 2) throw std::runtime_error("provide overlay DLL path");
+    RenderTests(argv[1], false); RenderTests(argv[1], true);
+    std::cout << "Verified " << checks << " checks; synthetic DX11/DX12 targets, no real game or protected environment tested.\n";
+    return 0;
+  } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

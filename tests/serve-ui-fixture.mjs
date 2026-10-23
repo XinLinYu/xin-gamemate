@@ -8,7 +8,7 @@ import path from 'node:path';
 
 const port = Number(process.argv[2] ?? 9340);
 const root = path.resolve('ui/dist');
-const games = Array.from({ length: 9 }, (_, index) => ({ id: randomUUID(), name: (index < 7 ? 'Steam 游戏 ' : '本机游戏 ') + (index + 1), source: index < 7 ? 'steam' : 'manual', cover: '', imported: true }));
+const games = Array.from({ length: 9 }, (_, index) => ({ id: randomUUID(), name: (index < 7 ? 'Steam 游戏 ' : '本机游戏 ') + (index + 1), source: index < 7 ? 'steam' : 'manual', cover: '', imported: true, compatibility: 'unverified' }));
 const preferences = { view: 'grid', closeAction: 'ask' };
 const calls = [];
 const pending = [];
@@ -39,10 +39,18 @@ const server = createServer(async (request, response) => {
     if (url.pathname === '/bridge' && request.method === 'POST') {
       const { method, params } = await body(request);
       calls.push(method);
-      if (['library.pickManual', 'library.scanSteam', 'library.import'].includes(method)) { pending.push({ method, response }); return; }
-      if (method === 'app.info') reply(response, { version: '0.1.2-alpha', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
-      else if (method === 'library.list') reply(response, url.searchParams.has('empty') ? [] : games);
+      if (['library.pickManual', 'library.scanSteam', 'library.import'].includes(method) || (method === 'library.get' && url.searchParams.has('holdDetails')) || (method === 'library.open' && url.searchParams.has('holdLaunch'))) { pending.push({ method, response }); return; }
+      if (method === 'app.info') reply(response, { version: '0.3.0-alpha', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
+      else if (method === 'library.list') reply(response, url.searchParams.has('empty') ? [] : games.map((game, index) => ({ ...game, compatibility: index === 0 && url.searchParams.has('unsupported') ? 'unsupported' : 'unverified' })));
+      else if (method === 'library.get') {
+        const game = games.find(item => item.id === params.id);
+        if (!game) reply(response, null, '该游戏已不在游戏库中，请刷新后重试。');
+        else reply(response, { ...game, compatibility: game.id === games[0].id && url.searchParams.has('unsupported') ? 'unsupported' : 'unverified', launchEntry: game.source === 'steam' ? 'steam://run/4242' : 'C:\\UI-fixture\\game.exe', compatibilityReason: '此状态仅用于隔离界面呈现检查。', compatibilityConditions: '测试版本；测试显示模式；测试保护状态。' });
+      }
+      // These responses exercise presentation only; no files or processes are opened.
+      else if (method === 'library.open') reply(response, { launchRequested: true, companionVisible: true });
       else if (method === 'settings.get') reply(response, preferences);
+      else if (method === 'session.status') reply(response, { entries: games.map(game => ({ id: game.id, status: 'unconfirmed', processes: 0, generation: 0, firstReveal: true, page: 'records' })), currentId: '', error: '', canCorrect: false });
       else if (method === 'settings.set') { preferences[params.key] = params.value; reply(response, null); }
       else reply(response, null, '此隔离界面不执行游戏或系统操作。');
       return;
