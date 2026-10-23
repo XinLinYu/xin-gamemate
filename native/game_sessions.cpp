@@ -189,7 +189,7 @@ PlaySession GameSessions::Reveal(const std::string& id) {
   return session;
 }
 void GameSessions::SetPage(const std::string& id, const std::string& page) {
-  if (page != "records" && page != "search") throw std::runtime_error("无法识别伴侣页面。");
+  if (page != "records" && page != "search" && page != "ai") throw std::runtime_error("无法识别伴侣页面。");
   library_->Find(id);
   std::lock_guard lock(state_mutex_); states_[id].id = id; states_[id].page = page;
 }

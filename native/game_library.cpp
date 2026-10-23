@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include "runtime.h"
 #include "local_data.h"
+#include "companion_settings.h"
 
 namespace gamemate {
 namespace {
@@ -375,7 +376,8 @@ std::string GameLibrary::Preference(const std::string& key, const std::string& f
 void GameLibrary::SetPreference(const std::string& key, const std::string& value) {
   std::lock_guard lock(mutex_);
   if (!((key == "view" && (value == "grid" || value == "list")) ||
-        (key == "closeAction" && (value == "ask" || value == "hide" || value == "quit")))) throw std::runtime_error("无法识别这项设置。");
+        (key == "closeAction" && (value == "ask" || value == "hide" || value == "quit")) ||
+        ((key == "toggleShortcut" || key == "modeShortcut") && ParseShortcut(value)))) throw std::runtime_error("无法识别这项设置。");
   Statement query(database_, "INSERT OR REPLACE INTO preferences(key,value) VALUES(?,?)");
   query.Bind(1, key); query.Bind(2, value); query.Row();
 }

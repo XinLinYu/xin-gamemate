@@ -254,8 +254,11 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
 .remember-close { display: flex; align-items: center; gap: 8px; margin-top: 18px; font-size: 12px; }
 .close-footer > div { display: flex; gap: 8px; }
 .companion-shell { padding: 21px; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
-.companion-header { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.companion-header { display: flex; align-items: center; gap: 6px; flex-shrink: 0; -webkit-app-region: drag; }
+.companion-header button { -webkit-app-region: no-drag; }
+.companion-header .companion-mode { margin-left: auto; }
 .companion-header > .icon-button:last-child { margin-left: auto; }
+.companion-header > .companion-mode + .icon-button { margin-left: 0; }
 .companion-mode[aria-pressed="true"] { background: #e7ecf7; color: var(--accent); }
 .companion-shell.is-collapsed { visibility: hidden; pointer-events: none; }
 .floating-entry { position: fixed; top: 0; left: 0; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 1px solid var(--line); border-radius: 10px; background: #f4f6f9; color: var(--accent); }
@@ -281,7 +284,19 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
 .companion-browser-tools > div { display: flex; }
 .web-viewport { flex: 1; min-height: 80px; background: #fff; border: 1px solid var(--line); }
 .browser-error { font-size: 11px; color: #a62e31; padding: 6px 0; margin: 0; }
-.companion-shortcuts { flex-shrink: 0; display: flex; flex-direction: column; gap: 5px; padding-top: 12px; font-size: 11px; color: var(--muted); }
+.companion-shortcuts { flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding-top: 12px; font-size: 11px; color: var(--muted); }
+.companion-shortcuts small { flex: 1; min-width: 0; text-align: right; line-height: 1.6; overflow-wrap: anywhere; }
+.companion-opacity { display: flex; align-items: center; gap: 8px; flex: 0 0 210px; min-width: 0; }
+.companion-opacity label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.companion-opacity input { flex: 1; min-width: 50px; width: 100px; margin: 0; accent-color: var(--accent); cursor: ew-resize; }
+.companion-opacity output { width: 30px; text-align: right; font-size: 10px; font-variant-numeric: tabular-nums; }
+@media (max-width: 480px) { .companion-shortcuts { gap: 12px; } .companion-opacity { flex-basis: 175px; gap: 6px; } }
+.companion-shell.is-passive .companion-search, .companion-shell.is-passive .companion-browser-tools { display: none; }
+.companion-shell.is-passive .companion-header { pointer-events: none; }
+.shortcut-editor { display: flex; gap: 8px; align-items: center; }
+.shortcut-editor input { width: 190px; min-height: 36px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: inherit; font: 12px ui-monospace, Consolas, monospace; }
+.shortcut-editor input[aria-invalid="true"] { border-color: #a13d3d; }
+@media (max-width: 560px) { .shortcut-row { align-items: stretch; } .shortcut-editor { flex: 1 0 100%; } .shortcut-editor input { flex: 1; min-width: 0; } }
 .companion-shortcuts small { font-size: 10px; }
 .fatal-error { padding: 40px; }
 .fatal-error h1 { font-size: 23px; }

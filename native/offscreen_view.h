@@ -26,6 +26,7 @@ class OffscreenView final : public CefRenderHandler {
   CefRect web_bounds() const { return web_bounds_; }
   int ui_frames() const { return ui_frames_; }
   int web_frames() const { return web_frames_; }
+  bool resize_failed() const { return resize_failed_; }
   void PositionIme(const CefRect& bounds);
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override;
   bool GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) override;
@@ -48,6 +49,8 @@ class OffscreenView final : public CefRenderHandler {
   bool web_focused_ = false;
   bool tracking_mouse_ = false;
   int ui_frames_ = 0, web_frames_ = 0;
+  unsigned resize_retries_ = 0;
+  bool resize_pending_ = false, resize_failed_ = false;
   CefRect web_bounds_, popup_rect_, web_popup_rect_;
   Image main_, web_, popup_, web_popup_, composed_;
   CefRefPtr<CefBrowser> browser_, web_browser_;

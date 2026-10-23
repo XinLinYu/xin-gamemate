@@ -1,5 +1,6 @@
 #include "overlay_renderer.h"
 #include <d3dcompiler.h>
+#include <cmath>
 
 namespace gamemate::overlay {
 using Microsoft::WRL::ComPtr;
@@ -11,7 +12,8 @@ Vertex VSMain(uint id : SV_VertexID) {
   Vertex o; o.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o;
 }
 Texture2D image : register(t0); SamplerState imageSampler : register(s0);
-float4 PSMain(Vertex input) : SV_TARGET { return image.Sample(imageSampler, input.uv); }
+cbuffer WindowSettings : register(b0) { float opacity; float3 padding; };
+float4 PSMain(Vertex input) : SV_TARGET { return image.Sample(imageSampler, input.uv) * opacity; }
 float4 CursorMain(Vertex input) : SV_TARGET {
   float2 p = input.uv * float2(18, 24);
   float edge = min(p.x, min(p.y * .75 - p.x, 20 - p.x * .4 - p.y));
@@ -21,7 +23,7 @@ float4 CursorMain(Vertex input) : SV_TARGET {
 )";
 }
 void Renderer::Reset() {
-  texture_.Reset(); view_.Reset(); vertex_.Reset(); pixel_.Reset(); cursor_.Reset(); blend_.Reset();
+  texture_.Reset(); view_.Reset(); vertex_.Reset(); pixel_.Reset(); cursor_.Reset(); blend_.Reset(); opacity_.Reset();
   sampler_.Reset(); raster_.Reset(); state_.Reset(); on12_.Reset(); context_.Reset(); device_.Reset();
   width_ = height_ = 0; frame_ = -1;
   queue_.Reset();
@@ -63,6 +65,8 @@ HRESULT Renderer::Initialize(IDXGISwapChain* chain) {
   D3D11_SAMPLER_DESC sampler{}; sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
   sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sampler.MaxLOD = D3D11_FLOAT32_MAX;
   if (FAILED(hr = device_->CreateSamplerState(&sampler, &sampler_))) return hr;
+  D3D11_BUFFER_DESC constant{}; constant.ByteWidth = 16; constant.Usage = D3D11_USAGE_DEFAULT; constant.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  if (FAILED(hr = device_->CreateBuffer(&constant, nullptr, &opacity_))) return hr;
   D3D11_RASTERIZER_DESC raster{}; raster.FillMode = D3D11_FILL_SOLID; raster.CullMode = D3D11_CULL_NONE; raster.DepthClipEnable = TRUE; raster.ScissorEnable = TRUE;
   return device_->CreateRasterizerState(&raster, &raster_);
 }
@@ -93,20 +97,31 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   if (FAILED(hr)) return hr;
   ComPtr<ID3D11RenderTargetView> target;
   if (FAILED(hr = device_->CreateRenderTargetView(buffer.Get(), nullptr, &target))) return hr;
+  DXGI_SWAP_CHAIN_DESC description{}; RECT client{};
+  if (FAILED(hr = chain->GetDesc(&description))) return hr;
+  if (!GetClientRect(reinterpret_cast<HWND>(shared.target_window), &client) || client.right <= 0 || client.bottom <= 0) return S_FALSE;
+  // Geometry and input use target client pixels; DXGI may stretch a buffer of
+  // a different size. Apply that same mapping to content, clipping and cursor.
+  const float scale_x = static_cast<float>(description.BufferDesc.Width) / client.right;
+  const float scale_y = static_cast<float>(description.BufferDesc.Height) / client.bottom;
   ComPtr<ID3DDeviceContextState> previous;
   context_->SwapDeviceContextState(state_.Get(), &previous);
   ID3D11Resource* wrapped[]{buffer.Get()};
   if (on12_) on12_->AcquireWrappedResources(wrapped, 1);
-  D3D11_VIEWPORT viewport{static_cast<float>(shared.left), static_cast<float>(shared.top), static_cast<float>(width_), static_cast<float>(height_), 0, 1};
+  D3D11_VIEWPORT viewport{shared.left * scale_x, shared.top * scale_y, width_ * scale_x, height_ * scale_y, 0, 1};
   context_->RSSetViewports(1, &viewport); context_->RSSetState(raster_.Get());
   const LONG entry_size = Read(shared.entry_size);
-  const D3D11_RECT clip{shared.left, shared.top, shared.left + (Read(shared.collapsed) ? std::min<LONG>(width_, entry_size) : width_),
-                        shared.top + (Read(shared.collapsed) ? std::min<LONG>(height_, entry_size) : height_)};
+  const D3D11_RECT clip{static_cast<LONG>(std::floor(shared.left * scale_x)), static_cast<LONG>(std::floor(shared.top * scale_y)),
+      static_cast<LONG>(std::ceil((shared.left + (Read(shared.collapsed) ? std::min<LONG>(width_, entry_size) : width_)) * scale_x)),
+      static_cast<LONG>(std::ceil((shared.top + (Read(shared.collapsed) ? std::min<LONG>(height_, entry_size) : height_)) * scale_y))};
   context_->RSSetScissorRects(1, &clip);
   auto* rtv = target.Get(); context_->OMSetRenderTargets(1, &rtv, nullptr); context_->OMSetBlendState(blend_.Get(), nullptr, ~0u);
   context_->OMSetDepthStencilState(nullptr, 0);
   context_->IASetInputLayout(nullptr); context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   context_->VSSetShader(vertex_.Get(), nullptr, 0); context_->PSSetShader(pixel_.Get(), nullptr, 0);
+  const float opacity[]{Read(shared.collapsed) ? 1.0f : std::clamp(Read(shared.opacity), 30L, 100L) / 100.0f, 0, 0, 0};
+  context_->UpdateSubresource(opacity_.Get(), 0, nullptr, opacity, 0, 0);
+  auto* opacity_buffer = opacity_.Get(); context_->PSSetConstantBuffers(0, 1, &opacity_buffer);
   context_->GSSetShader(nullptr, nullptr, 0); context_->HSSetShader(nullptr, nullptr, 0); context_->DSSetShader(nullptr, nullptr, 0);
   auto* view = view_.Get(); auto* sampler = sampler_.Get(); context_->PSSetShaderResources(0, 1, &view); context_->PSSetSamplers(0, 1, &sampler);
   context_->Draw(3, 0);
@@ -114,8 +129,9 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   CURSORINFO cursor{sizeof(cursor)};
   if (!Read(shared.collapsed) && Read(shared.interactive) && GetForegroundWindow() == window && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) {
     POINT point{}; GetCursorPos(&point); ScreenToClient(window, &point);
-    const D3D11_VIEWPORT pointer{static_cast<float>(point.x), static_cast<float>(point.y), 18, 24, 0, 1};
-    const D3D11_RECT pointer_clip{point.x, point.y, point.x + 18, point.y + 24}; context_->RSSetScissorRects(1, &pointer_clip);
+    const D3D11_VIEWPORT pointer{point.x * scale_x, point.y * scale_y, 18 * scale_x, 24 * scale_y, 0, 1};
+    const D3D11_RECT pointer_clip{static_cast<LONG>(std::floor(point.x * scale_x)), static_cast<LONG>(std::floor(point.y * scale_y)),
+        static_cast<LONG>(std::ceil((point.x + 18) * scale_x)), static_cast<LONG>(std::ceil((point.y + 24) * scale_y))}; context_->RSSetScissorRects(1, &pointer_clip);
     context_->RSSetViewports(1, &pointer); context_->PSSetShader(cursor_.Get(), nullptr, 0); context_->Draw(3, 0);
   }
   context_->ClearState();

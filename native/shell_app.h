@@ -27,6 +27,8 @@ class ShellApp final : public CefApp,
   CefRefPtr<CefTaskRunner> LaunchRunner();
   std::string CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   std::string SessionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
+  std::string SoftwareSettings();
+  void SetSoftwareSetting(const std::string& key, const std::string& value);
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
   CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
   void OnContextInitialized() override;
@@ -75,6 +77,7 @@ class ShellApp final : public CefApp,
   void EnsureWebBrowser();
   void SetWebVisible(bool visible);
   void CollapseCompanion(bool collapsed);
+  void TrayCompanion(const std::string& action);
   CefRefPtr<CefMessageRouterRendererSide> renderer_router_;
   std::set<int> trusted_browsers_;
   IMPLEMENT_REFCOUNTING(ShellApp);

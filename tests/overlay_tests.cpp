@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <windowsx.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -20,9 +22,11 @@ bool game_key_down = false;
 unsigned game_left_down = 0, game_left_up = 0;
 WNDPROC third_party_previous = nullptr;
 ComPtr<ID3D12Device> diagnostic_device;
+std::function<unsigned(int, int)> sample_presented_pixel;
 LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   if (message == WM_APP + 100) return game_key_down ? 1 : 0;
   if (message == WM_APP + 101) return MAKELONG(game_left_down, game_left_up);
+  if (message == WM_APP + 102 && sample_presented_pixel) return sample_presented_pixel(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
   if (message == WM_LBUTTONDOWN) ++game_left_down;
   if (message == WM_LBUTTONUP) ++game_left_up;
   if (message == WM_KEYDOWN && wparam == 'W') game_key_down = true;
@@ -145,6 +149,10 @@ struct Graphics {
     D3D12_RANGE written{0, 0}; readback->Unmap(0, &written); return result;
   }
   unsigned PresentPixel(UINT x = 32, UINT y = 32, bool clear = false) {
+    // Sample the client point seen by input, including DXGI buffer stretching.
+    RECT client{}; GetClientRect(window, &client); DXGI_SWAP_CHAIN_DESC description{}; Require(chain->GetDesc(&description));
+    x = MulDiv(x, description.BufferDesc.Width, std::max(1L, client.right));
+    y = MulDiv(y, description.BufferDesc.Height, std::max(1L, client.bottom));
     const UINT index = chain->GetCurrentBackBufferIndex();
     if (device11) {
       ComPtr<ID3D11Texture2D> buffer, readback;
@@ -211,6 +219,13 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     Check(Read(mapping.data->api) == (twelve ? 12 : 11), "correct graphics backend selected");
     Check((color & 0x00ffffff) == 0x000000ff, "BGRA browser frame reaches the real swap-chain back buffer");
     Check(Read(mapping.data->presents) > 0, "overlay draw counted");
+    InterlockedExchange(&mapping.data->opacity, 50);
+    color = graphics.PresentPixel(32, 32, true);
+    Check(std::abs(static_cast<int>(color & 255) - 128) <= 1 && std::abs(static_cast<int>((color >> 8) & 255) - 127) <= 1, "opacity blends the real back buffer instead of only changing a saved setting");
+    InterlockedExchange(&mapping.data->opacity, 100);
+    mapping.data->left = 80; mapping.data->top = 80;
+    Check((graphics.PresentPixel(32, 32, true) & 0x00ffffff) == 0x0000ff00 && (graphics.PresentPixel(88, 88, true) & 0x00ffffff) == 0x000000ff, "moving the overlay updates the actual presented rectangle");
+    mapping.data->left = 24; mapping.data->top = 24;
     for (const LONG size : {44, 66}) {
       for (int y = 0; y < 128; ++y) for (int x = 0; x < 256; ++x) {
         const auto offset = (static_cast<size_t>(y) * 256 + x) * 4;
@@ -272,6 +287,30 @@ int wmain(int argc, wchar_t** argv) {
       SendMessageW(window, WM_KEYUP, 'W', 0xc0000001);
       Check(received == (std::wstring(argv[3]) == L"pass"), "game key delivery follows the input lease"); return 0;
     }
+    if (argc == 5 && std::wstring(argv[1]) == L"--pixel") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      if (!window || pid != std::stoul(argv[2])) return 2;
+      const auto pixel = static_cast<unsigned>(SendMessageW(window, WM_APP + 102, 0, MAKELPARAM(std::stoi(argv[3]), std::stoi(argv[4]))));
+      std::cout << (pixel & 0x00ffffff) << '\n'; return 0;
+    }
+    if (argc == 7 && std::wstring(argv[1]) == L"--drag") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      if (!window || pid != std::stoul(argv[2])) return 2;
+      if (!FocusTarget(window)) return 3;
+      const int x = std::stoi(argv[3]), y = std::stoi(argv[4]), end_x = std::stoi(argv[5]), end_y = std::stoi(argv[6]);
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)); Sleep(60);
+      for (int step = 1; step <= 8; ++step) { SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x + (end_x - x) * step / 8, y + (end_y - y) * step / 8)); Sleep(25); }
+      SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(end_x, end_y)); return 0;
+    }
+    if (argc == 5 && std::wstring(argv[1]) == L"--cancel-drag") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      if (!window || pid != std::stoul(argv[2]) || !FocusTarget(window)) return 2;
+      const int x = std::stoi(argv[3]), y = std::stoi(argv[4]);
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)); Sleep(60);
+      SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x + 10, y + 5)); Sleep(100);
+      SendMessageW(window, WM_CANCELMODE, 0, 0);
+      SendMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(x + 50, y + 50)); return 0;
+    }
     if (argc == 6 && std::wstring(argv[1]) == L"--input") {
       HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
       Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "input belongs to the explicit graphics test target");
@@ -300,15 +339,24 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--serve") {
       const DWORD host = std::wcstoul(argv[2], nullptr, 10);
       Graphics graphics(false); ShowWindow(graphics.window, SW_SHOWDEFAULT); ShowWindow(graphics.window, SW_SHOW); FocusTarget(graphics.window);
+      ComPtr<ID3D11Texture2D> background_buffer; ComPtr<ID3D11RenderTargetView> background_target;
+      Require(graphics.chain->GetBuffer(0, IID_PPV_ARGS(&background_buffer)));
+      Require(graphics.device11->CreateRenderTargetView(background_buffer.Get(), nullptr, &background_target));
+      sample_presented_pixel = [&](int x, int y) { return graphics.PresentPixel(x, y); };
       const ULONGLONG started = GetTickCount64(); bool attached = false;
       while (GetTickCount64() - started < 120000 && IsWindow(graphics.window)) {
-        Pump(); graphics.chain->Present(1, 0);
+        Pump();
+        // Model a game that draws its scene each frame. Present alone retains
+        // earlier overlay pixels and creates false trails during window moves.
+        const float background[]{0, 0, 0, 1}; graphics.context11->ClearRenderTargetView(background_target.Get(), background);
+        graphics.chain->Present(1, 0);
         if (!attached && GetTickCount64() - started > 1000) {
           HWND controller = FindWindowExW(HWND_MESSAGE, nullptr, L"XinGameMate.OverlayControl", nullptr); DWORD owner = 0; GetWindowThreadProcessId(controller, &owner);
-          if (owner == host) { SetForegroundWindow(graphics.window); PostMessageW(controller, WM_APP + 66, 0, reinterpret_cast<LPARAM>(graphics.window)); attached = true; }
+          if (owner == host && FocusTarget(graphics.window)) { PostMessageW(controller, WM_APP + 66, 0, reinterpret_cast<LPARAM>(graphics.window)); attached = true; }
         }
         Sleep(10);
       }
+      sample_presented_pixel = {};
       return 0;
     }
     ProtocolTests();

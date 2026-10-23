@@ -20,7 +20,7 @@ for (let attempt = 0; attempt < 150; attempt++) {
   } catch { /* Allow a bounded cold start for the real CEF process. */ }
   await new Promise(resolve => setTimeout(resolve, 200));
 }
-const target = targets?.find(item => item.type === 'page' && item.url.startsWith('https://app.xin-gamemate.invalid/'));
+const target = targets?.find(item => item.type === 'page' && item.url === 'https://app.xin-gamemate.invalid/index.html');
 assert.ok(target, 'real host exposes its local document in explicit test mode');
 const socket = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
@@ -96,7 +96,7 @@ try {
   check('app brand logo loads through the protected asset handler', await evaluate(`document.querySelector('.brand-icon').decode().then(() => document.querySelector('.brand-icon').naturalWidth === 1254)`));
   check('favicon uses the same approved icon', await evaluate(`(async () => { const icon = new Image(); icon.src = document.querySelector('link[rel="icon"]').href; await icon.decode(); return icon.naturalWidth === 1254 && icon.src === document.querySelector('.brand-icon').src; })()`));
   const info = (await call('app.info')).data;
-  check('versioned bridge returns host information', info.version === '0.3.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
+  check('versioned bridge returns host information', info.version === '0.4.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
   check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,maximized,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));
@@ -130,7 +130,7 @@ try {
   await send('Emulation.setEmulatedMedia', { features: [] });
   await click('button[title="设置"]');
   check('fixed settings entry opens actual preferences with the current version', await evaluate(`!!document.querySelector('#close-action') && !!document.querySelector('#library-view') && document.querySelector('.about-group p')?.textContent === ${JSON.stringify('版本 v' + info.version)}`));
-  check('redundant tray action row is removed while close preferences remain', await evaluate(`document.querySelectorAll('.setting-row').length === 2 && !document.querySelector('.settings-page').textContent.includes('隐藏主界面') && !!document.querySelector('#close-action option[value="hide"]')`));
+  check('settings retain close preferences and provide both shortcut editors', await evaluate(`document.querySelectorAll('.setting-row').length === 4 && document.querySelectorAll('.shortcut-editor').length === 2 && !document.querySelector('.settings-page').textContent.includes('隐藏主界面') && !!document.querySelector('#close-action option[value="hide"]')`));
   check('settings use themed in-page select pickers', await evaluate(`CSS.supports('appearance', 'base-select') && [...document.querySelectorAll('select')].every(select => getComputedStyle(select).appearance === 'base-select' && getComputedStyle(select, '::picker(select)').borderRadius === '9px')`));
   await click('#library-view');
   check('themed options open with a selected state', await evaluate(`document.querySelector('#library-view').matches(':open') && document.querySelector('#library-view option:checked').value === 'grid'`));

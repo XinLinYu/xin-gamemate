@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,17 +12,21 @@
 
 namespace gamemate {
 struct GameEntry;
+class GameLibrary;
+class HostWindow;
 class OverlaySession {
  public:
-  OverlaySession(HINSTANCE instance, bool test_mode, std::function<void(bool)> visibility_changed, std::function<void(bool)> collapse_requested);
+  OverlaySession(HINSTANCE instance, bool test_mode, std::shared_ptr<GameLibrary> library, std::function<void(bool)> visibility_changed, std::function<void(bool)> collapse_requested);
   ~OverlaySession();
-  void Select(HWND desktop, CefRefPtr<OffscreenView> surface, const GameEntry& entry);
+  void Select(HostWindow& desktop, const GameEntry& entry);
   void Stop();
   void SetMode(bool interactive);
   void SetCollapsed(bool collapsed);
   bool attached() const;
   void Hide();
   std::string Status();
+  void WriteSettings(CefRefPtr<CefDictionaryValue> result);
+  void SetShortcut(const std::string& key, const std::string& value);
   void SetRevealHandler(std::function<bool(HWND)> handler) { reveal_requested_ = std::move(handler); }
   void SetConfirmedTargets(std::vector<std::filesystem::path> paths) { confirmed_targets_ = std::move(paths); }
   void SetRevealTarget(const GameProcess& target) { reveal_target_ = target; }
@@ -34,6 +39,12 @@ class OverlaySession {
   void Poll();
   void RequestCollapse(bool collapsed);
   HWND window_ = nullptr, desktop_ = nullptr;
+  HostWindow* host_ = nullptr;
+  std::shared_ptr<GameLibrary> library_;
+  std::array<std::string, 2> shortcut_values_{"Ctrl+Alt+Space", "Ctrl+Alt+M"};
+  std::array<int, 2> shortcut_ids_{1, 2};
+  std::array<bool, 2> shortcut_available_{false, false};
+  std::array<std::string, 2> shortcut_errors_;
   CefRefPtr<OffscreenView> surface_;
   HANDLE mapping_ = nullptr, process_ = nullptr, remote_thread_ = nullptr;
   void* remote_parameter_ = nullptr;
@@ -48,6 +59,7 @@ class OverlaySession {
   std::vector<std::filesystem::path> confirmed_targets_;
   bool test_mode_ = false;
   bool collapsed_ = false;
+  bool interactive_ = true, visible_ = true;
   std::function<void(bool)> visibility_changed_;
   std::function<void(bool)> collapse_requested_;
   std::function<bool(HWND)> reveal_requested_;

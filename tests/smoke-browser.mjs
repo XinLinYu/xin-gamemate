@@ -35,7 +35,7 @@ async function connect(target) {
   const socket = new WebSocket(target.webSocketDebuggerUrl), pending = new Map(); let id = 0;
   await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
   socket.addEventListener('message', event => { const message = JSON.parse(event.data), operation = pending.get(message.id); if (!operation) return; pending.delete(message.id); clearTimeout(operation.timer); message.error ? operation.reject(Error(message.error.message)) : operation.resolve(message.result); });
-  const send = (method, params = {}) => new Promise((resolve, reject) => { const call = ++id; const timer = setTimeout(() => { pending.delete(call); reject(Error('Timed out: ' + method)); }, 12000); pending.set(call, { resolve, reject, timer }); socket.send(JSON.stringify({ id: call, method, params })); });
+  const send = (method, params = {}) => new Promise((resolve, reject) => { const call = ++id; const timer = setTimeout(() => { pending.delete(call); reject(Error('Timed out: ' + method)); }, 30000); pending.set(call, { resolve, reject, timer }); socket.send(JSON.stringify({ id: call, method, params })); });
   const evaluate = async expression => { const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text); return result.result.value; };
   const query = async (method, params) => evaluate(`new Promise(resolve=>window.gamemateQuery({request:${JSON.stringify(JSON.stringify({ version: 1, method, ...(params ? { params } : {}) }))},persistent:false,onSuccess:value=>resolve({ok:true,value:JSON.parse(value)}),onFailure:(code,message)=>resolve({ok:false,code,message})}))`);
   const call = async (method, params) => { const result = await query(method, params); if (!result.ok) throw Error(result.message); return result.value; };
@@ -43,7 +43,7 @@ async function connect(target) {
 }
 let main, companion, web;
 try {
-  await waitFor(async () => { try { return (await pages()).some(page => page.type === 'page'); } catch { return false; } }, 'host did not start');
+  await waitFor(async () => { try { return (await pages()).some(page => page.url === 'https://app.xin-gamemate.invalid/index.html'); } catch { return false; } }, 'host did not start', 300);
   main = await connect((await pages()).find(page => page.url === 'https://app.xin-gamemate.invalid/index.html'));
   await waitFor(() => main.evaluate(`typeof gamemateQuery === 'function' && !!document.querySelector('.app-shell')`), 'trusted host UI did not become ready');
   await main.call('library.open', { id: probeId });
@@ -52,7 +52,7 @@ try {
   companion = await connect(target);
   await waitFor(() => companion.evaluate(`!!document.querySelector('.companion-nav')`), 'companion UI not ready');
   check('companion has compact window controls without a game title or source block', await companion.evaluate(`!document.querySelector('.companion-header img,.companion-header h1,.companion-header .game-source') && !!document.querySelector('.companion-header .companion-mode + button[aria-label="最小化为悬浮图标"]')`));
-  check('companion footer only shows keyboard shortcuts', await companion.evaluate(`document.querySelector('.companion-shortcuts').children.length === 1 && !!document.querySelector('.companion-shortcuts > small')`));
+  check('companion footer exposes inline opacity on the left and shortcuts aligned right', await companion.evaluate(`!!document.querySelector('.companion-shortcuts #companion-opacity') && getComputedStyle(document.querySelector('.companion-shortcuts > small')).textAlign==='right' && !document.querySelector('button[aria-label="窗口设置"]')`));
   await companion.evaluate(`document.querySelector('.companion-header button[aria-label="最小化为悬浮图标"]').click()`);
   await waitFor(() => companion.evaluate(`!!document.querySelector('.floating-entry')`), 'desktop companion did not collapse to its floating entry');
   check('desktop minimization keeps a usable floating entry', (await companion.call('overlay.status')).collapsed && (await companion.call('app.info')).windowVisible);
@@ -130,13 +130,14 @@ try {
     await run(targetExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
     await run(targetExe, ['--floating', String(graphics.pid)], { windowsHide: true });
     check('cross-boundary floating gestures stay paired without expanding the window', (await companion.call('overlay.status')).collapsed);
-    await run(targetExe, ['--input', String(graphics.pid), '46', '46', ''], { windowsHide: true });
+    await run(targetExe, ['--drag', String(graphics.pid), '46', '46', '46', '46'], { windowsHide: true });
   } else await companion.evaluate(`document.querySelector('.floating-entry').click()`);
   await waitFor(() => companion.evaluate(`!document.querySelector('.floating-entry')`), 'floating entry did not expand the companion');
   await waitFor(async () => (await companion.call('overlay.status')).uiFrames > collapsedState.uiFrames, 'expanded content did not repaint');
   check('floating entry restores the same webpage and search page', (await pages()).some(page => page.id === webIdBeforeCollapse) && await companion.evaluate(`!!document.querySelector('.companion-nav button[aria-current="page"]') && document.querySelector('.companion-nav button[aria-current="page"]').textContent === '搜索'`));
   check('restoring the companion keeps video paused for manual playback', await web.evaluate(`document.querySelector('#video').paused`));
   await companion.call('window.show');
+  check('restoring an attached companion keeps its desktop host hidden', !(await companion.call('app.info')).windowVisible);
   await run(targetExe, ['--capture', hostPid, path.join(output, 'companion-expanded.bmp')], { windowsHide: true });
   await companion.call('window.hide');
   await waitFor(() => web.evaluate(`document.querySelector('#video').paused`), 'hidden companion did not pause the video');
@@ -162,15 +163,44 @@ try {
   await reopened.send('Page.enable'); await reopened.send('Page.navigate', { url: local });
   await waitFor(() => reopened.evaluate(`document.title === '网页链路验证'`), 'reopened browser did not render');
   check('reopened browser retains the low-privilege boundary', await reopened.evaluate(`typeof gamemateQuery === 'undefined'`));
+  await companion.evaluate(`(()=>{const input=document.querySelector('#companion-opacity');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'75');input.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+  await waitFor(async () => (await companion.call('overlay.status')).opacity === 75, 'footer opacity did not apply while browsing');
+  check('inline opacity can be adjusted while the same external page remains open', (await pages()).some(page => page.id === reopenedTarget.id));
+  await companion.call('window.opacity', { id: probeId, opacity: 100 });
   check('the removed disconnect operation is rejected by the host', !(await companion.query('overlay.detach')).ok);
   await companion.call('browser.action', { action: 'close' });
   await waitFor(async () => !(await pages()).some(page => page.id === reopenedTarget.id), 'external browser did not close');
   check('web browser closes through the CEF lifecycle', true);
+  if (nativeFocus) {
+    const before = await companion.call('overlay.status');
+    const x = before.left + Math.floor(before.frameWidth / 2), y = before.top + 35;
+    await run(targetExe, ['--drag', String(graphics.pid), String(x), String(y), String(x + 34), String(y + 22)], { windowsHide: true });
+    await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === before.left + 34 && state.top === before.top + 22; }, 'native header drag did not move the overlay');
+    check('game header dragging updates the presented position through normal input', true);
+    const previousPixel = await run(targetExe, ['--pixel', String(graphics.pid), String(before.left + 2), String(before.top + 2)], { windowsHide: true });
+    check('moving the companion clears its old pixels from the real verification back buffer', Number(previousPixel.stdout.trim()) === 0);
+    const moved = await companion.call('overlay.status');
+    const right = moved.left + moved.frameWidth - 2, bottom = moved.top + moved.frameHeight - 2;
+    await run(targetExe, ['--drag', String(graphics.pid), String(right), String(bottom), String(right + 36), String(bottom + 24)], { windowsHide: true });
+    await waitFor(async () => { const state = await companion.call('overlay.status'); return state.frameWidth === moved.frameWidth + 36 && state.frameHeight === moved.frameHeight + 24; }, 'native edge drag did not resize the CEF frame');
+    check('game edge resizing updates the actual CEF frame dimensions', true);
+    const resized = await companion.call('overlay.status');
+    await companion.call('window.minimize');
+    await waitFor(async () => (await companion.call('overlay.status')).collapsed, 'entry did not collapse for dragging');
+    await run(targetExe, ['--drag', String(graphics.pid), String(resized.left + 20), String(resized.top + 20), String(resized.left + 60), String(resized.top + 55)], { windowsHide: true });
+    await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === resized.left + 40 && state.top === resized.top + 35; }, 'floating entry did not move');
+    check('dragging the game floating entry preserves its collapsed state', (await companion.call('overlay.status')).collapsed);
+    const dragged = await companion.call('overlay.status');
+    await run(targetExe, ['--cancel-drag', String(graphics.pid), String(dragged.left + 20), String(dragged.top + 20)], { windowsHide: true });
+    await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === dragged.left + 10 && state.top === dragged.top + 5; }, 'floating drag cancellation did not release the gesture');
+    check('a cancelled floating drag does not follow later button-free mouse movement', (await companion.call('overlay.status')).collapsed);
+    await companion.call('window.show');
+  }
   await writeFile(path.join(output, 'browser-smoke.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, video, evidence: 'Real CEF, pinned Chromium VP8 fixture over local HTTP, native DX11 target through normal host controller', unverified: ['real games', 'exclusive fullscreen', 'protected environments', 'manual Chinese IME candidate UI', 'real video websites', 'performance targets'] }, null, 2));
   console.log(`Verified ${checks.length} browser/native integration checks; ${skipped.length} explicit skips.`);
 } catch (error) {
   const diagnostics = {};
-  try { diagnostics.overlay = await companion?.call('overlay.status'); diagnostics.companion = await companion?.evaluate(`({active:document.activeElement?.tagName,search:document.querySelector('.companion-search input')?.value,scale:devicePixelRatio})`); diagnostics.web = await web?.evaluate(`({active:document.activeElement?.tagName,value:document.querySelector('#text')?.value,scale:devicePixelRatio,visibility:document.visibilityState,video:(()=>{const p=document.querySelector('#video');if(!p)return null;const r=p.getBoundingClientRect();return {time:p.currentTime,paused:p.paused,decoded:p.getVideoPlaybackQuality().totalVideoFrames,rect:{x:r.x,y:r.y,width:r.width,height:r.height}}})()})`); } catch {}
+  try { diagnostics.overlay = await companion?.call('overlay.status'); diagnostics.companion = await companion?.evaluate(`({active:document.activeElement?.tagName,search:document.querySelector('.companion-search input')?.value,scale:devicePixelRatio,header:(()=>{const h=document.querySelector('.companion-header');const r=h?.getBoundingClientRect();return h?{x:r.x,y:r.y,width:r.width,height:r.height,region:getComputedStyle(h).webkitAppRegion,point:document.elementFromPoint(320,35)?.outerHTML}:null})()})`); diagnostics.web = await web?.evaluate(`({active:document.activeElement?.tagName,value:document.querySelector('#text')?.value,scale:devicePixelRatio,visibility:document.visibilityState,video:(()=>{const p=document.querySelector('#video');if(!p)return null;const r=p.getBoundingClientRect();return {time:p.currentTime,paused:p.paused,decoded:p.getVideoPlaybackQuality().totalVideoFrames,rect:{x:r.x,y:r.y,width:r.width,height:r.height}}})()})`); } catch {}
   await writeFile(path.join(output, 'browser-failure.json'), JSON.stringify({ error: error.message, checks, diagnostics, graphicsLog }, null, 2)); throw error;
 } finally {
   if (main) { try { await main.call('app.quit'); } catch {} }

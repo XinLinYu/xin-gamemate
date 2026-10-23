@@ -4,7 +4,11 @@
 #include <imm.h>
 #include <algorithm>
 #include <cstring>
+#include <cmath>
+#include "include/base/cef_callback.h"
+#include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
+#include "runtime.h"
 
 namespace gamemate {
 namespace {
@@ -67,6 +71,21 @@ void OffscreenView::OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const 
   CEF_REQUIRE_UI_THREAD();
   ++ui_frames_;
   (type == PET_VIEW ? main_ : popup_).Set(pixels, width, height); Compose();
+  if (type == PET_VIEW && !collapsed_ && browser_) {
+    CefRect view; GetViewRect(nullptr, view);
+    const bool current = width == static_cast<int>(std::ceil(view.width * Scale())) && height == static_cast<int>(std::ceil(view.height * Scale()));
+    if (current) { resize_retries_ = 0; resize_failed_ = false; }
+    else if (!resize_pending_ && resize_retries_ < 3) {
+      resize_pending_ = true; ++resize_retries_;
+      CefRefPtr<OffscreenView> self = this;
+      // CEF can acknowledge an intermediate size while a native resize is in
+      // flight. Re-notify after this paint callback has released its frame.
+      if (!CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<OffscreenView> self) {
+        self->resize_pending_ = false;
+        if (self->browser_ && !self->collapsed_) { self->browser_->GetHost()->WasResized(); self->browser_->GetHost()->Invalidate(PET_VIEW); }
+      }, self))) { resize_pending_ = false; Log("view.resize_dispatch_failed"); }
+    } else if (!resize_pending_ && !resize_failed_) { resize_failed_ = true; Log("view.resize_not_presented"); }
+  }
 }
 void OffscreenView::OnPopupShow(CefRefPtr<CefBrowser>, bool show) { if (!show) popup_ = {}; Compose(); }
 void OffscreenView::OnPopupSize(CefRefPtr<CefBrowser>, const CefRect& rect) { popup_rect_ = rect; }
@@ -107,6 +126,7 @@ void OffscreenView::Paint(HDC dc) {
   SetDIBitsToDevice(dc, 0, 0, composed_.width, composed_.height, 0, 0, 0, composed_.height, composed_.pixels.data(), &info, DIB_RGB_COLORS);
 }
 void OffscreenView::Resize() {
+  resize_retries_ = 0; resize_failed_ = false;
   if (browser_) { browser_->GetHost()->NotifyScreenInfoChanged(); browser_->GetHost()->WasResized(); }
   if (web_browser_) { web_browser_->GetHost()->NotifyScreenInfoChanged(); web_browser_->GetHost()->WasResized(); }
 }

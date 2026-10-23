@@ -7,7 +7,7 @@
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 2;
+constexpr uint32_t kProtocol = 3;
 constexpr int kMaxWidth = 2048;
 constexpr int kMaxHeight = 1536;
 constexpr unsigned kInputCapacity = 128;
@@ -16,6 +16,7 @@ constexpr UINT kImeCommit = WM_APP + 42;
 constexpr UINT kImeCancel = WM_APP + 43;
 constexpr UINT kCaptureLost = WM_APP + 44;
 constexpr UINT kExpand = WM_APP + 45;
+constexpr UINT kMoveEntry = WM_APP + 46;
 
 struct Input {
   UINT message = 0;
@@ -43,6 +44,7 @@ struct Shared {
   volatile LONG interactive = 1;
   volatile LONG collapsed = 0;
   volatile LONG entry_size = 44;
+  volatile LONG opacity = 100;
   volatile LONG frame_lock = 0;
   volatile LONG input_lock = 0;
   volatile LONG input_read = 0;

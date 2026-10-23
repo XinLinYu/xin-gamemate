@@ -28,6 +28,7 @@ class Renderer {
   Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view_;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> opacity_;
   int width_ = 0, height_ = 0;
   LONG frame_ = -1;
 };

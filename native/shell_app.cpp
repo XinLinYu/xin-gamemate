@@ -97,7 +97,7 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
     if (params->GetType("id") != VTYPE_STRING) return false;
     const auto id = params->GetString("id").ToString();
     if (method.starts_with("data.")) {
-      if (!IsEntryId(id) || params->GetType("key") != VTYPE_STRING || !IsDataKey(params->GetString("key").ToString()) || params->GetString("key").ToString().starts_with("recognition.")) return false;
+      if (!IsEntryId(id) || params->GetType("key") != VTYPE_STRING || !IsDataKey(params->GetString("key").ToString()) || params->GetString("key").ToString().starts_with("recognition.") || params->GetString("key") == "window.settings") return false;
       if (method == "data.read") return params->GetSize() == 2;
       return params->GetSize() == 3 && params->GetType("value") == VTYPE_STRING && params->GetString("value").ToString().size() <= 49152;
     }
@@ -110,7 +110,7 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
     if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
     const auto params = request->GetDictionary("params");
     if (method == "session.page") return params->GetSize() == 2 && params->GetType("id") == VTYPE_STRING && IsEntryId(params->GetString("id").ToString()) &&
-        params->GetType("page") == VTYPE_STRING && (params->GetString("page") == "records" || params->GetString("page") == "search");
+        params->GetType("page") == VTYPE_STRING && (params->GetString("page") == "records" || params->GetString("page") == "search" || params->GetString("page") == "ai");
     if (params->GetType("token") != VTYPE_STRING || !IsEntryId(params->GetString("token").ToString())) return false;
     if (method == "session.bind") return params->GetSize() == 2 && params->GetType("id") == VTYPE_STRING && IsEntryId(params->GetString("id").ToString());
     if (method == "session.addCurrent") return params->GetSize() == 2 && params->GetType("name") == VTYPE_STRING && !params->GetString("name").empty() && params->GetString("name").ToString().size() <= 480;
@@ -127,6 +127,12 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
     if (params->GetSize() != 4) return false;
     for (const auto* key : {"x", "y", "width", "height"}) if (params->GetType(key) != VTYPE_INT || params->GetInt(key) < 0 || params->GetInt(key) > 2048) return false;
     return true;
+  }
+  if (method == "window.opacity") {
+    if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
+    const auto params = request->GetDictionary("params");
+    return params->GetSize() == 2 && params->GetType("id") == VTYPE_STRING && IsEntryId(params->GetString("id").ToString()) &&
+        params->GetType("opacity") == VTYPE_INT && params->GetInt("opacity") >= 30 && params->GetInt("opacity") <= 100;
   }
   const bool id_method = method == "library.open" || method == "library.remove" || method == "library.get";
   if (!(id_method || method == "library.import" || method == "settings.set" || method == "window.resolveClose")) return request->GetSize() == 2;
@@ -431,16 +437,12 @@ class ShellClient final : public CefClient,
         callback->Success("{}");
       }
     } else if (method == "settings.get") {
-      auto result = CefDictionaryValue::Create();
-      result->SetString("view", library_->Preference("view", "grid"));
-      result->SetString("closeAction", library_->Preference("closeAction", "ask"));
-      auto value = CefValue::Create(); value->SetDictionary(result);
-      callback->Success(CefWriteJSON(value, JSON_WRITER_DEFAULT));
-    } else if (method.starts_with("browser.") || method.starts_with("overlay.")) {
+      callback->Success(app_.SoftwareSettings());
+    } else if (method.starts_with("browser.") || method.starts_with("overlay.") || method == "window.opacity") {
       callback->Success(app_.CompanionOperation(owner_, method, dictionary->GetDictionary("params")));
     } else if (method == "settings.set") {
       const auto params = dictionary->GetDictionary("params");
-      library_->SetPreference(params->GetString("key").ToString(), params->GetString("value").ToString());
+      app_.SetSoftwareSetting(params->GetString("key").ToString(), params->GetString("value").ToString());
       callback->Success("{}");
     }
     } catch (const std::exception& reason) { Log("bridge.operation_failed"); if (callback) callback->Failure(500, reason.what()); }
@@ -530,7 +532,10 @@ void ShellApp::OnContextInitialized() {
     MessageBoxW(window_->handle(), L"浏览器创建失败，请查看 host.log。", L"Xin GameMate", MB_OK);
     CefQuitMessageLoop();
   }
-  overlay_ = std::make_unique<OverlaySession>(instance_, test_mode_, [this](bool visible) { SetWebVisible(visible); }, [this](bool collapsed) { companion_hidden_ = false; CollapseCompanion(collapsed); });
+  overlay_ = std::make_unique<OverlaySession>(instance_, test_mode_, library_, [this](bool visible) { SetWebVisible(visible); }, [this](bool collapsed) {
+    if (companion_id_.empty() && !collapsed) { if (window_) window_->Show(); return; }
+    companion_hidden_ = false; CollapseCompanion(collapsed);
+  });
   sessions_ = std::make_shared<GameSessions>(library_);
   session_poll_alive_ = std::make_shared<std::atomic<bool>>(true);
   overlay_->SetRevealHandler([this](HWND target) { return RevealForeground(target); });
@@ -539,6 +544,11 @@ void ShellApp::OnContextInitialized() {
   CefRequestContextSettings web_settings;
   CefString(&web_settings.cache_path) = (data_ / L"cef" / L"web").wstring();
   web_context_ = CefRequestContext::CreateContext(web_settings, nullptr);
+  window_->SetTrayHandler([this](const std::string& action) { TrayCompanion(action); });
+  if (EnsureCompanion(std::string(kUiUrl) + "#entry")) {
+    overlay_->Select(*companion_, GameEntry{});
+    companion_hidden_ = false; CollapseCompanion(true);
+  }
 }
 
 bool ShellApp::CreateBrowserFor(HostWindow& window, const std::string& url) {
@@ -568,9 +578,10 @@ bool ShellApp::OpenCompanion(const std::string& id) {
   if (changing) { CloseWeb(); if (overlay_) overlay_->Stop(); active_target_.reset(); }
   const auto url = std::string(kUiUrl) + "#companion/" + id;
   if (!EnsureCompanion(url)) return false;
+  companion_->SelectEntry(id);
   const auto session = sessions_->Reveal(id);
   if (overlay_) {
-    overlay_->Select(companion_->handle(), companion_->surface(), entry);
+    overlay_->Select(*companion_, entry);
     std::vector<std::filesystem::path> confirmed;
     for (const auto& binding : library_->ProcessBindings()) if (binding.game_id == id) confirmed.emplace_back(CefString(binding.executable).ToWString());
     overlay_->SetConfirmedTargets(std::move(confirmed));
@@ -592,8 +603,12 @@ bool ShellApp::EnsureCompanion(const std::string& url) {
       companion_hidden_ = true;
       if (overlay_) overlay_->Hide();
     });
-    companion_->SetShowHandler([this]() { companion_hidden_ = false; SetWebVisible(true); });
-    companion_->SetCollapseHandler([this](bool collapsed) { companion_hidden_ = false; CollapseCompanion(collapsed); });
+    companion_->SetShowHandler([this]() { companion_hidden_ = false; if (overlay_) overlay_->SetCollapsed(false); SetWebVisible(true); });
+    companion_->SetCollapseHandler([this](bool collapsed) {
+      if (companion_id_.empty() && pending_token_.empty() && !collapsed) { if (window_) window_->Show(); return; }
+      companion_hidden_ = false; CollapseCompanion(collapsed);
+    });
+    companion_->SetCanHideHandler([this]() { return window_ && (window_->tray_available() || IsWindowVisible(window_->handle())); });
     companion_->SetCloseHandler([this]() {
       if (pending_token_.empty()) {
         if (!companion_id_.empty()) return false;
@@ -616,6 +631,7 @@ void ShellApp::ForgetCompanion(const std::string& id) {
   sessions_->Forget(id);
   active_target_.reset();
   pending_token_.clear(); pending_target_.reset(); association_previous_id_.clear();
+  if (companion_) companion_->ForgetEntry(id);
   if (companion_ && companion_id_ == id) { CloseWeb(); if (overlay_) overlay_->Stop(); companion_->Hide(); companion_id_.clear(); }
 }
 
@@ -648,11 +664,12 @@ void ShellApp::PollSessions() {
 bool ShellApp::RevealForeground(HWND window) {
   if (quitting_) return false;
   DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
-  if (pid == GetCurrentProcessId()) return companion_ && !companion_id_.empty();
+  if (pid == GetCurrentProcessId()) { if (companion_id_.empty()) { window_->Show(); return false; } return true; }
   const auto target = GameSessions::Capture(window);
   if (!target) {
     if (window && window != GetShellWindow() && window != GetDesktopWindow()) throw std::runtime_error("无法读取当前前台程序，关联未改变。请切回实际游戏后重新唤出。");
-    if (companion_ && !companion_id_.empty()) { companion_hidden_ = false; CollapseCompanion(!companion_->collapsed()); }
+    if (companion_ && !companion_id_.empty()) { const bool collapse = !companion_hidden_ && !companion_->collapsed(); companion_hidden_ = false; CollapseCompanion(collapse); }
+    else window_->Show();
     return false;
   }
   const auto matches = sessions_->Match(*target);
@@ -712,7 +729,7 @@ std::string ShellApp::SessionOperation(HostWindow& owner, const std::string& met
     } else if (method == "session.correct") {
       auto target = active_target_;
       if (!target || !GameSessions::IsCurrent(*target)) target = sessions_->TargetFor(companion_id_);
-      if (!target) throw std::runtime_error("请切回实际游戏，按 Ctrl+Alt+Space 唤出后再关联。");
+      if (!target) throw std::runtime_error("请切回实际游戏，按 " + library_->Preference("toggleShortcut", "Ctrl+Alt+Space") + " 唤出后再关联。");
       BeginAssociation(*target);
     } else {
       const auto token = params->GetString("token").ToString();
@@ -771,10 +788,36 @@ void ShellApp::CollapseCompanion(bool collapsed) {
   const bool in_game = overlay_ && overlay_->attached();
   companion_->SetCollapsed(collapsed);
   if (overlay_) overlay_->SetCollapsed(collapsed);
+  if (companion_hidden_ && overlay_) overlay_->Hide();
   if (!in_game && !companion_hidden_) {
     if (collapsed) ShowWindow(companion_->handle(), SW_SHOWNOACTIVATE);
     else companion_->Show();
   }
+}
+
+void ShellApp::TrayCompanion(const std::string& action) {
+  if (quitting_ || !companion_) return;
+  if (action == "hide") {
+    if (!window_->tray_available() && !IsWindowVisible(window_->handle())) window_->Show();
+    if (!companion_->Hide()) throw std::runtime_error("无法隐藏伴侣，请保留主界面后重试。");
+    return;
+  }
+  if (action == "show" && companion_id_.empty()) { window_->Show(); return; }
+  if (action == "entry" && companion_id_.empty()) {
+    if (!pending_token_.empty()) { auto params = CefDictionaryValue::Create(); params->SetString("token", pending_token_); SessionOperation(*companion_, "session.cancel", params); }
+    if (companion_id_.empty()) companion_->Navigate(std::string(kUiUrl) + "#entry", L"Xin GameMate");
+  }
+  companion_hidden_ = false; CollapseCompanion(action == "entry");
+}
+std::string ShellApp::SoftwareSettings() {
+  auto result = CefDictionaryValue::Create();
+  result->SetString("view", library_->Preference("view", "grid")); result->SetString("closeAction", library_->Preference("closeAction", "ask"));
+  if (overlay_) overlay_->WriteSettings(result);
+  auto value = CefValue::Create(); value->SetDictionary(result); return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+}
+void ShellApp::SetSoftwareSetting(const std::string& key, const std::string& value) {
+  if ((key == "toggleShortcut" || key == "modeShortcut") && overlay_) overlay_->SetShortcut(key, value);
+  else library_->SetPreference(key, value);
 }
 
 void ShellApp::SetWebVisible(bool visible) {
@@ -790,6 +833,10 @@ std::string ShellApp::CompanionOperation(HostWindow& owner, const std::string& m
   if (!owner.surface() || &owner != companion_.get()) throw std::runtime_error("请从游戏伴侣中操作网页和覆盖模式。");
   if (method == "overlay.status") return overlay_->Status();
   if (method == "overlay.mode") { overlay_->SetMode(params->GetBool("interactive")); return "{}"; }
+  if (method == "window.opacity") {
+    if (companion_id_.empty() || params->GetString("id") != companion_id_) throw std::runtime_error("游戏条目已切换，窗口设置未写入。请重新打开窗口设置。");
+    owner.SetOpacity(params->GetInt("opacity")); return "{}";
+  }
   if (method == "browser.bounds") {
     CefRect rect{params->GetInt("x"), params->GetInt("y"), params->GetInt("width"), params->GetInt("height")};
     CefRect view; owner.surface()->GetViewRect(nullptr, view);
@@ -849,6 +896,7 @@ void ShellApp::EnsureWebBrowser() {
 
 void ShellApp::RequestQuit() {
   if (quitting_) return;
+  if (companion_) { try { companion_->SavePlacement(); } catch (const std::exception&) { Log("companion.settings_exit_save_failed"); } }
   quitting_ = true;
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();

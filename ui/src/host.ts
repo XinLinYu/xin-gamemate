@@ -27,7 +27,7 @@ export interface PlaySession {
   processes: number;
   generation: number;
   firstReveal: boolean;
-  page: 'records' | 'search';
+  page: 'records' | 'search' | 'ai';
 }
 
 export interface SessionStatus {
@@ -50,8 +50,18 @@ export interface Preferences {
   closeAction: 'ask' | 'hide' | 'quit';
 }
 
+export interface ShortcutPreferences {
+  toggleShortcut: string;
+  modeShortcut: string;
+  toggleAvailable: boolean;
+  modeAvailable: boolean;
+  toggleError: string;
+  modeError: string;
+}
+
 type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
+  'window.opacity' |
   'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
   'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set' |
   'browser.open' | 'browser.bounds' | 'browser.action' | 'browser.status' | 'overlay.status' | 'overlay.mode' |
@@ -59,12 +69,15 @@ type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'session.status' | 'session.current' | 'session.page' | 'session.correct' |
   'session.candidate' | 'session.bind' | 'session.addCurrent' | 'session.cancel';
 
-export interface OverlayStatus {
+export interface OverlayStatus extends ShortcutPreferences {
   phase: 'idle' | 'attaching' | 'attached' | 'failed';
   error: string;
   hotkeys: boolean;
   interactive: boolean;
   collapsed: boolean;
+  visible: boolean;
+  opacity: number;
+  settingsError: string;
   api: number;
   presents: number;
 }

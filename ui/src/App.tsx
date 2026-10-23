@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Downlo
 import { callHost } from './host';
 import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, Preferences, OverlayStatus, PlaySession, SessionStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
+import { ShortcutSettings } from './ShortcutSettings';
 import appLogo from './assets/xingamemate-icon.png';
 import { Toast, useFeedback } from './Toast';
 
@@ -177,9 +178,11 @@ function LibraryApp() {
       setInfo(previous => previous ? { ...previous, trayAvailable: (event as CustomEvent<{ trayAvailable: boolean }>).detail.trayAvailable } : previous);
       closeAction.current = 'cancel'; setRememberClose(false); setCloseError(''); setClosePrompt(true);
     };
+    const windowError = () => setError('窗口操作未能完成，请重试。');
     window.addEventListener('gamemate-window-state', stateChanged);
     window.addEventListener('gamemate-close-request', requested);
-    return () => { window.removeEventListener('gamemate-window-state', stateChanged); window.removeEventListener('gamemate-close-request', requested); };
+    window.addEventListener('gamemate-window-error', windowError);
+    return () => { window.removeEventListener('gamemate-window-state', stateChanged); window.removeEventListener('gamemate-close-request', requested); window.removeEventListener('gamemate-window-error', windowError); };
   }, []);
 
   async function resolveClose() {
@@ -311,6 +314,7 @@ function LibraryApp() {
       </div> : <div className="settings-page">
         <section className="settings-group"><h2>游戏库</h2><div className="setting-row"><div><label htmlFor="library-view">显示方式</label><p>记住你选择的视图。</p></div><PreferenceSelect id="library-view" value={preferences.view} disabled={!ready || saving} onChange={value => { void savePreference('view', value as Preferences['view']); }}><option value="grid">封面网格</option><option value="list">紧凑列表</option></PreferenceSelect></div></section>
         <section className="settings-group"><h2>窗口</h2><div className="setting-row"><div><label htmlFor="close-action">关闭主界面时</label><p>可随时恢复为每次询问。</p></div><PreferenceSelect id="close-action" value={preferences.closeAction} disabled={!ready || saving} onChange={value => { void savePreference('closeAction', value as Preferences['closeAction']); }}><option value="ask">每次询问</option><option value="hide" disabled={!info?.trayAvailable}>隐藏到托盘</option><option value="quit">彻底退出</option></PreferenceSelect></div></section>
+        <ShortcutSettings disabled={!ready || saving} />
         <section className="settings-group about-group"><img src={appLogo} width={36} height={36} alt="" /><div><h2>Xin GameMate</h2><p>{info ? '版本 v' + info.version : '尚未连接桌面程序'}</p></div></section>
       </div>}
     </main>
@@ -391,9 +395,42 @@ function Association({ token }: { token: string }) {
   </Modal></main>;
 }
 
+function CompanionOpacity({ gameId, value, disabled, onError }: { gameId: string; value: number; disabled: boolean; onError: (message: string) => void }) {
+  const [opacity, setOpacity] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const pending = useRef<number | null>(null);
+  const writing = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; pending.current = null; }; }, []);
+  useEffect(() => { if (!writing.current) setOpacity(value); }, [value]);
+  async function change(next: number) {
+    setOpacity(next); pending.current = next;
+    if (writing.current) return;
+    writing.current = true; setSaving(true);
+    while (pending.current !== null && mounted.current) {
+      const opacity = pending.current; pending.current = null;
+      try { await callHost('window.opacity', { id: gameId, opacity }); }
+      catch (reason) {
+        pending.current = null;
+        let restored = value;
+        try { restored = (await callHost<OverlayStatus>('overlay.status')).opacity; } catch { /* Keep the last known saved value while disconnected. */ }
+        if (mounted.current) { setOpacity(restored); onError(errorText(reason)); }
+        break;
+      }
+    }
+    writing.current = false;
+    if (mounted.current) setSaving(false);
+  }
+  return <div className="companion-opacity" aria-busy={saving}>
+    <label htmlFor="companion-opacity"><SlidersHorizontal size={14} /><span>透明度</span></label>
+    <input id="companion-opacity" type="range" min={30} max={100} step={5} value={opacity} disabled={disabled} aria-valuetext={'可见度 ' + opacity + '%'} onChange={event => { void change(Number(event.target.value)); }} />
+    <output htmlFor="companion-opacity" title={'可见度 ' + opacity + '%'}>{opacity}%</output>
+  </div>;
+}
+
 function Companion({ gameId }: { gameId: string }) {
   const [game, setGame] = useState<GameEntry | null>(null);
-  const [page, setPage] = useState<'records' | 'search'>('records');
+  const [page, setPage] = useState<'records' | 'search' | 'ai'>('records');
   const [overlay, setOverlay] = useState<OverlayStatus | null>(null);
   const [session, setSession] = useState<SessionStatus | null>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -401,7 +438,8 @@ function Companion({ gameId }: { gameId: string }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     setGame(null); setPage('records'); setError(''); setFailed(false); let current = true;
-    void Promise.all([callHost('app.info'), callHost<GameEntry>('library.get', { id: gameId }), callHost<{ id: string; page: 'records' | 'search' }>('session.current')]).then(([, entry, currentSession]) => { if (current) { setGame(entry); if (currentSession.id === gameId) setPage(currentSession.page); } }).catch(reason => { if (current) { setFailed(true); setError(errorText(reason)); } });
+    if (!gameId) { void callHost('app.info').catch(reason => setError(errorText(reason))); return; }
+    void Promise.all([callHost('app.info'), callHost<GameEntry>('library.get', { id: gameId }), callHost<{ id: string; page: 'records' | 'search' | 'ai' }>('session.current')]).then(([, entry, currentSession]) => { if (current) { setGame(entry); if (currentSession.id === gameId) setPage(currentSession.page); } }).catch(reason => { if (current) { setFailed(true); setError(errorText(reason)); } });
     return () => { current = false; };
   }, [gameId]);
   useEffect(() => {
@@ -411,32 +449,39 @@ function Companion({ gameId }: { gameId: string }) {
     return () => { current = false; clearInterval(timer); };
   }, []);
   useEffect(() => { if (overlay?.error) setError(overlay.error); }, [overlay?.error, setError]);
+  useEffect(() => { if (overlay?.settingsError) setError(overlay.settingsError); }, [overlay?.settingsError, setError]);
   useEffect(() => {
     const update = (event: Event) => setCollapsed((event as CustomEvent<{ collapsed: boolean }>).detail.collapsed);
-    const restore = (event: Event) => setPage((event as CustomEvent<{ page: 'records' | 'search' }>).detail.page);
+    const restore = (event: Event) => setPage((event as CustomEvent<{ page: 'records' | 'search' | 'ai' }>).detail.page);
+    const modeChanged = (event: Event) => setOverlay(previous => previous ? { ...previous, interactive: (event as CustomEvent<{ interactive: boolean }>).detail.interactive } : previous);
+    const windowError = () => setError('窗口操作未能完成，请重试。');
     window.addEventListener('gamemate-companion-state', update);
     window.addEventListener('gamemate-session-page', restore);
-    return () => { window.removeEventListener('gamemate-companion-state', update); window.removeEventListener('gamemate-session-page', restore); };
+    window.addEventListener('gamemate-mode-state', modeChanged);
+    window.addEventListener('gamemate-window-error', windowError);
+    return () => { window.removeEventListener('gamemate-companion-state', update); window.removeEventListener('gamemate-session-page', restore); window.removeEventListener('gamemate-mode-state', modeChanged); window.removeEventListener('gamemate-window-error', windowError); };
   }, []);
-  function changePage(next: 'records' | 'search') {
+  function changePage(next: 'records' | 'search' | 'ai') {
     setPage(next);
     void callHost('session.page', { id: gameId, page: next }).catch(reason => setError(errorText(reason)));
   }
   const companionMode = overlay?.interactive === false;
+  const toggleShortcut = overlay?.toggleShortcut ?? 'Ctrl+Alt+Space', modeShortcut = overlay?.modeShortcut ?? 'Ctrl+Alt+M';
+  const toggleHint = toggleShortcut + (overlay?.toggleAvailable ? '' : '（不可用）'), modeHint = modeShortcut + (overlay?.modeAvailable ? '' : '（不可用）');
   return <>
-    <main className={'companion-shell' + (collapsed ? ' is-collapsed' : '')} aria-label={game ? game.name + '的游戏伴侣' : '游戏伴侣'} aria-hidden={collapsed || undefined} inert={collapsed}>
+    <main className={'companion-shell' + (collapsed ? ' is-collapsed' : '') + (companionMode ? ' is-passive' : '')} aria-label={game ? game.name + '的游戏伴侣' : '游戏伴侣'} aria-hidden={collapsed || undefined} inert={collapsed}>
       <header className="companion-header">
-        {game && <nav className="companion-nav" aria-label="伴侣导航"><button aria-current={page === 'records' ? 'page' : undefined} onClick={() => changePage('records')}>记录</button><button aria-current={page === 'search' ? 'page' : undefined} onClick={() => changePage('search')}>搜索</button><button className="icon-button association-entry-button" aria-label="关联当前游戏" title={session?.canCorrect ? '关联当前游戏' : '切回实际游戏并按 Ctrl+Alt+Space 唤出后关联'} disabled={!session?.canCorrect} onClick={() => { void callHost('session.correct').catch(reason => setError(errorText(reason))); }}><Link2 size={17} /></button></nav>}
-        {game && <button className="icon-button companion-mode" aria-label="伴侣模式" aria-pressed={companionMode} title={companionMode ? '返回操作模式（Ctrl+Alt+M）' : '进入陪伴模式（Ctrl+Alt+M）'} disabled={overlay?.phase !== 'attached'} onClick={() => { void callHost('overlay.mode', { interactive: companionMode }).catch(reason => setError(errorText(reason))); }}>{companionMode ? <MousePointer2Off size={17} /> : <MousePointer2 size={17} />}</button>}
+        {game && <nav className="companion-nav" aria-label="伴侣导航"><button aria-current={page === 'records' ? 'page' : undefined} onClick={() => changePage('records')}>记录</button><button aria-current={page === 'search' ? 'page' : undefined} onClick={() => changePage('search')}>搜索</button><button aria-current={page === 'ai' ? 'page' : undefined} onClick={() => changePage('ai')}>AI</button><button className="icon-button association-entry-button" aria-label="关联当前游戏" title={session?.canCorrect ? '关联当前游戏' : '切回实际游戏并按 ' + toggleShortcut + ' 唤出后关联'} disabled={!session?.canCorrect} onClick={() => { void callHost('session.correct').catch(reason => setError(errorText(reason))); }}><Link2 size={17} /></button></nav>}
+        {game && <button className="icon-button companion-mode" aria-label="伴侣模式" aria-pressed={companionMode} title={!overlay?.modeAvailable ? '模式快捷键不可用，请先在设置中修改' : companionMode ? '返回操作模式（' + modeShortcut + '）' : '进入陪伴模式（' + modeShortcut + '）'} disabled={!overlay?.modeAvailable} onClick={() => { void callHost('overlay.mode', { interactive: companionMode }).catch(reason => setError(errorText(reason))); }}>{companionMode ? <MousePointer2Off size={17} /> : <MousePointer2 size={17} />}</button>}
         <button className="icon-button" aria-label="最小化为悬浮图标" title="最小化为悬浮图标" onClick={() => { void callHost('window.minimize').catch(reason => setError(errorText(reason))); }}><Minus size={18} /></button>
       </header>
       {error && <Toast key={error.id} tone="error" message={error.message} onDismiss={() => setError('')} />}
       {!game ? failed ? <div className="dialog-empty"><p>伴侣暂时无法加载</p><button className="secondary-button" onClick={() => location.reload()}>重新加载</button></div> : <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" />正在打开伴侣</div> : <>
-        {page === 'search' ? <CompanionBrowser key={game.id} gameName={game.name} /> : <section className="companion-records"><h2>记录</h2><div><h3>待办事项</h3><p>暂无待办事项</p></div><div><h3>备忘录</h3><p>暂无备忘录</p></div></section>}
-        <footer className="companion-shortcuts"><small>Ctrl+Alt+Space 唤出／收起 · Ctrl+Alt+M 切换模式</small></footer>
+        {page === 'search' ? <CompanionBrowser key={game.id} gameName={game.name} /> : page === 'ai' ? <section className="companion-records companion-ai" aria-label="AI 问答"><h2>AI</h2><div><h3>AI 问答暂不可用</h3><p>模型可用后，可在这里提问并查看对话。</p></div></section> : <section className="companion-records"><h2>记录</h2><div><h3>待办事项</h3><p>暂无待办事项</p></div><div><h3>备忘录</h3><p>暂无备忘录</p></div></section>}
+        <footer className="companion-shortcuts"><CompanionOpacity key={gameId} gameId={gameId} value={overlay?.opacity ?? 100} disabled={companionMode || !overlay} onError={setError} /><small>{companionMode ? modeHint + ' 返回操作模式' : toggleHint + ' 唤出／收起 · ' + modeHint + ' 切换模式'}</small></footer>
       </>}
     </main>
-    {collapsed && <button className="floating-entry" aria-label="展开游戏伴侣" title="展开伴侣（Ctrl+Alt+Space）" onClick={() => { void callHost('window.show').catch(reason => setError(errorText(reason))); }}><Gamepad2 size={23} strokeWidth={1.7} /></button>}
+    {collapsed && <button className="floating-entry" aria-label="展开游戏伴侣" title={'展开伴侣（' + toggleShortcut + '）'} onClick={() => { void callHost('window.show').catch(reason => setError(errorText(reason))); }}><Gamepad2 size={23} strokeWidth={1.7} /></button>}
   </>;
 }
 
@@ -446,5 +491,5 @@ export function App() {
   const companion = /^#companion\/([a-f0-9-]{36})$/i.exec(hash);
   const association = /^#association\/([a-f0-9-]{36})$/i.exec(hash);
   if (association) return <Association key={association[1]} token={association[1]} />;
-  return companion ? <Companion gameId={companion[1]} /> : <LibraryApp />;
+  return companion || hash === '#entry' ? <Companion gameId={companion?.[1] ?? ''} /> : <LibraryApp />;
 }

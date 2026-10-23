@@ -42,6 +42,25 @@ std::mutex graphics_mutex;
 Renderer renderer;
 std::atomic<bool> held_keys[256]{};
 std::atomic<bool> floating_pressed{false}, floating_suppressed{false}, floating_raw_up{false};
+POINT floating_start{}, floating_origin{};
+bool floating_dragged = false;
+HWND floating_previous_capture = nullptr;
+HWND interaction_previous_capture = nullptr;
+bool interaction_captured = false;
+void EndInteractionCapture(bool restore) {
+  const auto previous = interaction_previous_capture; interaction_previous_capture = nullptr; interaction_captured = false;
+  if (GetCapture() == target_window && previous != target_window) {
+    ReleaseCapture();
+    if (restore && IsWindow(previous)) SetCapture(previous);
+  }
+}
+void EndFloatingCapture(bool restore) {
+  const auto previous = floating_previous_capture; floating_previous_capture = nullptr;
+  if (GetCapture() == target_window && previous != target_window) {
+    ReleaseCapture();
+    if (restore && IsWindow(previous)) SetCapture(previous);
+  }
+}
 HWND subclass_window = nullptr;
 bool retained_subclass = false;
 std::atomic<bool> subclass_installed{false};
@@ -102,22 +121,51 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       for (int key = 1; key < 256; ++key) held_keys[key] = original_async_key && (original_async_key(key) & 0x8000);
       if (!overlay_ime) { overlay_ime = ImmCreateContext(); if (overlay_ime) game_ime = ImmAssociateContext(window, overlay_ime); }
     }
-    if (!wparam && overlay_ime) { ImmAssociateContext(window, game_ime); ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
+    if (!wparam) {
+      if (interaction_captured) EndInteractionCapture(true);
+      if (overlay_ime) { ImmAssociateContext(window, game_ime); ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
+    }
     return 1;
   }
   auto* shared = shared_state.load();
-  if (message == WM_KILLFOCUS || message == WM_CANCELMODE) { floating_pressed = false; floating_suppressed = false; floating_raw_up = false; }
+  if (interaction_captured && (message == WM_KILLFOCUS || message == WM_CANCELMODE || message == WM_CAPTURECHANGED)) {
+    EndInteractionCapture(false);
+    if (shared) { Input input; input.message = kCaptureLost; Push(*shared, input); }
+  }
+  if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && floating_pressed)) {
+    floating_pressed = false; floating_suppressed = false; floating_raw_up = false; EndFloatingCapture(false);
+  }
   if (Floating(shared)) {
     const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     if (message == WM_SETCURSOR && SuppressFloatingLeft()) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
       const bool inside = InsideEntry(shared, point);
       floating_pressed = inside; floating_suppressed = inside; floating_raw_up = false;
+      if (inside) { floating_start = point; floating_origin = {shared->left, shared->top}; floating_dragged = false; floating_previous_capture = GetCapture(); SetCapture(window); }
       if (inside) return 0;
+    }
+    if (message == WM_MOUSEMOVE && floating_pressed) {
+      const LONG dx = point.x - floating_start.x, dy = point.y - floating_start.y;
+      if (std::abs(dx) + std::abs(dy) >= MulDiv(5, GetDpiForWindow(window), 96)) floating_dragged = true;
+      if (floating_dragged) {
+        RECT area{}; GetClientRect(window, &area);
+        const LONG size = Read(shared->entry_size);
+        shared->left = std::clamp(floating_origin.x + dx, 0L, std::max(0L, area.right - size));
+        shared->top = std::clamp(floating_origin.y + dy, 0L, std::max(0L, area.bottom - size));
+        Input input; input.message = kMoveEntry; input.x = shared->left; input.y = shared->top; Push(*shared, input);
+      }
+      return 0;
     }
     if (message == WM_LBUTTONUP && floating_pressed.exchange(false)) {
       floating_suppressed = false; floating_raw_up = true;
-      if (InsideEntry(shared, point)) { Input input; input.message = kExpand; Push(*shared, input); }
+      EndFloatingCapture(true);
+      if (floating_dragged) {
+        RECT area{}; GetClientRect(window, &area); const LONG size = Read(shared->entry_size);
+        shared->left = std::clamp(floating_origin.x + point.x - floating_start.x, 0L, std::max(0L, area.right - size));
+        shared->top = std::clamp(floating_origin.y + point.y - floating_start.y, 0L, std::max(0L, area.bottom - size));
+        Input input; input.message = kMoveEntry; input.x = shared->left; input.y = shared->top; input.wparam = 1; Push(*shared, input);
+      }
+      else if (InsideEntry(shared, point)) { Input input; input.message = kExpand; Push(*shared, input); }
       return 0;
     }
     if (floating_suppressed && message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) wparam &= ~static_cast<WPARAM>(MK_LBUTTON);
@@ -144,6 +192,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     if (message == WM_IME_ENDCOMPOSITION) { input.message = kImeCancel; Push(*shared, input); }
     if (message >= WM_KEYFIRST && message <= WM_KEYLAST) { Push(*shared, input); return 0; }
     if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) {
+      if (message == WM_LBUTTONDOWN && !interaction_captured) {
+        interaction_previous_capture = GetCapture(); interaction_captured = true; SetCapture(window);
+      }
       input.modifiers &= ~((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
       if (wparam & MK_SHIFT) input.modifiers |= 1u << 1;
       if (wparam & MK_CONTROL) input.modifiers |= 1u << 2;
@@ -153,7 +204,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
       if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) ScreenToClient(window, &point);
       input.x = point.x - shared->left; input.y = point.y - shared->top;
-      Push(*shared, input); return 0;
+      Push(*shared, input);
+      if (message == WM_LBUTTONUP && interaction_captured) EndInteractionCapture(true);
+      return 0;
     }
   }
   if (shared && (message == WM_KILLFOCUS || message == WM_CANCELMODE)) { Input input; input.message = kCaptureLost; Push(*shared, input); }

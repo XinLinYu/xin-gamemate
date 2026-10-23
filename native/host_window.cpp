@@ -8,6 +8,7 @@
 #include "policy.h"
 #include "runtime.h"
 #include "game_library.h"
+#include "local_data.h"
 
 namespace gamemate {
 namespace {
@@ -17,6 +18,7 @@ constexpr UINT kRefreshHitTestingMessage = WM_APP + 3;
 constexpr UINT_PTR kUiReadyTimer = 1;
 constexpr UINT kOpenCommand = 101;
 constexpr UINT kExitCommand = 102;
+constexpr UINT kCompanionCommand = 103, kEntryCommand = 104, kHideCompanionCommand = 105;
 constexpr wchar_t kChildOriginalProc[] = L"XinGameMate.OriginalWindowProc";
 constexpr wchar_t kChildHost[] = L"XinGameMate.HostWindow";
 
@@ -46,7 +48,7 @@ HostWindow::~HostWindow() {
 
 bool HostWindow::Create(HINSTANCE instance) {
   instance_ = instance;
-  if (!companion_) {
+  {
     draggable_region_ = CreateRectRgn(0, 0, 0, 0);
     if (!draggable_region_) { Log("window.drag_region_failed", static_cast<int>(GetLastError())); return false; }
   }
@@ -74,15 +76,16 @@ bool HostWindow::Create(HINSTANCE instance) {
   GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
   const int width = std::min(MulDiv(companion_ ? 640 : 1120, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
   const int height = std::min(MulDiv(companion_ ? 480 : 760, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
-  hwnd_ = CreateWindowExW(0, window_class.lpszClassName, L"Xin GameMate", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+  hwnd_ = CreateWindowExW(companion_ ? WS_EX_TOPMOST | WS_EX_LAYERED : 0, window_class.lpszClassName, L"Xin GameMate", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                          monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2,
                          monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
                          width, height, nullptr, nullptr, instance, this);
   if (!hwnd_) { Log("window.create_failed", static_cast<int>(GetLastError())); return false; }
-  if (companion_) surface_ = new OffscreenView(hwnd_);
+  placement_dpi_ = GetDpiForWindow(hwnd_);
+  if (companion_) { surface_ = new OffscreenView(hwnd_); ApplyOpacity(); }
   const BOOL dark = FALSE;
   DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-  if (!companion_) {
+  {
     const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
     DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
     const MARGINS frame{1, 1, 1, 1};
@@ -91,7 +94,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   }
   taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
   if (!companion_) AddTray();
-  Show();
+  if (!companion_) Show();
   Log("window.created");
   return true;
 }
@@ -123,9 +126,25 @@ void HostWindow::RemoveTray() {
   tray_available_ = false;
 }
 
+void HostWindow::TrayCommand(UINT command) {
+  if (companion_ || exiting_) return;
+  if (command == kOpenCommand) Show();
+  else if (command == kExitCommand) RequestQuit();
+  else if (tray_action_) {
+    if (command == kCompanionCommand) tray_action_("show");
+    else if (command == kEntryCommand) tray_action_("entry");
+    else if (command == kHideCompanionCommand) tray_action_("hide");
+  }
+}
+
 void HostWindow::Show() {
   if (collapsed_ && collapse_requested_) { collapse_requested_(false); return; }
-  if (surface_) surface_->SetInteraction(true);
+  if (companion_) {
+    const auto foreground = GetForegroundWindow();
+    if (foreground && foreground != hwnd_) return_focus_ = foreground;
+    SetInteractive(true, false);
+    if (game_target_) { if (shown_) shown_(); ShowWindow(hwnd_, SW_HIDE); return; }
+  }
   if (shown_) shown_();
   ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(hwnd_);
@@ -134,7 +153,7 @@ void HostWindow::Show() {
 }
 
 bool HostWindow::Hide() {
-  if ((!tray_available_ && !companion_) || exiting_) return false;
+  if ((!tray_available_ && !companion_) || (companion_ && can_hide_ && !can_hide_()) || exiting_) return false;
   ShowWindow(hwnd_, SW_HIDE);
   if (hidden_) hidden_();
   Log("window.hidden");
@@ -174,6 +193,9 @@ void HostWindow::SetCollapsed(bool collapsed) {
     throw std::runtime_error("无法调整伴侣窗口，请重试。");
   }
   if (!collapsed) ResizeBrowser();
+  if (!collapsed) RepairBounds();
+  SetInteractive(true, false);
+  ApplyOpacity();
   ExecuteUiScript(collapsed
       ? "window.dispatchEvent(new CustomEvent('gamemate-companion-state',{detail:{collapsed:true}}));"
       : "window.dispatchEvent(new CustomEvent('gamemate-companion-state',{detail:{collapsed:false}}));");
@@ -182,7 +204,219 @@ void HostWindow::SetCollapsed(bool collapsed) {
 void HostWindow::SetSessionPage(const std::string& page) {
   ExecuteUiScript(page == "search"
       ? "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'search'}}));"
+      : page == "ai" ? "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'ai'}}));"
       : "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'records'}}));");
+}
+
+void HostWindow::ReportWindowError(const char* event) {
+  Log(event, GetLastError());
+  ExecuteUiScript("window.dispatchEvent(new Event('gamemate-window-error'));");
+}
+void HostWindow::SavePlacementSafely() {
+  try { SavePlacement(); }
+  catch (const std::exception&) { settings_error_ = "窗口设置未能保存，当前调整仍保留，请重试保存。"; ReportWindowError("companion.settings_save_failed"); }
+}
+void HostWindow::SelectEntry(const std::string& id) {
+  if (entry_id_ == id) return;
+  if (!entry_id_.empty()) SavePlacement();
+  settings_error_.clear();
+  CompanionSettings next;
+  if (!id.empty()) {
+    if (const auto value = library_->data().ReadEntry(id, "window.settings")) {
+      const auto decoded = DecodeCompanionSettings(*value);
+      if (decoded) next = *decoded;
+      else { settings_error_ = "原窗口设置无法读取，已采用默认位置；请重试保存。"; Log("companion.settings_invalid"); }
+    }
+  }
+  if (collapsed_) SetCollapsed(false);
+  entry_id_ = id; settings_ = next;
+  RestorePlacement(); ApplyOpacity();
+}
+void HostWindow::ForgetEntry(const std::string& id) { if (entry_id_ == id) { entry_id_.clear(); settings_ = {}; settings_error_.clear(); } }
+void HostWindow::SavePlacement() {
+  if (!companion_ || entry_id_.empty()) return;
+  const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+  if (game_target_) settings_.game = {game_bounds_.left, game_bounds_.top, game_bounds_.right - game_bounds_.left, game_bounds_.bottom - game_bounds_.top, dpi, true};
+  else {
+    RECT bounds = expanded_bounds_;
+    if (!collapsed_) GetWindowRect(hwnd_, &bounds);
+    settings_.desktop = {bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, dpi, true};
+  }
+  library_->data().WriteEntry(entry_id_, "window.settings", EncodeCompanionSettings(settings_));
+  settings_error_.clear();
+}
+void HostWindow::ApplyOpacity() {
+  if (!companion_ || !hwnd_) return;
+  if (!SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(MulDiv(collapsed_ ? 100 : settings_.opacity, 255, 100)), LWA_ALPHA))
+    throw std::runtime_error("无法应用窗口透明度，请重试。");
+}
+void HostWindow::SetOpacity(int opacity) {
+  if (opacity < 30 || opacity > 100) throw std::runtime_error("可见度必须在 30% 至 100% 之间。");
+  const int previous = settings_.opacity;
+  settings_.opacity = opacity;
+  try { ApplyOpacity(); SavePlacement(); }
+  catch (...) { settings_.opacity = previous; ApplyOpacity(); throw; }
+}
+void HostWindow::SetInteractive(bool interactive, bool activate) {
+  if (!companion_) return;
+  const LONG_PTR previous_style = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+  LONG_PTR style = previous_style;
+  style = interactive || collapsed_ ? style & ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) : style | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+  SetLastError(ERROR_SUCCESS);
+  if (!SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, style) && GetLastError()) throw std::runtime_error("无法切换伴侣操作模式，请重试。");
+  if (activate && !game_target_ && !collapsed_) {
+    const HWND foreground = GetForegroundWindow();
+    if (!interactive && foreground == hwnd_ && IsWindow(return_focus_) && !SetForegroundWindow(return_focus_)) {
+      SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, previous_style);
+      throw std::runtime_error("Windows 未允许交回原窗口焦点，伴侣保持操作模式。请切回游戏后重试。");
+    }
+    if (interactive && !interactive_ && IsWindowVisible(hwnd_)) {
+      if (foreground && foreground != hwnd_) return_focus_ = foreground;
+      if (!SetForegroundWindow(hwnd_)) { SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, previous_style); throw std::runtime_error("Windows 未允许切回伴侣，请点击伴侣后重试。"); }
+      if (browser_) browser_->GetHost()->SetFocus(true);
+    }
+  }
+  interactive_ = interactive;
+  if (surface_) surface_->SetInteraction(interactive || collapsed_);
+  ExecuteUiScript(interactive ? "window.dispatchEvent(new CustomEvent('gamemate-mode-state',{detail:{interactive:true}}));" : "window.dispatchEvent(new CustomEvent('gamemate-mode-state',{detail:{interactive:false}}));");
+}
+void HostWindow::RestorePlacement() {
+  if (!companion_ || !hwnd_) return;
+  if (game_target_) {
+    const auto& p = settings_.game;
+    const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+    SetGameBounds({p.left, p.top, p.left + MulDiv(p.width, dpi, p.dpi), p.top + MulDiv(p.height, dpi, p.dpi)}, false);
+    return;
+  }
+  RECT current{}; GetWindowRect(hwnd_, &current);
+  const auto& p = settings_.desktop;
+  RECT bounds = p.saved ? RECT{p.left, p.top, p.left + p.width, p.top + p.height} : current;
+  MONITORINFO monitor{sizeof(monitor)};
+  if (!GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor)) throw std::runtime_error("无法读取显示区域，请重试。");
+  const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+  if (p.saved) { bounds.right = bounds.left + MulDiv(p.width, dpi, p.dpi); bounds.bottom = bounds.top + MulDiv(p.height, dpi, p.dpi); }
+  else {
+    const LONG width = MulDiv(640, dpi, 96), height = MulDiv(480, dpi, 96);
+    bounds.left = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2;
+    bounds.top = monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2;
+    bounds.right = bounds.left + width; bounds.bottom = bounds.top + height;
+  }
+  bounds = FitCompanionBounds(bounds, monitor.rcWork, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
+  expanded_bounds_ = bounds;
+  if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); bounds.right = bounds.left + size; bounds.bottom = bounds.top + size; }
+  if (!SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE))
+    throw std::runtime_error("无法恢复伴侣窗口位置，请重试。");
+}
+void HostWindow::RepairBounds() {
+  if (!companion_ || !hwnd_) return;
+  if (game_target_) { SetGameBounds(game_bounds_, false); return; }
+  RECT bounds{}; GetWindowRect(hwnd_, &bounds);
+  MONITORINFO monitor{sizeof(monitor)};
+  if (!GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+  const UINT dpi = GetDpiForWindow(hwnd_);
+  const int size = MulDiv(44, dpi, 96);
+  bounds = FitCompanionBounds(bounds, monitor.rcWork, collapsed_ ? size : MulDiv(400, dpi, 96), collapsed_ ? size : MulDiv(300, dpi, 96));
+  SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE);
+  if (collapsed_) {
+    const LONG width = expanded_bounds_.right - expanded_bounds_.left, height = expanded_bounds_.bottom - expanded_bounds_.top;
+    expanded_bounds_ = FitCompanionBounds({bounds.left, bounds.top, bounds.left + width, bounds.top + height}, monitor.rcWork, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
+  }
+}
+void HostWindow::SetGameTarget(HWND target) {
+  if (game_target_ == target) return;
+  SavePlacementSafely();
+  game_target_ = target; drag_hit_ = 0;
+  RestorePlacement();
+}
+void HostWindow::SetGameBounds(RECT bounds, bool save) {
+  if (!game_target_) return;
+  RECT area{};
+  if (!GetClientRect(game_target_, &area) || area.right <= 0 || area.bottom <= 0) return;
+  const UINT dpi = GetDpiForWindow(hwnd_);
+  game_bounds_ = FitCompanionBounds(bounds, area, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
+  if (collapsed_) {
+    const LONG width = game_bounds_.right - game_bounds_.left, height = game_bounds_.bottom - game_bounds_.top, size = MulDiv(44, dpi, 96);
+    game_bounds_.left = std::clamp(bounds.left, 0L, std::max(0L, area.right - size));
+    game_bounds_.top = std::clamp(bounds.top, 0L, std::max(0L, area.bottom - size));
+    game_bounds_.right = game_bounds_.left + width; game_bounds_.bottom = game_bounds_.top + height;
+  }
+  RECT outer{0, 0, game_bounds_.right - game_bounds_.left, game_bounds_.bottom - game_bounds_.top};
+  POINT origin{game_bounds_.left, game_bounds_.top}; ClientToScreen(game_target_, &origin);
+  expanded_bounds_ = {origin.x + outer.left, origin.y + outer.top, origin.x + outer.right, origin.y + outer.bottom};
+  RECT current{}; GetWindowRect(hwnd_, &current);
+  if (!collapsed_ && !EqualRect(&current, &expanded_bounds_)) SetWindowPos(hwnd_, HWND_TOPMOST, expanded_bounds_.left, expanded_bounds_.top, outer.right - outer.left, outer.bottom - outer.top, SWP_NOACTIVATE);
+  if (save) SavePlacementSafely();
+}
+int HostWindow::CompanionHitTest(POINT point) const {
+  const int scale = static_cast<int>(GetDpiForWindow(hwnd_)), edge = MulDiv(7, scale, 96);
+  const int width = game_bounds_.right - game_bounds_.left, height = game_bounds_.bottom - game_bounds_.top;
+  const bool left = point.x >= 0 && point.x < edge, right = point.x >= width - edge && point.x < width;
+  const bool top = point.y >= 0 && point.y < edge, bottom = point.y >= height - edge && point.y < height;
+  if (left && top) return HTTOPLEFT;
+  if (right && top) return HTTOPRIGHT;
+  if (left && bottom) return HTBOTTOMLEFT;
+  if (right && bottom) return HTBOTTOMRIGHT;
+  if (left) return HTLEFT;
+  if (right) return HTRIGHT;
+  if (top) return HTTOP;
+  if (bottom) return HTBOTTOM;
+  return draggable_region_ && PtInRegion(draggable_region_, MulDiv(point.x, 96, scale), MulDiv(point.y, 96, scale)) ? HTCAPTION : 0;
+}
+bool HostWindow::HandleOverlayInput(const overlay::Input& input) {
+  if (input.message == overlay::kMoveEntry) {
+    RECT bounds = game_bounds_; OffsetRect(&bounds, input.x - bounds.left, input.y - bounds.top); SetGameBounds(bounds, input.wparam != 0); return true;
+  }
+  if (input.message == overlay::kCaptureLost) { if (drag_hit_) { drag_hit_ = 0; ResizeBrowser(); SavePlacementSafely(); } return false; }
+  if (input.message == WM_LBUTTONDOWN && interactive_ && !collapsed_) {
+    drag_hit_ = CompanionHitTest({input.x, input.y});
+    if (drag_hit_) { drag_start_ = {GET_X_LPARAM(input.lparam), GET_Y_LPARAM(input.lparam)}; drag_bounds_ = game_bounds_; return true; }
+  }
+  if (!drag_hit_) return false;
+  if (input.message == WM_MOUSEMOVE || input.message == WM_LBUTTONUP) {
+    const LONG dx = GET_X_LPARAM(input.lparam) - drag_start_.x, dy = GET_Y_LPARAM(input.lparam) - drag_start_.y;
+    RECT bounds = drag_bounds_;
+    if (drag_hit_ == HTCAPTION) OffsetRect(&bounds, dx, dy);
+    else {
+      if (drag_hit_ == HTLEFT || drag_hit_ == HTTOPLEFT || drag_hit_ == HTBOTTOMLEFT) bounds.left += dx;
+      if (drag_hit_ == HTRIGHT || drag_hit_ == HTTOPRIGHT || drag_hit_ == HTBOTTOMRIGHT) bounds.right += dx;
+      if (drag_hit_ == HTTOP || drag_hit_ == HTTOPLEFT || drag_hit_ == HTTOPRIGHT) bounds.top += dy;
+      if (drag_hit_ == HTBOTTOM || drag_hit_ == HTBOTTOMLEFT || drag_hit_ == HTBOTTOMRIGHT) bounds.bottom += dy;
+    }
+    SetGameBounds(bounds, false);
+  }
+  if (input.message == WM_LBUTTONUP) { drag_hit_ = 0; ResizeBrowser(); SavePlacementSafely(); }
+  return true;
+}
+bool HostWindow::HandleEntryMouse(UINT message, WPARAM, LPARAM lparam) {
+  if (!collapsed_ || game_target_) return false;
+  if (message == WM_LBUTTONDOWN) {
+    GetCursorPos(&drag_start_); GetWindowRect(hwnd_, &drag_bounds_); entry_pressed_ = true; entry_dragged_ = false; SetCapture(hwnd_); return true;
+  }
+  if (entry_pressed_ && message == WM_MOUSEMOVE) {
+    POINT point{}; GetCursorPos(&point);
+    const LONG dx = point.x - drag_start_.x, dy = point.y - drag_start_.y;
+    if (std::abs(dx) + std::abs(dy) >= MulDiv(5, GetDpiForWindow(hwnd_), 96)) entry_dragged_ = true;
+    if (entry_dragged_) SetWindowPos(hwnd_, HWND_TOPMOST, drag_bounds_.left + dx, drag_bounds_.top + dy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    return true;
+  }
+  if (entry_pressed_ && message == WM_LBUTTONUP) {
+    entry_pressed_ = false; ReleaseCapture();
+    if (entry_dragged_) { RepairBounds(); SavePlacementSafely(); }
+    else if (collapse_requested_) collapse_requested_(false);
+    return true;
+  }
+  if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) entry_pressed_ = false;
+  if (message == WM_RBUTTONDOWN) return true;
+  if (message == WM_CONTEXTMENU || message == WM_RBUTTONUP) {
+    HMENU menu = CreatePopupMenu(); AppendMenuW(menu, MF_STRING, 1, L"隐藏悬浮入口");
+    POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    if (message == WM_RBUTTONUP) ClientToScreen(hwnd_, &point);
+    else if (point.x == -1 && point.y == -1) GetCursorPos(&point);
+    SetForegroundWindow(hwnd_); const UINT action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd_, nullptr); DestroyMenu(menu);
+    if (action == 1 && !Hide()) ReportWindowError("companion.hide_failed");
+    return true;
+  }
+  return false;
 }
 
 void HostWindow::ToggleMaximize() { ShowWindow(hwnd_, maximized() ? SW_RESTORE : SW_MAXIMIZE); }
@@ -198,7 +432,7 @@ void HostWindow::ResolveClose(const std::string& action, bool remember) {
 }
 
 void HostWindow::SetDraggableRegions(const std::vector<CefDraggableRegion>& regions) {
-  if (companion_ || !draggable_region_) return;
+  if (!draggable_region_) return;
   SetRectRgn(draggable_region_, 0, 0, 0, 0);
   for (const auto& region : regions) {
     const auto& bounds = region.bounds;
@@ -206,7 +440,7 @@ void HostWindow::SetDraggableRegions(const std::vector<CefDraggableRegion>& regi
     CombineRgn(draggable_region_, draggable_region_, part, region.draggable ? RGN_OR : RGN_DIFF);
     DeleteObject(part);
   }
-  UpdateChildHitTesting(true);
+  if (!companion_) UpdateChildHitTesting(true);
 }
 
 void HostWindow::BrowserCreated(CefRefPtr<CefBrowser> browser) {
@@ -346,6 +580,7 @@ LRESULT HostWindow::HitTest(POINT screen_point) const {
     if (right) return HTRIGHT;
   }
   ScreenToClient(hwnd_, &screen_point);
+  if (companion_) { const int dpi = static_cast<int>(GetDpiForWindow(hwnd_)); screen_point.x = MulDiv(screen_point.x, 96, dpi); screen_point.y = MulDiv(screen_point.y, 96, dpi); }
   return draggable_region_ && PtInRegion(draggable_region_, screen_point.x, screen_point.y) ? HTCAPTION : HTCLIENT;
 }
 
@@ -421,7 +656,9 @@ LRESULT CALLBACK HostWindow::WindowProc(HWND hwnd, UINT message, WPARAM wparam, 
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
   }
   if (!self) return DefWindowProcW(hwnd, message, wparam, lparam);
-  const LRESULT result = self->HandleMessage(message, wparam, lparam);
+  LRESULT result = 0;
+  try { result = self->HandleMessage(message, wparam, lparam); }
+  catch (const std::exception&) { self->ReportWindowError("window.operation_failed"); }
   if (message == WM_NCDESTROY) {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     self->hwnd_ = nullptr;
@@ -430,7 +667,8 @@ LRESULT CALLBACK HostWindow::WindowProc(HWND hwnd, UINT message, WPARAM wparam, 
 }
 
 LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
-  if (taskbar_created_ && message == taskbar_created_) { AddTray(); return 0; }
+  if (taskbar_created_ && message == taskbar_created_) { if (!companion_) AddTray(); return 0; }
+  if (companion_ && HandleEntryMouse(message, wparam, lparam)) return 0;
   LRESULT surface_result = 0;
   if (surface_ && surface_->HandleMessage(message, wparam, lparam, surface_result)) return surface_result;
   switch (message) {
@@ -444,13 +682,13 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
       if (surface_) return 1;
       return DefWindowProcW(hwnd_, message, wparam, lparam);
     case WM_NCCALCSIZE:
-      if (!companion_ && wparam) return 0;
+      if (wparam) return 0;
       return DefWindowProcW(hwnd_, message, wparam, lparam);
     case WM_NCHITTEST:
-      if (!companion_) return HitTest({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
-      return DefWindowProcW(hwnd_, message, wparam, lparam);
+      if (collapsed_) return HTCLIENT;
+      return HitTest({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
     case WM_SYSCOMMAND:
-      if (!companion_ && ((wparam & 0xfff0) == SC_MOVE || (wparam & 0xfff0) == SC_SIZE)) {
+      if ((wparam & 0xfff0) == SC_MOVE || (wparam & 0xfff0) == SC_SIZE) {
         CefScopedSetNestableTasksAllowed allowed;
         return DefWindowProcW(hwnd_, message, wparam, lparam);
       }
@@ -464,8 +702,17 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
       auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
       const UINT dpi = GetDpiForWindow(hwnd_);
       if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); limits->ptMinTrackSize = limits->ptMaxTrackSize = {size, size}; return 0; }
-      limits->ptMinTrackSize = {MulDiv(companion_ ? 400 : 640, dpi, 96), MulDiv(460, dpi, 96)};
+      limits->ptMinTrackSize = {MulDiv(companion_ ? 400 : 640, dpi, 96), MulDiv(companion_ ? 300 : 460, dpi, 96)};
       if (companion_) limits->ptMaxTrackSize = {overlay::kMaxWidth, overlay::kMaxHeight};
+      if (companion_ && !game_target_) {
+        MONITORINFO monitor{sizeof(monitor)};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) {
+          limits->ptMaxPosition = {monitor.rcWork.left - monitor.rcMonitor.left, monitor.rcWork.top - monitor.rcMonitor.top};
+          limits->ptMaxSize = {std::min<LONG>(overlay::kMaxWidth, monitor.rcWork.right - monitor.rcWork.left), std::min<LONG>(overlay::kMaxHeight, monitor.rcWork.bottom - monitor.rcWork.top)};
+          limits->ptMinTrackSize.x = std::min(limits->ptMinTrackSize.x, limits->ptMaxSize.x);
+          limits->ptMinTrackSize.y = std::min(limits->ptMinTrackSize.y, limits->ptMaxSize.y);
+        }
+      }
       if (!companion_) {
         MONITORINFO monitor{sizeof(monitor)};
         if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) {
@@ -477,10 +724,26 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     }
     case WM_DPICHANGED: {
       const auto* suggested = reinterpret_cast<RECT*>(lparam);
+      const UINT previous_dpi = placement_dpi_; placement_dpi_ = HIWORD(wparam);
+      if (companion_ && collapsed_ && !game_target_) {
+        const LONG width = MulDiv(expanded_bounds_.right - expanded_bounds_.left, placement_dpi_, previous_dpi);
+        const LONG height = MulDiv(expanded_bounds_.bottom - expanded_bounds_.top, placement_dpi_, previous_dpi);
+        expanded_bounds_ = {suggested->left, suggested->top, suggested->left + width, suggested->top + height};
+      }
       SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                    suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      if (companion_ && game_target_) {
+        RECT bounds = game_bounds_;
+        bounds.right = bounds.left + MulDiv(bounds.right - bounds.left, placement_dpi_, previous_dpi);
+        bounds.bottom = bounds.top + MulDiv(bounds.bottom - bounds.top, placement_dpi_, previous_dpi);
+        SetGameBounds(bounds, false);
+      }
+      if (companion_) { RepairBounds(); ResizeBrowser(); }
       return 0;
     }
+    case WM_EXITSIZEMOVE: if (companion_) { RepairBounds(); ResizeBrowser(); SavePlacementSafely(); } return 0;
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE: if (companion_) RepairBounds(); return DefWindowProcW(hwnd_, message, wparam, lparam);
     case WM_CLOSE: {
       // Use CEF's destruction state when it sends the approved second close.
       const bool ready = exiting_ && browser_ && browser_->GetHost()->TryCloseBrowser();
@@ -503,12 +766,16 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     case kQuitMessage: RequestQuit(); return 0;
     case kRefreshHitTestingMessage: if (!exiting_) UpdateChildHitTesting(true); return 0;
     case WM_QUERYENDSESSION: RequestQuit(); return TRUE;
+    case WM_COMMAND: TrayCommand(LOWORD(wparam)); return 0;
     case kTrayMessage: {
       const UINT event = LOWORD(lparam);
       if (event == WM_LBUTTONDBLCLK || event == NIN_SELECT || event == NIN_KEYSELECT) { Show(); return 0; }
       if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP) {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, kOpenCommand, L"打开主界面");
+        AppendMenuW(menu, MF_STRING, kCompanionCommand, L"显示伴侣窗口");
+        AppendMenuW(menu, MF_STRING, kEntryCommand, L"显示悬浮入口");
+        AppendMenuW(menu, MF_STRING, kHideCompanionCommand, L"隐藏伴侣与入口");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kExitCommand, L"彻底退出");
         POINT position{};
@@ -517,8 +784,7 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         const UINT action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, position.x, position.y, 0, hwnd_, nullptr);
         DestroyMenu(menu);
         PostMessageW(hwnd_, WM_NULL, 0, 0);
-        if (action == kOpenCommand) Show();
-        else if (action == kExitCommand) RequestQuit();
+        TrayCommand(action);
       }
       return 0;
     }
