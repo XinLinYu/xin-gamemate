@@ -30,7 +30,8 @@ function Invoke-HostChecks([string]$Name, [int]$Port, [bool]$BrowserChecks) {
     $profile = Join-Path $testRoot 'profile'
     $results = Join-Path $testRoot 'results'
     New-Item -ItemType Directory -Path $results -Force | Out-Null
-    & node (Join-Path $projectRoot 'tests/prepare-ui-fixture.mjs') $profile (Join-Path $env:WINDIR 'System32/rundll32.exe')
+    $fixtureProgram = if ($BrowserChecks) { $graphicsTest } else { Join-Path $env:WINDIR 'System32/rundll32.exe' }
+    & node (Join-Path $projectRoot 'tests/prepare-ui-fixture.mjs') $profile $fixtureProgram
     $prepareExit = $LASTEXITCODE
     if ($prepareExit -ne 0) { throw "Fixture preparation failed ($prepareExit)." }
     $fixture = Get-Content -LiteralPath (Join-Path $profile 'fixture.json') -Raw | ConvertFrom-Json

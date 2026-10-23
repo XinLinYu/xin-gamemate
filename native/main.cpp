@@ -5,6 +5,7 @@
 #include "include/cef_sandbox_win.h"
 #include "shell_app.h"
 #include "runtime.h"
+#include "frameless_dialog.h"
 
 namespace {
 struct ComApartment {
@@ -19,7 +20,7 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   ComApartment com;
   if (FAILED(com.result)) return 1;
   if (!sandbox_info) {
-    MessageBoxW(nullptr, L"请通过 XinGameMate.exe 启动，浏览器沙箱必须保持启用。", L"Xin GameMate", MB_OK);
+    gamemate::FramelessMessageBox(nullptr, L"请通过 XinGameMate.exe 启动，浏览器沙箱必须保持启用。", L"Xin GameMate", MB_OK);
     return 1;
   }
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -27,7 +28,7 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   if (!GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)))) return 1;
   const auto assets = std::filesystem::path(executable).parent_path() / L"ui";
   if (!std::filesystem::is_regular_file(assets / L"index.html")) {
-    MessageBoxW(nullptr, L"未找到本地界面资源。请重新构建，或恢复程序旁的 ui 文件夹。", L"Xin GameMate", MB_OK);
+    gamemate::FramelessMessageBox(nullptr, L"未找到本地界面资源。请重新构建，或恢复程序旁的 ui 文件夹。", L"Xin GameMate", MB_OK);
     return 1;
   }
   PWSTR local_app_data = nullptr;
@@ -44,7 +45,7 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   std::error_code error;
   std::filesystem::create_directories(data / L"logs", error);
   if (error) {
-    MessageBoxW(nullptr, L"无法创建本机运行目录，请检查磁盘空间与目录权限。", L"Xin GameMate", MB_OK);
+    gamemate::FramelessMessageBox(nullptr, L"无法创建本机运行目录，请检查磁盘空间与目录权限。", L"Xin GameMate", MB_OK);
     return 1;
   }
   gamemate::SetLogFile(data / L"logs" / L"host.log");

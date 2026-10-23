@@ -30,6 +30,20 @@ export interface PlaySession {
   page: 'records' | 'search' | 'ai';
 }
 
+export interface GameRecord {
+  id: string;
+  kind: 'todo' | 'memo';
+  title: string;
+  body: string;
+  completed: boolean;
+  revision: number;
+}
+
+export class HostError extends Error {
+  code: number;
+  constructor(code: number, message: string) { super(message); this.code = code; }
+}
+
 export interface SessionStatus {
   entries: PlaySession[];
   currentId: string;
@@ -66,6 +80,7 @@ type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set' |
   'browser.open' | 'browser.bounds' | 'browser.action' | 'browser.status' | 'overlay.status' | 'overlay.mode' |
   'data.read' | 'data.write' | 'credentials.status' | 'credentials.save' | 'credentials.remove' |
+  'records.list' | 'records.save' | 'records.remove' |
   'session.status' | 'session.current' | 'session.page' | 'session.correct' |
   'session.candidate' | 'session.bind' | 'session.addCurrent' | 'session.cancel';
 
@@ -117,9 +132,9 @@ export function callHost<T = void>(method: HostMethod, params?: Record<string, u
           reject(new Error('桌面程序返回了无法识别的结果，请重新连接。'));
         }
       },
-      onFailure(_code, message) {
+      onFailure(code, message) {
         window.clearTimeout(timer);
-        reject(new Error(message));
+        reject(new HostError(code, message));
       },
     });
   });

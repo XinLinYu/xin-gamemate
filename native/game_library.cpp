@@ -1,6 +1,7 @@
 #include "game_library.h"
+#include "frameless_dialog.h"
 
-#include <winsqlite/winsqlite3.h>
+#include "winsqlite_compat.h"
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <wrl/client.h>
@@ -243,7 +244,8 @@ std::optional<GameEntry> GameLibrary::PickManual(HWND owner) {
   dialog->SetTitle(L"添加游戏");
   dialog->SetFileTypes(1, types);
   dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR);
-  const HRESULT result = dialog->Show(owner);
+  HRESULT result;
+  { const FramelessDialog chrome; result = dialog->Show(owner); }
   if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;
   if (FAILED(result)) throw std::runtime_error("文件选择失败，请重试。");
   Microsoft::WRL::ComPtr<IShellItem> item;

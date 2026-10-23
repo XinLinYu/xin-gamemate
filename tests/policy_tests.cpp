@@ -28,6 +28,8 @@ int main() {
   check(IsDataKey("records.memo-1"), "bounded data key");
   for (const auto& key : {std::string(), std::string("../private"), std::string("name with spaces"), std::string(65, 'x'), std::string("nul\0key", 7)}) check(!IsDataKey(key), "invalid data key rejected");
   for (const char* method : {"data.read", "data.write", "credentials.status", "credentials.save", "credentials.remove"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"records.list", "records.save", "records.remove"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"records.execute", "records.clearAll"}) check(!IsAllowedMethod(method), method);
   for (const char* method : {"credentials.read", "credentials.use", "data.execute"}) check(!IsAllowedMethod(method), method);
   for (const char* method : {"session.status", "session.current", "session.page", "session.correct", "session.candidate", "session.bind", "session.addCurrent", "session.cancel"}) check(IsAllowedMethod(method), method);
   for (const char* method : {"session.attachPid", "session.exec", "session.bindPath"}) check(!IsAllowedMethod(method), method);

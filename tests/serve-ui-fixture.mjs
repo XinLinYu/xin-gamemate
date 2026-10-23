@@ -40,7 +40,7 @@ const server = createServer(async (request, response) => {
       const { method, params } = await body(request);
       calls.push(method);
       if (['library.pickManual', 'library.scanSteam', 'library.import'].includes(method) || (method === 'library.get' && url.searchParams.has('holdDetails')) || (method === 'library.open' && url.searchParams.has('holdLaunch'))) { pending.push({ method, response }); return; }
-      if (method === 'app.info') reply(response, { version: '0.4.0-alpha', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
+      if (method === 'app.info') reply(response, { version: '0.5.0-alpha', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
       else if (method === 'library.list') reply(response, url.searchParams.has('empty') ? [] : games.map((game, index) => ({ ...game, compatibility: index === 0 && url.searchParams.has('unsupported') ? 'unsupported' : 'unverified' })));
       else if (method === 'library.get') {
         const game = games.find(item => item.id === params.id);
@@ -48,7 +48,7 @@ const server = createServer(async (request, response) => {
         else reply(response, { ...game, compatibility: game.id === games[0].id && url.searchParams.has('unsupported') ? 'unsupported' : 'unverified', launchEntry: game.source === 'steam' ? 'steam://run/4242' : 'C:\\UI-fixture\\game.exe', compatibilityReason: '此状态仅用于隔离界面呈现检查。', compatibilityConditions: '测试版本；测试显示模式；测试保护状态。' });
       }
       // These responses exercise presentation only; no files or processes are opened.
-      else if (method === 'library.open') reply(response, { launchRequested: true, companionVisible: true });
+      else if (method === 'library.open') reply(response, { launchRequested: true, companionVisible: false });
       else if (method === 'settings.get') reply(response, preferences);
       else if (method === 'session.status') reply(response, { entries: games.map(game => ({ id: game.id, status: 'unconfirmed', processes: 0, generation: 0, firstReveal: true, page: 'records' })), currentId: '', error: '', canCorrect: false });
       else if (method === 'settings.set') { preferences[params.key] = params.value; reply(response, null); }

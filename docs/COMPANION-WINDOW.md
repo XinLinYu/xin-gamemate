@@ -7,15 +7,18 @@
 - 两组软件级快捷键默认是 `Ctrl+Alt+Space`（唤出／收起）和 `Ctrl+Alt+M`（操作／陪伴）。主界面设置可修改；只有系统注册及保存成功才显示为生效。冲突时拒绝新组合并保留旧组合，两个动作不能使用同一组合。
 - 每次展开均进入操作模式；首次与后续页面继续由本次游玩管理。收起或隐藏时模式键不展开窗口，唤出键可以恢复隐藏的伴侣。陪伴模式保持内容可见并将输入交还游戏，透明度与点击穿透分别管理。
 - 伴侣窗口移除 Windows 标题栏，顶部空白可拖动，边缘可缩放；右上角继续只有模式和最小化。底部左侧常驻透明度滑块和百分比，调整即保存；快捷键提示位于右侧并靠右对齐，不再增加设置按钮或弹窗。默认完全不透明，最低保留 30% 可见度。浮标约 44 DIP，可点击展开、拖动及隐藏。
-- 同一条目分别保存桌面和游戏内的位置、大小，透明度共用。窗口与浮标在显示器、工作区、DPI 或游戏画面尺寸变化后保持在可操作区域；不同条目的设置互不混用。
-- 托盘提供打开主界面、恢复伴侣、恢复悬浮入口、隐藏伴侣及彻底退出。没有当前条目时，悬浮入口和唤出操作引导回主界面选择游戏。托盘不可用时保留主界面作为恢复入口。
+- 主界面、伴侣、浮标和关联窗在窗口样式上移除系统标题栏，统一处理客户区计算和非客户区激活／重绘，点击浮标也不会出现系统标题栏。原生故障提示和文件选择器在其模态调用期间使用当前线程的局部窗口钩子移除标题栏，不替换原生的选择、校验与取消流程。
+- 悬浮入口和伴侣窗口仅在实际游戏中显示。普通窗口承载与原生覆盖分别保存位置、大小，透明度共用，原有设置保留；切到桌面不展示普通窗口伴侣。窗口与浮标在显示器、工作区、DPI 或游戏画面尺寸变化后保持在可操作区域；不同条目的设置互不混用。
+- 实际游戏进入前台后仅显示悬浮入口，点击入口或按唤出快捷键才展开伴侣，不打开主界面，也不消耗尚未手动唤出的首次页面状态。“打开游戏”只提交启动请求。
+- Alt+Tab 离开游戏时临时隐藏入口和伴侣并暂停媒体；切回恢复原收起／展开状态、页面与操作模式，视频仍需手动继续。手动隐藏保持隐藏，游戏退出后不留下桌面入口。
+- 托盘提供打开主界面、恢复伴侣、恢复悬浮入口、隐藏伴侣及彻底退出。恢复伴侣或入口只针对仍在运行的实际游戏，并先返回游戏；没有当前游戏时不展开伴侣或回退打开主界面。托盘不可用时保留主界面作为软件恢复入口。
 - 主界面关闭三态偏好沿用既有实现：默认询问、可记住隐藏或退出、取消不改变偏好、设置可恢复询问。托盘退出始终彻底退出。
 - “记录／搜索／AI”导航在本模块接通；记录编辑与 AI 问答分别由 07／11 接入，当前页面不伪造记录或回答。
 
 ## 验收
 
 1. 两组快捷键可修改、重启恢复，冲突或保存失败不使原组合失效。
-2. 桌面和自建原生目标中验证操作、陪伴、收起、隐藏与恢复，分别检查输入归属、浮标点击和拖动。
+2. 在自建游戏目标中验证操作、陪伴、收起、隐藏与恢复，检查输入归属、浮标点击和拖动；桌面启动无入口，切出隐藏、切回恢复，游戏退出后无桌面入口。
 3. 两个游戏条目的桌面／游戏内窗口设置与透明度独立保存，软件重开、条目切换和工作区变化后恢复正确；删除后不接受迟到写入。
 4. 首次记录、同次后续页面恢复、软件重开重新首次、游戏退出收起以及完整关闭生命周期通过现有宿主入口验证。
 
@@ -29,6 +32,8 @@
 
 2026-10-23 实施前复核的官方资料：[全局快捷键注册与冲突](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey)、[分层窗口和输入穿透](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features)、[窗口透明度](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setlayeredwindowattributes)、[显示器定位](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-monitorfromrect)、[DPI 变化建议矩形](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged)、[Direct3D 常量缓冲区](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-buffers-constant-how-to)。CEF 拖动区域继续复用固定版本头文件 `include/cef_drag_handler.h` 的 `OnDraggableRegionsChanged` 扩展点。
 
+前台展示门控复核了 [GetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getforegroundwindow)、[根窗口识别](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getancestor)和 [ShowWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow)。原生覆盖在绘制与输入处校验目标前台；临时切出单独控制有效可见性，不改写收起和手动隐藏状态。
+
 ## 复现入口
 
 ```powershell
@@ -41,6 +46,20 @@ ctest --test-dir out/build/windows-x64 -C Release --output-on-failure
 三个宿主脚本均使用独立 Profile，检查正常退出、CEF 关闭完成及无残留子进程。可用 `-BuildDirectory` 指向已构建目录，使用 `-OutputDirectory` 指定新的证据目录。
 
 ## 本机验证结果
+
+### 2026-10-23：游戏内入口、Steam 导入与全窗口无标题栏
+
+独立构建位于 `out/build/steam-companion/app/Release/`。完整构建与六个原生测试套件通过；游戏会话套件曾被运行环境拒绝启动，单独获准重跑后通过。真实 CEF 游戏库 122 项与重启 7 项、窗口 61／10 项、会话 27／37 项、浏览器与 DX11 链路 43 项通过，均无跳过。正式游戏、独占全屏及保护环境仍按原有适配边界由实际游戏验证。
+
+验证覆盖 Steam 封面框选、共享网格／列表偏好、全选、实际导入、重扫后的已导入禁选及窄窗口；游戏前台自动显示入口、点击只打开伴侣、首次手动页面、切出隐藏／切回恢复、多游戏状态、手动隐藏与退出；主界面、伴侣、入口和关联窗在激活／重绘后均无系统标题栏。原生错误提示与文件选择器实际创建后检查标题栏样式和取消结果。已查看 Steam 网格／列表／窄屏实图，以及激活后的完整原生伴侣和入口截图。
+
+本轮补齐离屏缩放后的主动失效重绘，避免画面停在中间尺寸。缩放检查同时核对原生几何尺寸变化和 CEF 整数 DIP 到物理像素的映射，125% 等分数缩放下不要求两者尺寸数值相同。
+
+证据：`out/verification/steam-companion-build-final.log`、`steam-companion-native-tests.log` 与 `steam-companion-session-native.log`，以及同目录的 `steam-companion-library-06/`、`steam-companion-window-09/`、`steam-companion-sessions-04/`、`steam-companion-browser-05/`。各次最终宿主均正常退出、CEF 关闭完成且无残留子进程；测试使用隔离 Profile。当前正在使用的旧实例未替换，需彻底退出旧实例后从新构建目录启动。
+
+标题栏处理依据 [Windows 窗口样式](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-styles)、[非客户区激活](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-ncactivate)、[客户区计算](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-nccalcsize)及 [CBT 模态窗口通知](https://learn.microsoft.com/en-us/windows/win32/winmsg/cbtproc)；CEF 尺寸与重绘遵循固定版本 `cef_render_handler.h`、`cef_browser.h` 的正常接口。
+
+### 模块 06 先前验证
 
 完整构建、TypeScript／Vite 构建和 CTest 的 6 个套件全部通过。45 项真实 CEF／Win32 窗口检查验证了无标题栏、顶部拖动与四角命中、左右底栏及窄窗口无重叠、透明度调整后自动保存、保存失败回退、两组快捷键的实际系统注册与冲突拒绝、隐藏／收起／托盘恢复、条目隔离及软件重启恢复。主界面 111 项及游玩会话 56 项回归通过，会话检查有 1 项实际前台焦点因 Windows 限制明确跳过。
 

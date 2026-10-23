@@ -81,7 +81,7 @@ let main, companion;
 async function companionClient() {
   if (companion) return companion;
   let target;
-  await waitUntil(async () => { target = (await pages()).find(item => /#(companion|association)\//.test(item.url)); return !!target; }, 'Companion did not open');
+  await waitUntil(async () => { target = (await pages()).find(item => /#(companion|association)\//.test(item.url) || item.url.endsWith('#entry')); return !!target; }, 'Companion did not open');
   companion = await connect(target); return companion;
 }
 function reveal(pid, foreground = false) {
@@ -99,6 +99,8 @@ async function pageIs(page) { await companion.wait(`document.querySelector('.com
 async function candidate() {
   await companion.wait(`document.querySelector('.association-modal')?.open && document.querySelector('.association-modal')?.dataset.closing !== 'true' && !!document.querySelector('.association-modal .launch-entry')?.getBoundingClientRect().width`);
   await waitUntil(async () => (await companion.call('app.info')).data.windowVisible, 'Association document is not visible in the native companion');
+  const native = spawnSync(path.join(path.dirname(firstProgram), 'companion_tests.exe'), ['--window', String(hostPid), 'activate'], { windowsHide: true, encoding: 'utf8', timeout: 7000 });
+  check('association and main windows remain without a Windows title bar after activation', native.status === 0 && !JSON.parse(native.stdout).caption && !JSON.parse(native.stdout).mainCaption);
   return companion.evaluate(`location.hash.split('/')[1]`);
 }
 async function chooseEntry(id) {
@@ -111,11 +113,13 @@ try {
   await waitUntil(async () => { target = (await pages()).find(item => item.url === 'https://app.xin-gamemate.invalid/index.html'); return !!target; }, 'Host did not start');
   main = await connect(target);
   await main.wait(`document.querySelector('.app-shell')?.dataset.hostState === 'ready'`);
+  await main.call('window.show');
   await waitUntil(async () => {
     const state = (await main.call('session.status')).data;
     return state.entries.some(entry => entry.id === (phase === 'save' ? fixture.first : fixture.second) && entry.status === 'running');
   }, 'Existing game processes were not recognized');
-  check('background discovery never opens a companion', (await pages()).filter(item => /#(companion|association)\//.test(item.url)).length === 0);
+  await companionClient();
+  check('background discovery never expands a companion', (await companion.call('overlay.status')).data.collapsed);
   check('public status does not expose process handles or executable paths', !(JSON.stringify((await main.call('session.status')).data).includes(firstProgram)));
   if (phase === 'save') {
     const initial = (await main.call('session.status')).data;
@@ -156,7 +160,7 @@ try {
     await revealEntry(firstPid, fixture.second); await pageIs('search');
     check('same-session reveal preserves the existing renderer and last page', await companion.evaluate('window.__module05PageMarker === 1'));
     check('temporary library opening is accepted', (await main.call('library.open', { id: fixture.fallback })).ok);
-    await companion.wait(`location.hash === ${JSON.stringify('#companion/' + fixture.fallback)} && !!document.querySelector('.companion-nav')`);
+    check('library launch does not replace the running game companion', (await companion.call('session.current')).data.id === fixture.second);
     await revealEntry(firstPid, fixture.second); await pageIs('search');
     check('temporary viewing does not overwrite the saved installation match', (await companion.call('session.current')).data.id === fixture.second);
   } else {
@@ -197,22 +201,28 @@ try {
     check('other entry records survive removal and re-addition', (await main.call('data.read', { id: fixture.first, key: 'records' })).data.value === 'A original records');
     await companion.click('.companion-nav button:nth-child(2)'); await pageIs('search');
     await companion.evaluate('window.__sameEntryRestartMarker = 1');
+    check('manual hide is recorded for the current game before it exits', (await companion.call('window.hide')).ok);
     await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'running'), 'Confirmed current game did not become running');
     process.kill(secondPid);
     await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'exited'), 'Exited process was not observed');
-    check('another running game prevents premature collapse', await companion.evaluate(`!document.querySelector('.companion-shell').classList.contains('is-collapsed')`));
+    await waitUntil(async () => (await main.call('session.status')).data.currentId !== addedId || !(await companion.call('app.info')).data.windowVisible, 'Exited current game left its own companion visible');
+    const afterExit = (await main.call('session.status')).data;
+    check('an exited game is hidden or replaced by the remaining foreground game', !(await companion.call('app.info')).data.windowVisible || (afterExit.currentId !== addedId && afterExit.entries.some(entry=>entry.id===afterExit.currentId && entry.status==='running')));
     check('main window can remain hidden during gameplay', (await main.call('window.hide')).ok);
     process.kill(firstPid);
+    await waitUntil(async () => !(await main.call('session.status')).data.entries.some(entry=>entry.status==='running') && !(await companion.call('app.info')).data.windowVisible, 'Last game exit left a companion visible');
     await companion.wait(`!!document.querySelector('.floating-entry')`);
-    check('confirmed last game exit collapses to a desktop entry', await companion.evaluate(`document.querySelector('.companion-shell').classList.contains('is-collapsed')`));
+    check('confirmed last game exit leaves no desktop entry', !(await companion.call('app.info')).data.windowVisible && await companion.evaluate(`document.querySelector('.companion-shell').classList.contains('is-collapsed')`));
     check('last game exit never reopens the main window', !(await main.call('app.info')).data.windowVisible);
-    check('manual hide succeeds', (await companion.call('window.hide')).ok);
     const extra = spawn(secondProgram, [], { windowsHide: true, stdio: 'ignore' }); extraGames.push(extra);
     await new Promise((resolve, reject) => { extra.once('spawn', resolve); extra.once('error', reject); });
     await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'running'), 'Restarted game was not discovered');
     check('background restart keeps a manually hidden companion hidden', !(await companion.call('app.info')).data.windowVisible);
+    check('the restarted fixture can become foreground without revealing', spawnSync(firstProgram, ['--focus', String(hostPid), String(extra.pid)], { windowsHide: true, timeout: 7000 }).status === 0);
+    await new Promise(resolve => setTimeout(resolve, 900));
+    check('automatic foreground recognition also preserves manual hide after restart', !(await companion.call('app.info')).data.windowVisible);
     await revealEntry(extra.pid, addedId); await pageIs('records');
-    check('same-entry new play session restores records without replacing the renderer', await companion.evaluate('window.__sameEntryRestartMarker === 1'));
+    check('a new play session restores the restarted game records after foreground changes', (await companion.call('session.current')).data.id === addedId);
     check('manual hide after reveal succeeds', (await companion.call('window.hide')).ok);
     extra.kill();
     await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'exited'), 'Restarted fixture exit was not observed');

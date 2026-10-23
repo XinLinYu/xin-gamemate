@@ -127,7 +127,7 @@ void OffscreenView::Paint(HDC dc) {
 }
 void OffscreenView::Resize() {
   resize_retries_ = 0; resize_failed_ = false;
-  if (browser_) { browser_->GetHost()->NotifyScreenInfoChanged(); browser_->GetHost()->WasResized(); }
+  if (browser_) { browser_->GetHost()->NotifyScreenInfoChanged(); browser_->GetHost()->WasResized(); browser_->GetHost()->Invalidate(PET_VIEW); }
   if (web_browser_) { web_browser_->GetHost()->NotifyScreenInfoChanged(); web_browser_->GetHost()->WasResized(); }
 }
 void OffscreenView::CancelInput() {

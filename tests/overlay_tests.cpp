@@ -193,6 +193,8 @@ struct Graphics {
 };
 void RenderTests(const std::filesystem::path& dll, bool twelve) {
   Graphics graphics(twelve); Mapping mapping;
+  ShowWindow(graphics.window, SW_SHOW);
+  Check(FocusTarget(graphics.window), "render target owns foreground focus");
   mapping.data->target_window = reinterpret_cast<uint64_t>(graphics.window);
   std::vector<unsigned char> pixels(256 * 128 * 4);
   for (size_t i = 0; i < pixels.size(); i += 4) { pixels[i + 2] = 255; pixels[i + 3] = 255; }
@@ -219,6 +221,17 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     Check(Read(mapping.data->api) == (twelve ? 12 : 11), "correct graphics backend selected");
     Check((color & 0x00ffffff) == 0x000000ff, "BGRA browser frame reaches the real swap-chain back buffer");
     Check(Read(mapping.data->presents) > 0, "overlay draw counted");
+    const auto other = CreateWindowW(L"STATIC", L"Foreground visibility verification", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        920, 0, 240, 160, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(other && FocusTarget(other), "another application window owns foreground focus");
+    const LONG foreground_count = Read(mapping.data->presents);
+    Check((graphics.PresentPixel(32, 32, true) & 0x00ffffff) == 0x0000ff00 && Read(mapping.data->presents) == foreground_count, "background game draws no companion content");
+    InterlockedExchange(&mapping.data->collapsed, 1);
+    Check((graphics.PresentPixel(32, 32, true) & 0x00ffffff) == 0x0000ff00, "background game draws no floating entry");
+    DestroyWindow(other);
+    Check(FocusTarget(graphics.window), "game regains foreground focus");
+    Check((graphics.PresentPixel(32, 32, true) & 0x00ffffff) == 0x000000ff && Read(mapping.data->collapsed) == 1, "returning restores the floating entry without changing collapse state");
+    InterlockedExchange(&mapping.data->collapsed, 0);
     InterlockedExchange(&mapping.data->opacity, 50);
     color = graphics.PresentPixel(32, 32, true);
     Check(std::abs(static_cast<int>(color & 255) - 128) <= 1 && std::abs(static_cast<int>((color >> 8) & 255) - 127) <= 1, "opacity blends the real back buffer instead of only changing a saved setting");
@@ -266,6 +279,11 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
 }
 int wmain(int argc, wchar_t** argv) {
   try {
+    if (argc == 3 && std::wstring(argv[1]) == L"--focus") {
+      const auto window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr);
+      DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      return window && pid == std::wcstoul(argv[2], nullptr, 10) && FocusTarget(window) ? 0 : 3;
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--floating") {
       HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
       Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "floating input belongs to the explicit test target");
@@ -321,6 +339,7 @@ int wmain(int argc, wchar_t** argv) {
       return 0;
     }
     if (argc == 4 && std::wstring(argv[1]) == L"--capture") {
+      SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
       HWND window = FindWindowW(L"XinGameMate.CompanionWindow", nullptr);
       DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
       Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "capture belongs to the explicit test host");

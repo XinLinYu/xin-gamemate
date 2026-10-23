@@ -54,7 +54,7 @@ class Client {
 }
 const pages = async () => (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
 async function connect(url) {
-  let target; await waitUntil(async () => { target = (await pages()).find(page => page.url === url); return !!target; }, 'Missing host document');
+  let target; await waitUntil(async () => { target = (await pages()).find(page => page.url === url || (url.endsWith('#entry') && page.url.includes('#companion/'))); return !!target; }, 'Missing host document');
   const socket = new WebSocket(target.webSocketDebuggerUrl); await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
   const client = new Client(socket); clients.push(client); await client.send('Runtime.enable'); await client.send('Page.enable'); return client;
 }
@@ -69,9 +69,15 @@ try {
   main = await connect('https://app.xin-gamemate.invalid/index.html');
   await main.wait(`document.querySelector('.app-shell')?.dataset.hostState==='ready'`);
   companion = await connect('https://app.xin-gamemate.invalid/index.html#entry');
+  await main.call('window.show');
+  check('main window can take foreground independently of companion restoration', native('focus-main').mainForeground);
+  await waitUntil(async () => !(await status()).visible && !native('snapshot').visible, 'The game entry remained visible over the main window');
   await companion.wait(`!!document.querySelector('.floating-entry')`);
   const initial = native('snapshot');
-  check('startup has a visible topmost 44 DIP floating entry without selecting a game', initial.visible && initial.topmost && Math.abs(initial.bounds.width - initial.dpi * 44 / 96) <= 1 && (await main.call('session.status')).data.currentId === '');
+  const dip = value => Math.round(value * initial.dpi / 96);
+  const focusGame = () => spawnSync(firstProgram, ['--focus', String(hostPid), firstPidText], { windowsHide: true, timeout: 7000 }).status;
+  check('normal library use keeps the floating entry hidden', !initial.visible && !(await status()).visible);
+  check('main and companion never have Windows caption styles after activation', !native('activate').caption && !native('snapshot').mainCaption);
   check('main window cannot adjust companion opacity', !(await main.call('window.opacity', { id: fixture.first, opacity: 50 })).ok);
   if (phase === 'save') {
     const original = (await main.call('settings.get')).data;
@@ -99,9 +105,21 @@ try {
     check('the shortcut editor records keys and retains the draft when registration fails', await main.evaluate(`document.querySelector('.shortcut-editor input').value===${JSON.stringify(fixture.conflict)}`) && (await main.call('settings.get')).data.toggleShortcut === fixture.toggle);
     occupied.stdin.end('\n');
     await main.screenshot('shortcut-settings.png');
+    const initialFocus = spawnSync(firstProgram, ['--focus', String(hostPid), firstPidText], { windowsHide: true, timeout: 7000, encoding: 'utf8' });
+    assert.equal(initialFocus.status, 0, 'Foreground fixture failed: ' + JSON.stringify({ status: initialFocus.status, error: initialFocus.error?.message, stderr: initialFocus.stderr }));
+    check('the actual game can take foreground without a reveal request', true);
+    await companion.wait(`location.hash===${JSON.stringify('#companion/' + fixture.first)} && !!document.querySelector('.floating-entry')`);
+    await waitUntil(async () => (await status()).visible && native('snapshot').visible, 'Detected foreground game did not show its entry');
+    check('automatic discovery shows only the entry and preserves first manual reveal', (await status()).collapsed && (await main.call('session.status')).data.entries.find(entry=>entry.id===fixture.first).firstReveal);
+    await main.call('window.hide');
+    check('floating entry remains frameless when activated', !native('activate').caption);
+    native('click-entry'); await companion.wait(`!!document.querySelector('.records-panel') && !document.querySelector('.floating-entry')`);
+    check('native floating-entry click expands a frameless companion', !native('activate').caption);
+    check('frameless companion native pixels can be captured', spawnSync(path.join(path.dirname(helper), 'overlay_tests.exe'), ['--capture', String(hostPid), path.join(output, 'companion-native-frameless.bmp')], { windowsHide: true, timeout: 7000 }).status === 0);
+    check('clicking the floating entry opens the companion without opening the main window', native('snapshot').visible && !native('snapshot').mainVisible);
     await reveal(firstPidText, fixture.first);
     check('first reveal shows records and all three navigation destinations', await companion.evaluate(`document.querySelector('.companion-nav button[aria-current="page"]').textContent==='记录' && [...document.querySelectorAll('.companion-nav button')].some(b=>b.textContent==='AI')`));
-    const first = native('move', 100, 90, 720, 530); fixture.firstBounds = first.bounds;
+    const first = native('move', dip(100), dip(90), dip(720), dip(530)); fixture.firstBounds = first.bounds;
     check('the companion client covers the whole native window without a Windows title bar', first.client.width === first.bounds.width && first.client.height === first.bounds.height);
     check('the companion header blank area remains a native drag region', native('hittest', Math.round(first.client.width / 2), Math.round(35 * first.dpi / 96)).hit === 2);
     check('frameless companion corners keep native resizing', native('hittest', 2, 2).hit === 13 && native('hittest', first.client.width - 2, first.client.height - 2).hit === 17);
@@ -113,7 +131,7 @@ try {
     check('opacity is adjusted in the footer and saved without an extra settings or save button', !await companion.evaluate(`!!document.querySelector('button[aria-label="窗口设置"]')`) && Math.abs(native('snapshot').alpha - 191) <= 1);
     check('opacity is left aligned and shortcut hints are right aligned', await companion.evaluate(`(()=>{const control=document.querySelector('.companion-opacity').getBoundingClientRect(),hint=document.querySelector('.companion-shortcuts small');return control.x<hint.getBoundingClientRect().x && getComputedStyle(hint).textAlign==='right'})()`));
     await companion.screenshot('companion-inline-opacity.png');
-    const narrow = native('move', first.bounds.x, first.bounds.y, 400, 330);
+    const narrow = native('move', first.bounds.x, first.bounds.y, dip(400), dip(330));
     await companion.wait(`innerWidth===${Math.floor(narrow.client.width * 96 / narrow.dpi)}`);
     check('a narrow companion keeps both footer controls inside the window without overlapping', await companion.evaluate(`(()=>{const control=document.querySelector('.companion-opacity').getBoundingClientRect(),hint=document.querySelector('.companion-shortcuts small').getBoundingClientRect(),footer=document.querySelector('.companion-shortcuts').getBoundingClientRect();return control.right<=hint.left && footer.right<=innerWidth && footer.bottom<=innerHeight && document.documentElement.scrollWidth<=innerWidth})()`));
     await companion.screenshot('companion-inline-opacity-narrow.png');
@@ -134,13 +152,29 @@ try {
     check('desktop companion mode keeps the window visible and enables actual click-through style', native('snapshot').visible && native('snapshot').transparent);
     const hotkey = run('--hotkey', fixture.mode);
     if (hotkey.status === 0) { await waitUntil(async () => (await status()).interactive, 'Mode hotkey did not return to interaction'); check('registered global mode shortcut is triggered by real SendInput', !native('snapshot').transparent); }
-    else { skipped.push('physical mode shortcut injection was denied by Windows'); check('mode can recover through the tray action', native('tray', 103).visible); }
+    else { skipped.push('physical mode shortcut injection was denied by Windows'); check('the actual game regains focus before tray recovery', focusGame() === 0); check('mode can recover through the tray action', native('tray', 103).visible); }
     await companion.wait(`!document.querySelector('.companion-shell').classList.contains('is-passive')`);
     await companion.click('.companion-nav button:nth-child(3)'); await companion.wait(`!!document.querySelector('.companion-ai')`);
+    await main.call('window.show');
+    check('leaving the game actually focuses the main window', native('focus-main').mainForeground);
+    await waitUntil(async () => !(await status()).visible && !native('snapshot').visible, 'Switching out of the game did not hide the companion');
+    check('switching to the library temporarily hides expanded content', !native('snapshot').visible);
+    check('the fixture can return to the actual game without revealing again', focusGame() === 0);
+    await waitUntil(async () => (await status()).visible && native('snapshot').visible, 'Returning to the game did not restore the companion');
+    check('returning to the game restores the expanded AI page', !(await status()).collapsed && await companion.evaluate(`!!document.querySelector('.companion-ai')`));
     await companion.click('button[aria-label="最小化为悬浮图标"]'); await companion.wait(`!!document.querySelector('.floating-entry')`);
     check('collapsed entry stays opaque and interactive', native('snapshot').alpha === 255 && !native('snapshot').transparent);
+    check('collapsed entry has no caption after activation or repaint', !native('activate').caption && native('snapshot').client.height === native('snapshot').bounds.height);
+    check('frameless floating-entry native pixels can be captured', spawnSync(path.join(path.dirname(helper), 'overlay_tests.exe'), ['--capture', String(hostPid), path.join(output, 'floating-entry-native-frameless.bmp')], { windowsHide: true, timeout: 7000 }).status === 0);
     run('--hotkey', fixture.mode); await new Promise(resolve => setTimeout(resolve, 150));
     check('mode shortcut does not expand a collapsed companion', (await status()).collapsed);
+    await main.call('window.show');
+    check('leaving the collapsed game actually focuses the main window', native('focus-main').mainForeground);
+    await waitUntil(async () => !(await status()).visible && !native('snapshot').visible, 'Switching out left the floating entry visible');
+    check('switching out also hides the floating entry', !native('snapshot').visible);
+    check('the game can regain foreground while collapsed', focusGame() === 0);
+    await waitUntil(async () => (await status()).visible && native('snapshot').visible, 'Returning did not restore the floating entry');
+    check('returning preserves the collapsed state', (await status()).collapsed);
     await companion.click('.floating-entry'); await companion.wait(`!document.querySelector('.floating-entry')`);
     check('expansion restores the same AI page in interaction mode', (await status()).interactive && await companion.evaluate(`!!document.querySelector('.companion-ai')`));
     native('tray', 105); await waitUntil(async () => !(await status()).visible, 'Tray hide failed');
@@ -148,6 +182,12 @@ try {
     run('--hotkey', fixture.mode); await new Promise(resolve => setTimeout(resolve, 150));
     check('mode shortcut does not reveal a hidden companion', !native('snapshot').visible);
     await main.call('window.show');
+    check('the main window is foreground before testing a desktop shortcut', native('focus-main').mainForeground);
+    run('--hotkey', fixture.toggle); await new Promise(resolve => setTimeout(resolve, 150));
+    check('the reveal shortcut outside a game never opens a desktop companion', !native('snapshot').visible);
+    check('the game can regain foreground while manually hidden', focusGame() === 0);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    check('returning to the game preserves manual hide', !native('snapshot').visible);
     if (run('--hotkey', fixture.toggle).status === 0) {
       await waitUntil(async () => (await status()).visible && !(await status()).collapsed, 'Reveal hotkey did not restore hidden content');
       check('registered reveal shortcut restores a hidden companion into interaction mode', (await status()).interactive);
@@ -160,11 +200,14 @@ try {
     await reveal(secondPidText, fixture.second);
     await companion.wait(`document.querySelector('#companion-opacity').value==='100'`);
     check('changing entries restores their own opacity and rejects a late save for the old entry', !(await companion.call('window.opacity', { id: fixture.first, opacity: 30 })).ok && (await status()).opacity === 100);
-    native('move', 180, 160, 610, 450); check('second entry saves its own opacity', (await companion.call('window.opacity', { id: fixture.second, opacity: 40 })).ok);
+    native('move', dip(180), dip(160), dip(610), dip(450)); check('second entry saves its own opacity', (await companion.call('window.opacity', { id: fixture.second, opacity: 40 })).ok);
     fixture.secondBounds = native('snapshot').bounds;
+    check('switching back to the first game can use automatic foreground recognition', focusGame() === 0);
+    await companion.wait(`location.hash===${JSON.stringify('#companion/' + fixture.first)} && !!document.querySelector('.companion-ai') && !document.querySelector('.floating-entry')`);
+    check('switching between running games restores the first game expanded state and page', !(await status()).collapsed);
     await reveal(firstPidText, fixture.first);
     check('switching entries restores the first size and opacity', native('snapshot').bounds.width === fixture.firstBounds.width && (await status()).opacity === 75);
-    const repaired = native('move', 50000, -50000, 720, 530);
+    const repaired = native('move', 50000, -50000, dip(720), dip(530));
     check('an offscreen native window is brought fully inside a work area', inside(repaired));
     fixture.firstBounds = repaired.bounds;
     await companion.screenshot('companion-records.png');

@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <winsqlite/winsqlite3.h>
+#include "winsqlite_compat.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -72,7 +72,7 @@ int main() {
       auto& data = library.data();
       check(library.List().size() == 2, "legacy migration preserves both stable IDs");
       check(library.Preference("view", "grid") == "list", "legacy migration preserves preferences");
-      check(Count(data.database(), "PRAGMA user_version") == 1, "migration records schema version");
+      check(Count(data.database(), "PRAGMA user_version") == 2, "migration records schema version");
       check(Count(data.database(), "PRAGMA foreign_keys") == 1, "foreign key enforcement is enabled");
       check(!data.ReadEntry(first, "records"), "missing entry data is an explicit empty state");
       data.WriteEntry(first, "records", records);
@@ -86,6 +86,37 @@ int main() {
       rejects([&] { data.WriteEntry(first, "../../private", "value"); }, "invalid data keys are rejected");
       rejects([&] { data.WriteEntry(first, "records", std::string(49153, 'x')); }, "oversized write is rejected");
       check(data.ReadEntry(first, "records") == records, "rejected write preserves the previous saved value");
+      check(data.ReadRecords(first).empty(), "record collection starts empty");
+      gamemate::GameRecord todo{absent, "todo", "  原始待办\n第二行  ", "", false, 0};
+      todo = data.SaveRecord(first, todo);
+      check(todo.revision == 1 && data.ReadRecords(first)[0].title == todo.title, "record create preserves original text");
+      auto stale = todo;
+      todo.completed = true;
+      todo = data.SaveRecord(first, todo);
+      check(todo.revision == 2 && data.ReadRecords(first)[0].completed, "todo completion advances revision and remains in full context");
+      rejects([&] { data.SaveRecord(first, stale); }, "stale editor cannot overwrite another window");
+      rejects([&] { data.RemoveRecord(first, stale.id, stale.revision); }, "stale delete cannot discard newer contents");
+      gamemate::GameRecord memo{second, "memo", "线索", records, false, 0};
+      data.SaveRecord(first, memo);
+      data.SaveRecord(second, {absent, "memo", "独立记录", "另一份安装", false, 0});
+      check(data.ReadRecords(first).size() == 2 && data.ReadRecords(first)[1].body == records, "memo original Unicode and CRLF are preserved");
+      check(data.ReadRecords(second)[0].body == "另一份安装", "same record ID in different entries stays isolated");
+      rejects([&] { data.SaveRecord(first, {first, "todo", " ", "", false, 0}); }, "blank todo rejected");
+      rejects([&] { data.SaveRecord(first, {first, "memo", "", "", false, 0}); }, "empty memo rejected");
+      rejects([&] { data.SaveRecord(first, {first, "memo", "title", "body", true, 0}); }, "memo cannot have a todo completion flag");
+      rejects([&] { data.SaveRecord(first, {first, "todo", "action", "unexpected", false, 0}); }, "todo cannot hide content in memo body");
+      rejects([&] { data.SaveRecord(first, {first, "other", "title", "", false, 0}); }, "invalid record kind rejected");
+      rejects([&] { data.SaveRecord(first, {first, "memo", "title", std::string(49153, 'x'), false, 0}); }, "oversized individual record rejected");
+      data.SaveRecord(first, {first, "memo", "", std::string(49152, 'x'), false, 0});
+      const std::string large = "44444444-4444-4444-8444-444444444444";
+      data.SaveRecord(first, {large, "memo", "", std::string(49152, 'y'), false, 0});
+      size_t context_size = 0;
+      for (const auto& item : data.ReadRecords(first)) context_size += item.title.size() + item.body.size();
+      check(context_size > 65536 && data.ReadRecords(first).size() == 4, "complete context can exceed the bridge request limit");
+      data.RemoveRecord(first, large, 1);
+      data.RemoveRecord(first, first, 1);
+      rejects([&] { data.SaveRecord(first, {first, "memo", "late", "result", false, 1}); }, "deleted record is not recreated by stale save");
+      check(data.ReadRecords(first).size() == 2, "single delete preserves other records");
       check(!data.HasCredential("model-main"), "missing credential is distinguishable");
       rejects([&] { data.SaveCredential("model-main", ""); }, "blank credential is rejected");
       data.SaveCredential("model-main", secret);
@@ -110,6 +141,7 @@ int main() {
       auto& data = library.data();
       check(data.ReadEntry(first, "records") == records, "entry data restores after database reopen");
       check(data.ReadEntry(second, "records") == "independent same-name game", "second same-name entry restores independently");
+      check(data.ReadRecords(first).size() == 2 && data.ReadRecords(first)[0].completed && data.ReadRecords(first)[1].body == records, "record content and completion restore after reopen");
       data.UseCredential("model-main", [&](std::string_view value) { check(value == replacement, "DPAPI credential restores after reopen"); });
       gamemate::Execute(data.database(), "CREATE TRIGGER fail_delete BEFORE DELETE ON entry_data BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
       rejects([&] { library.Remove(first); }, "failed child deletion aborts parent removal");
@@ -119,8 +151,10 @@ int main() {
       Database writer(profile / L"library.sqlite3");
       gamemate::Execute(writer.value, "BEGIN IMMEDIATE");
       rejects([&] { data.WriteEntry(first, "records", "locked"); }, "busy database reports a write failure");
+      rejects([&] { data.SaveRecord(first, {absent, "todo", "locked", "", false, 2}); }, "busy record save fails without losing saved content");
       gamemate::Execute(writer.value, "ROLLBACK");
       check(data.ReadEntry(first, "records") == records, "failed save preserves saved contents");
+      check(data.ReadRecords(first)[0].title == "  原始待办\n第二行  ", "failed record save preserves original contents");
 
       std::atomic<bool> start = false;
       std::atomic<int> errors = 0;
@@ -137,6 +171,9 @@ int main() {
       check(Count(data.database(), "SELECT count(*) FROM entry_data WHERE game_id='11111111-1111-4111-8111-111111111111'") == 0, "delete and concurrent callbacks never leave orphan data");
       rejects([&] { data.WriteEntry(first, "late-result", "late"); }, "late write after deletion is rejected");
       rejects([&] { data.ReadEntry(first, "records"); }, "deleted game cannot be read as a live empty entry");
+      check(Count(data.database(), "SELECT count(*) FROM game_records WHERE game_id='11111111-1111-4111-8111-111111111111'") == 0, "entry removal cascades to typed records");
+      rejects([&] { data.SaveRecord(first, {absent, "todo", "late", "", false, 2}); }, "late record save cannot recreate a deleted game");
+      check(data.ReadRecords(second).size() == 1, "entry removal preserves other game's typed records");
       check(library.List().size() == 1 && library.Find(second).id == second, "removal preserves the other same-name entry");
       check(data.ReadEntry(second, "records") == "independent same-name game", "removal preserves other entry data");
       check(library.Preference("view", "grid") == "list", "removal preserves shared settings");
@@ -164,6 +201,26 @@ int main() {
     Write(broken / L"library.sqlite3", "not a database");
     rejects([&] { gamemate::GameLibrary corrupt(broken); }, "corrupt database is diagnosed without replacement");
     check(Read(broken / L"library.sqlite3") == "not a database", "corrupt file is preserved for recovery");
+    const auto previous = root / L"version1";
+    {
+      gamemate::LocalData data(previous);
+      gamemate::Execute(data.database(), "INSERT INTO games VALUES('11111111-1111-4111-8111-111111111111','Old','manual','old','old','')");
+      data.WriteEntry(first, "legacy.memo", records);
+      data.SaveCredential("existing", secret);
+      gamemate::Execute(data.database(), "DROP TABLE game_records");
+      gamemate::Execute(data.database(), "PRAGMA user_version=1");
+    }
+    {
+      gamemate::LocalData data(previous);
+      check(Count(data.database(), "PRAGMA user_version") == 2 && data.ReadRecords(first).empty(), "version one upgrades to typed records");
+      check(data.ReadEntry(first, "legacy.memo") == records && data.HasCredential("existing"), "version one upgrade preserves generic data and encrypted credentials");
+      gamemate::Execute(data.database(), "PRAGMA user_version=1");
+    }
+    rejects([&] { gamemate::LocalData conflict(previous); }, "record schema conflict reports failed upgrade");
+    {
+      Database conflict(previous / L"library.sqlite3");
+      check(Count(conflict.value, "PRAGMA user_version") == 1 && Count(conflict.value, "SELECT count(*) FROM entry_data") == 1, "failed record migration preserves version and existing data");
+    }
     const auto failed = root / L"failed-migration";
     std::filesystem::create_directories(failed);
     {

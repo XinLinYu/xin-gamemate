@@ -109,7 +109,7 @@ void OverlaySession::SetMode(bool interactive) {
   if (host_) host_->SetInteractive(interactive);
   interactive_ = interactive;
   if (shared_) InterlockedExchange(&shared_->interactive, interactive ? 1 : 0);
-  if (surface_) surface_->SetInteraction(interactive);
+  if (surface_) surface_->SetInteraction(interactive && foreground_);
 }
 bool OverlaySession::attached() const {
   return shared_ && overlay::Read(shared_->alive) && overlay::Read(shared_->ready) == 1 && overlay::Read(shared_->presents) > 0 && !overlay::Read(shared_->render_error);
@@ -120,10 +120,28 @@ void OverlaySession::SetCollapsed(bool collapsed) {
   if (shared_) {
     InterlockedExchange(&shared_->entry_size, MulDiv(44, GetDpiForWindow(desktop_), 96));
     InterlockedExchange(&shared_->collapsed, collapsed ? 1 : 0);
-    InterlockedExchange(&shared_->visible, 1);
+    InterlockedExchange(&shared_->visible, foreground_ ? 1 : 0);
   }
   SetMode(!collapsed);
-  visibility_changed_(!collapsed);
+  visibility_changed_(foreground_ && !collapsed);
+}
+void OverlaySession::SetForeground(bool foreground) {
+  if (foreground_ == foreground) return;
+  foreground_ = foreground;
+  if (shared_) InterlockedExchange(&shared_->visible, foreground && visible_ ? 1 : 0);
+  if (surface_) surface_->SetInteraction(foreground && visible_ && !collapsed_ && interactive_);
+  visibility_changed_(foreground && visible_ && !collapsed_);
+}
+bool OverlaySession::DesktopFixture(const GameProcess& target) const {
+  // Session fixtures exercise the ordinary window renderer, not DLL injection.
+  const auto root = HookPath().parent_path().parent_path().parent_path() / L"Release";
+  return test_mode_ && (CanonicalProgramPath(target.executable) == CanonicalProgramPath(root / L"GameMateSessionGame.exe") ||
+      CanonicalProgramPath(target.executable) == CanonicalProgramPath(root / L"GameMateSessionGameOther.exe"));
+}
+void OverlaySession::FollowTarget(const GameProcess& target) {
+  reveal_target_ = target;
+  if (DesktopFixture(target)) return;
+  if (GameSessions::IsCurrent(target) && MatchesProcess(target, false)) Connect(target);
 }
 void OverlaySession::RequestCollapse(bool collapsed) {
   try { collapse_requested_(collapsed); }
@@ -182,9 +200,16 @@ void OverlaySession::Toggle(HWND target, bool test_target) {
     std::lock_guard lock(mutex_); error_ = "当前前台程序与所选游戏不匹配。请切回该游戏；手动添加时请选择实际游戏程序。";
     Log("overlay.target_mismatch"); return;
   }
+  if (!test_target && DesktopFixture(*captured)) { RequestCollapse(visible_ && !collapsed_); return; }
   if (collapsed_) RequestCollapse(false);
+  Connect(*captured);
+}
+void OverlaySession::Connect(const GameProcess& captured) {
+  const auto foreground = captured.window;
+  const bool interactive = interactive_;
   Stop();
-  if (!GameSessions::IsCurrent(*captured)) { std::lock_guard lock(mutex_); error_ = "原游戏进程已变化，请重新唤出。"; return; }
+  interactive_ = interactive;
+  if (!GameSessions::IsCurrent(captured)) { std::lock_guard lock(mutex_); error_ = "原游戏进程已变化，请重新唤出。"; return; }
   // Preparing a different companion can activate its desktop window. Return focus
   // to the original, validated process before waiting for game presentation.
   if (IsIconic(foreground)) ShowWindow(foreground, SW_RESTORE);
@@ -197,6 +222,9 @@ void OverlaySession::Toggle(HWND target, bool test_target) {
   shared_ = mapping_ ? static_cast<overlay::Shared*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlay::Shared))) : nullptr;
   if (!shared_) { std::lock_guard lock(mutex_); phase_ = "failed"; error_ = "无法创建覆盖画面通道。"; return; }
   new (shared_) overlay::Shared;
+  shared_->collapsed = collapsed_ ? 1 : 0;
+  shared_->visible = visible_ && foreground_ ? 1 : 0;
+  shared_->interactive = !collapsed_ && interactive_ ? 1 : 0;
   if (host_) {
     host_->SetGameTarget(foreground);
     const auto bounds = host_->GameBounds(); shared_->left = bounds.left; shared_->top = bounds.top;
@@ -211,8 +239,8 @@ void OverlaySession::Toggle(HWND target, bool test_target) {
   }
   worker_ = std::thread([this, foreground, name, captured]() {
     try {
-      if (!GameSessions::IsCurrent(*captured)) throw std::runtime_error("原游戏进程已变化，请重新唤出。");
-      Attach(foreground, name, captured->created);
+      if (!GameSessions::IsCurrent(captured)) throw std::runtime_error("原游戏进程已变化，请重新唤出。");
+      Attach(foreground, name, captured.created);
     }
     catch (const std::exception& reason) { InterlockedExchange(&shared_->alive, 0); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = reason.what(); Log("overlay.attach_failed", GetLastError()); }
   });
@@ -267,6 +295,11 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   throw std::runtime_error("当前图形呈现路径未能接入，覆盖效果尚未验证。");
 }
 void OverlaySession::Poll() {
+  const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+  if (foreground != last_foreground_) {
+    last_foreground_ = foreground;
+    if (foreground_changed_) foreground_changed_(foreground);
+  }
   if (!shared_ || !surface_) return;
   bool presenting = false, failed = false; std::string failure_message;
   { std::lock_guard lock(mutex_); presenting = phase_ == "attached"; failed = phase_ == "failed"; failure_message = error_; }
@@ -285,7 +318,7 @@ void OverlaySession::Poll() {
   {
     std::lock_guard lock(mutex_);
     if (phase_ == "attaching" && overlay::Read(shared_->presents) > 0 && !failure) {
-      phase_ = "attached"; ShowWindow(desktop_, SW_HIDE); visibility_changed_(!collapsed_); Log("overlay.presenting");
+      phase_ = "attached"; ShowWindow(desktop_, SW_HIDE); visibility_changed_(foreground_ && visible_ && !collapsed_); Log("overlay.presenting");
     } else if (phase_ == "attaching" && GetTickCount64() - attach_started_ > 8000) {
       phase_ = "failed"; error_ = "当前画面通道未能接入，请重新唤出伴侣后重试。该游戏的覆盖兼容性待验证。";
       InterlockedExchange(&shared_->alive, 0); Log("overlay.no_presentation");
@@ -310,7 +343,7 @@ std::string OverlaySession::Status() {
   if (surface_ && surface_->resize_failed() && result->GetString("error").empty()) result->SetString("error", "伴侣画面更新失败，请收起后重新展开。");
   result->SetBool("hotkeys", hotkeys_);
   result->SetBool("collapsed", collapsed_);
-  result->SetBool("visible", visible_);
+  result->SetBool("visible", visible_ && foreground_);
   result->SetBool("interactive", interactive_);
   result->SetInt("opacity", host_ ? host_->settings().opacity : 100);
   result->SetString("settingsError", host_ ? host_->settings_error() : "");
@@ -350,7 +383,7 @@ LRESULT CALLBACK OverlaySession::WindowProc(HWND window, UINT message, WPARAM wp
       try { if (!self->reveal_requested_ || self->reveal_requested_(foreground)) self->Toggle(foreground); }
       catch (const std::exception& reason) { std::lock_guard lock(self->mutex_); self->error_ = reason.what(); Log("session.reveal_failed"); }
     }
-    else if (wparam == self->shortcut_ids_[1] && self->visible_ && !self->collapsed_) self->SetMode(!self->interactive_);
+    else if (wparam == self->shortcut_ids_[1] && self->visible_ && self->foreground_ && !self->collapsed_) self->SetMode(!self->interactive_);
     return 0;
   }
   if (message == WM_APP + 66 && self->MatchesTarget(reinterpret_cast<HWND>(lparam), true)) { self->Toggle(reinterpret_cast<HWND>(lparam), true); return 0; }

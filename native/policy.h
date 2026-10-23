@@ -7,7 +7,7 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "0.4.0-alpha";
+inline constexpr char kVersion[] = "0.5.0-alpha";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));
@@ -44,6 +44,7 @@ inline bool IsAllowedMethod(std::string_view method) {
          method == "browser.open" || method == "browser.bounds" || method == "browser.action" ||
          method == "browser.status" || method == "overlay.status" || method == "overlay.mode" ||
          method == "data.read" || method == "data.write" || method == "credentials.status" ||
+         method == "records.list" || method == "records.save" || method == "records.remove" ||
          method == "credentials.save" || method == "credentials.remove" ||
          method == "session.status" || method == "session.current" || method == "session.page" ||
          method == "session.correct" || method == "session.candidate" || method == "session.bind" ||

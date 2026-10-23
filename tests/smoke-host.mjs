@@ -60,6 +60,7 @@ async function click(selector) {
   const measure = () => evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) throw Error('Missing test control'); const rect = element.getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; })()`);
   let point = await measure();
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+  assert.ok(await waitFor(`(()=>{const element=document.querySelector(${JSON.stringify(selector)}),rect=element?.getBoundingClientRect();if(!element||!rect)return false;const hit=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);return hit===element||element.contains(hit)})()`), 'Control is not hit-testable: ' + selector);
   await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
   point = await measure(); currentAction = { selector, point };
   await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
@@ -96,7 +97,7 @@ try {
   check('app brand logo loads through the protected asset handler', await evaluate(`document.querySelector('.brand-icon').decode().then(() => document.querySelector('.brand-icon').naturalWidth === 1254)`));
   check('favicon uses the same approved icon', await evaluate(`(async () => { const icon = new Image(); icon.src = document.querySelector('link[rel="icon"]').href; await icon.decode(); return icon.naturalWidth === 1254 && icon.src === document.querySelector('.brand-icon').src; })()`));
   const info = (await call('app.info')).data;
-  check('versioned bridge returns host information', info.version === '0.4.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
+  check('versioned bridge returns host information', info.version === '0.5.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
   check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,maximized,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));
@@ -163,11 +164,42 @@ try {
   await click('.library-actions .primary-button');
   await click('.import-choice:first-child');
   check('real Steam scan completes in its import dialog', await waitFor(`document.querySelector('.steam-stage')?.getAttribute('aria-busy') === 'false'`));
-  check('real Steam scanning and results keep the approved dialog dimensions', await evaluate(`window.__steamMeasurements.length > 0 && window.__steamMeasurements.some(rect => rect.scanning) && window.__steamMeasurements.every(rect => rect.width === 480 && rect.height === 380)`));
+  check('Steam scanning and results keep the cover-grid dialog dimensions', await evaluate(`window.__steamMeasurements.length > 0 && window.__steamMeasurements.some(rect => rect.scanning) && window.__steamMeasurements.every(rect => rect.width === 760 && rect.height === 620)`));
+  check('Steam footer replaces return with a rescan action', await evaluate(`document.querySelector('.steam-modal .modal-footer .secondary-button').textContent==='重新扫描' && ![...document.querySelectorAll('.steam-modal button')].some(button=>button.textContent==='返回')`));
+  if (await evaluate(`document.querySelectorAll('.candidate-card').length>0`)) {
+    check('Steam candidates use the library cover and caption without launch controls', await evaluate(`!!document.querySelector('.candidate-list.games-grid .game-cover') && !!document.querySelector('.candidate-card .candidate-title') && !document.querySelector('.candidate-card .open-game, .candidate-row')`));
+    if (await evaluate(`!!document.querySelector('.candidate-card:not(:disabled)')`)) {
+      await click('.candidate-card:not(:disabled)');
+      check('clicking the whole candidate selects its frame and updates the count', await waitFor(`document.querySelectorAll('.candidate-card:not(:disabled)[aria-pressed="true"]').length===1 && document.querySelector('.selection-count').textContent.startsWith('1 /') && getComputedStyle(document.querySelector('.candidate-card[aria-pressed="true"]')).borderColor==='rgb(53, 107, 194)'`));
+      await click('.steam-controls button[aria-label="紧凑列表"]');
+      check('import list shares the saved view and preserves selection', await waitFor(`!!document.querySelector('.candidate-list.games-list .game-cover') && document.querySelectorAll('.candidate-card:not(:disabled)[aria-pressed="true"]').length===1`) && (await call('settings.get')).data.view==='list');
+      await writeFile(path.join(output, 'steam-list.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+      await click('.steam-controls button[aria-label="封面网格"]');
+      check('import returns to the same cover grid', await waitFor(`!!document.querySelector('.candidate-list.games-grid')`));
+      await click('.select-all input');
+      check('select all selects every available candidate but never enables imported games', await evaluate(`[...document.querySelectorAll('.candidate-card')].every(button=>button.getAttribute('aria-pressed')==='true')`));
+    }
+  }
   await writeFile(path.join(output, 'steam-results.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await evaluate(`window.__steamObserver.disconnect(); delete window.__steamObserver; delete window.__steamMeasurements;`);
   await click('dialog .modal-footer .secondary-button');
-  check('Steam return closes the dialog to the main library after its transition', await waitFor(`!document.querySelector('dialog') && document.querySelector('h1').textContent === '游戏库'`));
+  check('rescan refreshes candidates in the same dialog and clears the old selection', await waitFor(`document.querySelector('.steam-stage')?.getAttribute('aria-busy')==='false' && !document.querySelector('.candidate-card:not(:disabled)[aria-pressed="true"]')`));
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 700, deviceScaleFactor: 1, mobile: false });
+  check('Steam dialog and its footer fit a narrow viewport', await waitFor(`(()=>{const dialog=document.querySelector('.steam-modal').getBoundingClientRect(),footer=document.querySelector('.steam-modal .modal-footer').getBoundingClientRect();return dialog.width<=innerWidth && dialog.left>=0 && footer.bottom<=innerHeight && document.documentElement.scrollWidth<=innerWidth})()`));
+  await writeFile(path.join(output, 'steam-narrow.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await send('Emulation.clearDeviceMetricsOverride');
+  const importName = await evaluate(`document.querySelector('.candidate-card:not(:disabled)')?.getAttribute('aria-label')`);
+  if (importName) {
+    await click('.candidate-card:not(:disabled)');
+    await click('.steam-modal .modal-footer .primary-button');
+    check('frame-selected Steam game imports through the real dialog and host', await waitFor(`!document.querySelector('dialog') && [...document.querySelectorAll('.game-title')].some(button=>button.textContent===${JSON.stringify(importName)})`) && (await call('library.list')).data.some(game=>game.source==='steam' && game.name===importName));
+    await click('.toast-success button');
+    check('import feedback closes before the next library action', await waitFor(`!document.querySelector('.toast-success')`));
+    await click('.library-actions .primary-button'); await click('.import-choice:first-child');
+    check('rescanning after import marks the installed game as already in the library', await waitFor(`(()=>{const button=[...document.querySelectorAll('.candidate-card')].find(button=>button.getAttribute('aria-label')===${JSON.stringify(importName)});return button?.disabled && button.getAttribute('aria-pressed')==='true' && button.textContent.includes('已在游戏库')})()`));
+  }
+  await click('dialog button[aria-label="关闭对话框"]');
+  check('Steam close returns to the library after its transition', await waitFor(`!document.querySelector('dialog') && document.querySelector('h1').textContent === '游戏库'`));
 
   for (const [name, request, persistent, code] of [
     ['malformed JSON', '{', false, 400],
@@ -246,14 +278,9 @@ try {
     await click('button[aria-label=' + JSON.stringify('打开游戏：' + probe.name) + ']');
     check('successful action uses a floating Toast without shifting the page', await waitFor(`document.querySelector('.toast-success')?.matches(':popover-open') && document.querySelector('.library-results').getBoundingClientRect().top === window.__feedbackOrigin.top && document.querySelector('.main-content').scrollTop === window.__feedbackOrigin.scroll`));
     check('success Toast has the reference style and a three-second countdown', await waitFor(`(() => { const toast = document.querySelector('.toast-success'); const progress = toast?.querySelector('.toast-countdown > div'); return toast && getComputedStyle(toast).position === 'fixed' && getComputedStyle(toast).borderRadius === '15px' && progress?.getAnimations().some(animation => animation.effect.getTiming().duration === 3000); })()`));
-    let companionTarget;
-    for (let attempt = 0; attempt < 60; attempt++) {
-      const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-      companionTarget = pages.find(page => page.type === 'page' && page.url.endsWith('#companion/' + probeId));
-      if (companionTarget) break;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    check('opening a game really creates its companion browser', !!companionTarget);
+    const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const companionTarget = pages.find(page => page.type === 'page' && page.url.endsWith('#entry'));
+    check('a launch request does not prematurely select or expand a companion', !!companionTarget && !pages.some(page=>page.url.endsWith('#companion/' + probeId)) && (await call('session.status')).data.currentId==='');
     companionSocket = new WebSocket(companionTarget.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { companionSocket.addEventListener('open', resolve, { once: true }); companionSocket.addEventListener('error', reject, { once: true }); });
     let companionId = 0;
@@ -272,13 +299,7 @@ try {
         companionSocket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
       });
     }
-    let matched = false;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      matched = await companionEvaluate(`document.querySelector('.companion-shell')?.getAttribute('aria-label') === ${JSON.stringify(probe.name + '的游戏伴侣')}`);
-      if (matched) break;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    check('companion is associated with the selected game', matched);
+    check('launching a non-game program leaves the floating entry hidden', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'app.info'}),persistent:false,onSuccess:r=>resolve(!JSON.parse(r).windowVisible),onFailure:()=>resolve(false)}))`));
     check('companion can be hidden without quitting the library', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'window.hide'}),persistent:false,onSuccess:()=>resolve(true),onFailure:()=>resolve(false)}))`));
     check('main window remains responsive after companion hide', (await call('app.info')).ok);
     check('companion keeps its native window hidden', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'app.info'}),persistent:false,onSuccess:r=>resolve(!JSON.parse(r).windowVisible),onFailure:()=>resolve(false)}))`));

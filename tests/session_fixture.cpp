@@ -15,6 +15,18 @@ HWND FindWindowFor(DWORD pid) {
   }, reinterpret_cast<LPARAM>(&query));
   return query.window;
 }
+bool FocusTarget(HWND window) {
+  MSG message{}; PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+  const DWORD current = GetCurrentThreadId();
+  const DWORD target = GetWindowThreadProcessId(window, nullptr);
+  const DWORD foreground = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+  const bool target_attached = target && target != current && AttachThreadInput(current, target, TRUE);
+  const bool foreground_attached = foreground && foreground != current && foreground != target && AttachThreadInput(current, foreground, TRUE);
+  BringWindowToTop(window); SetForegroundWindow(window); SetFocus(window);
+  if (foreground_attached) AttachThreadInput(current, foreground, FALSE);
+  if (target_attached) AttachThreadInput(current, target, FALSE);
+  return GetAncestor(GetForegroundWindow(), GA_ROOT) == window;
+}
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
   if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
@@ -34,19 +46,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   return static_cast<int>(pid);
 #else
   int count = 0; auto args = CommandLineToArgvW(GetCommandLineW(), &count);
-  if (count == 4 && (std::wstring_view(args[1]) == L"--reveal" || std::wstring_view(args[1]) == L"--foreground-reveal")) {
+  if (count == 4 && (std::wstring_view(args[1]) == L"--reveal" || std::wstring_view(args[1]) == L"--foreground-reveal" || std::wstring_view(args[1]) == L"--focus")) {
     const auto host = static_cast<DWORD>(wcstoul(args[2], nullptr, 10));
     const auto target = FindWindowFor(static_cast<DWORD>(wcstoul(args[3], nullptr, 10)));
     const bool foreground = std::wstring_view(args[1]) == L"--foreground-reveal";
+    const bool focus_only = std::wstring_view(args[1]) == L"--focus";
     LocalFree(args);
     if (!target) return 2;
+    const bool focused = FocusTarget(target);
+    if (focus_only) return focused ? 0 : 3;
     HWND control = nullptr;
     while ((control = FindWindowExW(HWND_MESSAGE, control, L"XinGameMate.OverlayControl", nullptr))) {
       DWORD pid = 0; GetWindowThreadProcessId(control, &pid);
       if (pid != host) continue;
       if (foreground) {
-        SetForegroundWindow(target);
-        if (GetAncestor(GetForegroundWindow(), GA_ROOT) != target) return 3;
+        if (!focused) return 3;
       }
       SendMessageW(control, WM_APP + (foreground ? 68 : 67), 0, reinterpret_cast<LPARAM>(target));
       return 0;

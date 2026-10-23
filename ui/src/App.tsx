@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, Ref } from 'react';
 import { flushSync } from 'react-dom';
-import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Download, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MoreHorizontal, MousePointer2, MousePointer2Off, PanelLeftClose, PanelLeftOpen, Play, Plus, Search, Settings, SlidersHorizontal, Square, SquareStack, Trash2, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Download, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MoreHorizontal, MousePointer2, MousePointer2Off, NotebookPen, PanelLeftClose, PanelLeftOpen, Play, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Square, SquareStack, Trash2, X } from 'lucide-react';
 import { callHost } from './host';
 import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, Preferences, OverlayStatus, PlaySession, SessionStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
 import { ShortcutSettings } from './ShortcutSettings';
+import { GameRecords } from './GameRecords';
 import appLogo from './assets/xingamemate-icon.png';
 import { Toast, useFeedback } from './Toast';
 
@@ -76,12 +77,21 @@ function CompatibilityBadge({ status }: { status: GameEntry['compatibility'] }) 
   return <span className={'compatibility-badge ' + status}><Icon size={12} aria-hidden="true" />{status === 'unsupported' ? '不支持' : status === 'verified' ? '已验证可用' : '待验证'}</span>;
 }
 
-function GameCard({ game, running, opening, disabled, onOpen, onDetails, onRemove }: { game: GameEntry; running: boolean; opening: boolean; disabled: boolean; onOpen: () => void; onDetails: () => void; onRemove: () => void }) {
+function GameArtwork({ game }: { game: GameEntry }) {
   const [failedCover, setFailedCover] = useState(false);
   const tone = [...game.name].reduce((total, character) => total + character.codePointAt(0)!, 0) % 4;
+  return game.cover && !failedCover ? <img src={game.cover} alt="" loading="lazy" decoding="async" onError={() => setFailedCover(true)} /> : <span className={'cover-fallback tone-' + tone}><Gamepad2 size={40} strokeWidth={1} /><span>{game.name}</span></span>;
+}
+
+function GameViewSwitch({ view, disabled, onChange }: { view: Preferences['view']; disabled: boolean; onChange: (view: Preferences['view']) => void }) {
+  const ref = useSelectionIndicator(view);
+  return <div ref={ref} className="view-switch" role="group" aria-label="游戏显示方式"><button aria-label="封面网格" title="封面网格" aria-pressed={view === 'grid'} disabled={disabled} onClick={() => onChange('grid')}><LayoutGrid size={18} /></button><button aria-label="紧凑列表" title="紧凑列表" aria-pressed={view === 'list'} disabled={disabled} onClick={() => onChange('list')}><List size={19} /></button></div>;
+}
+
+function GameCard({ game, running, opening, disabled, onOpen, onDetails, onRemove }: { game: GameEntry; running: boolean; opening: boolean; disabled: boolean; onOpen: () => void; onDetails: () => void; onRemove: () => void }) {
   return <article className="game-card" aria-label={game.name}>
-    <button className={'game-cover tone-' + tone} aria-label={'打开游戏：' + game.name} disabled={disabled} aria-busy={opening} onClick={onOpen}>
-      {game.cover && !failedCover ? <img src={game.cover} alt="" loading="lazy" decoding="async" onError={() => setFailedCover(true)} /> : <span className="cover-fallback"><Gamepad2 size={40} strokeWidth={1} /><span>{game.name}</span></span>}
+    <button className="game-cover" aria-label={'打开游戏：' + game.name} disabled={disabled} aria-busy={opening} onClick={onOpen}>
+      <GameArtwork game={game} />
       <span className="open-game">{opening ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}<span>{opening ? '正在打开' : '打开游戏'}</span></span>
     </button>
     <div className="game-caption"><div className="game-label"><h2><button className="game-title" title={'查看详情：' + game.name} aria-label={'查看详情：' + game.name} disabled={disabled} onClick={onDetails}>{game.name}</button></h2><div className="game-metadata"><span className="game-source">{sourceName(game.source)}</span><CompatibilityBadge status={game.compatibility} />{running && <span className="running-badge"><Play size={10} aria-hidden="true" />运行中</span>}</div></div><button className="icon-button game-more" aria-label={'移除游戏：' + game.name} title="移除游戏" disabled={disabled} onClick={onRemove}><MoreHorizontal size={19} /></button></div>
@@ -90,9 +100,9 @@ function GameCard({ game, running, opening, disabled, onOpen, onDetails, onRemov
 
 type LaunchState = { status: 'requested' | 'failed'; message: string };
 
-function GameDetailsDialog({ game, opening, launch, runtime, runtimeError, onOpen, onRemove, onClose }: { game: GameEntry; opening: boolean; launch?: LaunchState; runtime?: PlaySession; runtimeError: string; onOpen: () => void; onRemove: () => void; onClose: () => void }) {
+function GameDetailsDialog({ game, opening, launch, runtime, runtimeError, onOpen, onRemove, onRecords, onClose }: { game: GameEntry; opening: boolean; launch?: LaunchState; runtime?: PlaySession; runtimeError: string; onOpen: () => void; onRemove: () => void; onRecords: () => void; onClose: () => void }) {
   const modal = useRef<ModalHandle>(null);
-  const removeAfterClose = useRef(false);
+  const afterClose = useRef<'remove' | 'records' | null>(null);
   const [details, setDetails] = useState<GameDetails | null>(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -103,14 +113,14 @@ function GameDetailsDialog({ game, opening, launch, runtime, runtimeError, onOpe
     void callHost<GameDetails>('library.get', { id: game.id }).then(value => { if (current) setDetails(value); }).catch(reason => { if (current) setError(errorText(reason)); });
     return () => { current = false; };
   }, [game.id, attempt]);
-  return <Modal ref={modal} title="游戏详情" className="game-details-modal" busy={opening} onClose={() => { if (removeAfterClose.current) onRemove(); else onClose(); }}>
+  return <Modal ref={modal} title="游戏详情" className="game-details-modal" busy={opening} onClose={() => { if (afterClose.current === 'remove') onRemove(); else if (afterClose.current === 'records') onRecords(); else onClose(); }}>
     <div className="game-details-heading"><div className="details-cover">{game.cover && !failedCover ? <img src={game.cover} alt="" onError={() => setFailedCover(true)} /> : <Gamepad2 size={34} strokeWidth={1.3} />}</div><div><span className="game-source">{sourceName(game.source)}</span><h3>{game.name}</h3><CompatibilityBadge status={details?.compatibility ?? game.compatibility} /></div></div>
     {!details ? error ? <div className="details-load-error"><p className="dialog-error" role="alert"><CircleAlert size={17} />{error}</p><button className="secondary-button" onClick={() => setAttempt(value => value + 1)}>重新加载详情</button></div> : <div className="dialog-empty" role="status" aria-busy="true"><LoaderCircle size={22} className="spin" />正在载入详情</div> : <>
       <dl className="game-details-facts"><div><dt>游戏来源</dt><dd>{sourceName(details.source)}</dd></div><div><dt>启动入口</dt><dd className="launch-entry">{details.launchEntry}</dd></div></dl>
       <section className={'compatibility-details ' + details.compatibility} aria-label="伴侣兼容状态"><CompatibilityBadge status={details.compatibility} /><p>{details.compatibilityReason}</p><small>{details.compatibilityConditions}</small></section>
     </>}
     <section className="launch-status" aria-label="游戏启动状态" aria-live="polite"><dl className="game-details-facts"><div><dt>启动请求</dt><dd className={launch?.status === 'failed' ? 'launch-failed' : ''}>{opening ? '正在发送' : launch?.status === 'requested' ? '已发出' : launch?.status === 'failed' ? '发送失败' : '本次尚未发送'}</dd></div><div><dt>实际运行</dt><dd>{runtime?.status === 'running' ? '运行中' : runtime?.status === 'exited' ? '已退出' : '尚未确认'}</dd></div></dl><p>{runtimeError || launch?.message || '启动请求可能先打开平台或启动器，不能据此确认游戏已运行。'}</p></section>
-    <div className="modal-footer"><button className="text-button details-remove" disabled={opening} onClick={() => { removeAfterClose.current = true; modal.current?.close(); }}><Trash2 size={15} />移除游戏</button><button className="primary-button" disabled={opening || !details} onClick={onOpen}>{opening ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}{opening ? '正在打开' : '打开游戏'}</button></div>
+    <div className="modal-footer"><button className="text-button details-remove" disabled={opening} onClick={() => { afterClose.current = 'remove'; modal.current?.close(); }}><Trash2 size={15} />移除游戏</button><div className="details-actions"><button className="secondary-button" disabled={opening || !details} onClick={() => { afterClose.current = 'records'; modal.current?.close(); }}><NotebookPen size={16} />记录</button><button className="primary-button" disabled={opening || !details} onClick={onOpen}>{opening ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}{opening ? '正在打开' : '打开游戏'}</button></div></div>
   </Modal>;
 }
 
@@ -132,6 +142,7 @@ function LibraryApp() {
   const [saving, setSaving] = useState(false);
   const [openingId, setOpeningId] = useState('');
   const [detailGame, setDetailGame] = useState<GameEntry | null>(null);
+  const [recordGame, setRecordGame] = useState<GameEntry | null>(null);
   const [launches, setLaunches] = useState<Record<string, LaunchState>>({});
   const [sessions, setSessions] = useState<SessionStatus>({ entries: [], currentId: '', error: '', canCorrect: false });
   const [addMode, setAddMode] = useState<'choose' | 'steam' | 'manual' | null>(null);
@@ -152,7 +163,6 @@ function LibraryApp() {
   const closeModal = useRef<ModalHandle>(null);
   const closeAction = useRef<'cancel' | 'hide' | 'quit'>('cancel');
   const sourceRef = useSelectionIndicator(page + filter);
-  const viewRef = useSelectionIndicator(page + preferences.view);
   const scanning = scanState === 'scanning';
   const busy = adding || scanning || pickingFile;
 
@@ -200,7 +210,7 @@ function LibraryApp() {
     try {
       await callHost('settings.set', { key, value });
       const update = () => setPreferences(previous => ({ ...previous, [key]: value }));
-      if (key === 'view' && page === 'library') await transitionLibrary(update).updateCallbackDone;
+      if (key === 'view' && page === 'library' && addMode !== 'steam') await transitionLibrary(update).updateCallbackDone;
       else update();
     }
     catch (reason) { setError(errorText(reason)); }
@@ -211,10 +221,9 @@ function LibraryApp() {
     if (openingId) return;
     setOpeningId(game.id); setError('');
     try {
-      const result = await callHost<{ companionVisible: boolean; message?: string }>('library.open', { id: game.id });
+      const result = await callHost<{ launchRequested: boolean; message?: string }>('library.open', { id: game.id });
       setLaunches(previous => ({ ...previous, [game.id]: { status: 'requested', message: result.message ?? '' } }));
-      if (result.companionVisible) setNotice('已发送“' + game.name + '”的启动请求');
-      else setError(result.message ?? '游戏启动请求已发出，但伴侣窗口未能打开。请重新打开软件。');
+      setNotice('已发送“' + game.name + '”的启动请求');
     }
     catch (reason) { const message = errorText(reason); setLaunches(previous => ({ ...previous, [game.id]: { status: 'failed', message } })); setError(message); }
     finally { setOpeningId(''); }
@@ -302,7 +311,7 @@ function LibraryApp() {
         </div></header>
         <div className="library-controls">
           <div ref={sourceRef} className="source-filters" role="group" aria-label="按游戏来源筛选">{([['all', '全部'], ['steam', 'Steam'], ['manual', '手动添加']] as const).map(([value, label]) => <button key={value} className={filter === value ? 'selected' : ''} aria-pressed={filter === value} onClick={() => { if (filter !== value) transitionLibrary(() => { setFilter(value); setSearchOpen(false); setSuggestionIndex(-1); }); }}>{label}</button>)}</div>
-          <div ref={viewRef} className="view-switch" role="group" aria-label="游戏显示方式"><button aria-label="封面网格" title="封面网格" aria-pressed={preferences.view === 'grid'} disabled={!ready || saving} onClick={() => { void savePreference('view', 'grid'); }}><LayoutGrid size={18} /></button><button aria-label="紧凑列表" title="紧凑列表" aria-pressed={preferences.view === 'list'} disabled={!ready || saving} onClick={() => { void savePreference('view', 'list'); }}><List size={19} /></button></div>
+          <GameViewSwitch view={preferences.view} disabled={!ready || saving} onChange={view => { void savePreference('view', view); }} />
         </div>
       </> : <header className="library-header"><h1>设置</h1></header>}
 
@@ -323,13 +332,17 @@ function LibraryApp() {
       <div className={addMode === 'steam' ? 'steam-body' : undefined}>
       {dialogError && <Toast key={dialogError.id} tone="error" message={dialogError.message} onDismiss={() => setDialogError('')} />}
       {addMode === 'choose' ? <div className="import-choices"><button className="import-choice" disabled={busy} onClick={() => { void scanSteam(); }}><Download size={23} /><span><strong>从 Steam 导入</strong><small>选择本机已安装的游戏</small></span><ChevronRight size={18} /></button><button className="import-choice" disabled={busy} onClick={() => { void pickManual(); }}><FolderOpen size={23} /><span><strong>手动添加</strong><small>选择程序或快捷方式</small></span>{pickingFile ? <LoaderCircle size={18} className="spin" /> : <ChevronRight size={18} />}</button></div> : addMode === 'steam' ? <div className="steam-stage" key={scanning ? 'scanning' : candidates.length ? 'candidates' : 'empty'} aria-busy={scanning}>
-        {scanning ? <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" /><p>正在扫描已安装的游戏</p></div> : candidates.length === 0 ? <div className="dialog-empty"><Gamepad2 size={32} strokeWidth={1.3} /><p>{scanState === 'error' ? '扫描未完成' : '未找到已安装的 Steam 游戏'}</p><button className="secondary-button" disabled={busy} onClick={() => { void pickManual(); }}><FolderOpen size={16} />手动添加</button><button className="text-button" disabled={busy} onClick={() => { void scanSteam(); }}>重新扫描</button></div> : <><label className="select-all"><input type="checkbox" checked={available.length > 0 && selected.length === available.length} disabled={busy || available.length === 0} onChange={event => setSelected(event.target.checked ? available.map(game => game.id) : [])} />全选<span>{selected.length} / {available.length}</span></label><div className="candidate-list">{candidates.map(game => <label key={game.id} className="candidate-row"><input type="checkbox" checked={game.imported || selected.includes(game.id)} disabled={busy || game.imported} onChange={event => setSelected(previous => event.target.checked ? [...previous, game.id] : previous.filter(id => id !== game.id))} /><span>{game.name}</span><small>{game.imported ? '已在游戏库' : 'Steam'}</small></label>)}</div></>}
+        {scanning ? <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" /><p>正在扫描已安装的游戏</p></div> : candidates.length === 0 ? <div className="dialog-empty"><Gamepad2 size={32} strokeWidth={1.3} /><p>{scanState === 'error' ? '扫描未完成' : '未找到已安装的 Steam 游戏'}</p><button className="secondary-button" disabled={busy} onClick={() => { void pickManual(); }}><FolderOpen size={16} />手动添加</button></div> : <>
+          <div className="steam-controls"><label className="select-all"><input type="checkbox" checked={available.length > 0 && selected.length === available.length} ref={element => { if (element) element.indeterminate = selected.length > 0 && selected.length < available.length; }} disabled={busy || available.length === 0} onChange={event => setSelected(event.target.checked ? available.map(game => game.id) : [])} />全选</label><span className="selection-count" aria-live="polite">{selected.length} / {available.length}</span><GameViewSwitch view={preferences.view} disabled={busy || saving} onChange={view => { void savePreference('view', view); }} /></div>
+          <div className={'candidate-list ' + (preferences.view === 'grid' ? 'games-grid' : 'games-list')} role="group" aria-label="检测到的 Steam 游戏">{candidates.map(game => <button key={game.id} className="game-card candidate-card" aria-label={game.name} aria-pressed={game.imported || selected.includes(game.id)} disabled={busy || game.imported} title={game.imported ? game.name + ' · 已在游戏库' : game.name} onClick={() => setSelected(previous => previous.includes(game.id) ? previous.filter(id => id !== game.id) : [...previous, game.id])}><span className="game-cover"><GameArtwork game={game} /></span><span className="game-caption"><span className="game-label"><span className="candidate-title">{game.name}</span><span className="game-source">{game.imported ? '已在游戏库' : 'Steam'}</span></span></span><span className="selection-mark" aria-hidden="true"><Check size={14} /></span></button>)}</div>
+        </>}
       </div> : <div className="manual-form"><label htmlFor="game-name">游戏名称</label><input id="game-name" value={manualName} autoFocus maxLength={120} disabled={busy || candidates[0]?.imported} onChange={event => setManualName(event.target.value)} /><p>{candidates[0]?.imported ? '这款游戏已在游戏库中。' : '保留所选程序或快捷方式的启动方式。'}</p><button className="text-button" disabled={busy} onClick={() => { void pickManual(); }}>重新选择文件</button></div>}
       </div>
-      {addMode !== 'choose' && <div className="modal-footer"><button className="secondary-button" disabled={busy} onClick={() => addModal.current?.close()}>返回</button><button className="primary-button" disabled={busy || selected.length === 0 || (addMode === 'manual' && !manualName.trim())} onClick={() => { void importSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{addMode === 'steam' ? '导入' + (selected.length ? ' ' + selected.length + ' 款游戏' : '') : '添加游戏'}</button></div>}
+      {addMode !== 'choose' && <div className="modal-footer">{addMode === 'steam' ? <button className="secondary-button" disabled={busy} onClick={() => { void scanSteam(); }}><RefreshCw size={16} />重新扫描</button> : <button className="secondary-button" disabled={busy} onClick={() => addModal.current?.close()}>返回</button>}<button className="primary-button" disabled={busy || selected.length === 0 || (addMode === 'manual' && !manualName.trim())} onClick={() => { void importSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{addMode === 'steam' ? '导入' + (selected.length ? ' ' + selected.length + ' 款游戏' : '') : '添加游戏'}</button></div>}
     </Modal>}
 
-    {detailGame && <GameDetailsDialog game={detailGame} opening={openingId === detailGame.id} launch={launches[detailGame.id]} runtime={sessions.entries.find(session => session.id === detailGame.id)} runtimeError={sessions.error} onOpen={() => { void openGame(detailGame); }} onClose={() => setDetailGame(null)} onRemove={() => { setDetailGame(null); setDialogError(''); setRemoveGame(detailGame); }} />}
+    {detailGame && <GameDetailsDialog game={detailGame} opening={openingId === detailGame.id} launch={launches[detailGame.id]} runtime={sessions.entries.find(session => session.id === detailGame.id)} runtimeError={sessions.error} onOpen={() => { void openGame(detailGame); }} onClose={() => setDetailGame(null)} onRecords={() => { setRecordGame(detailGame); setDetailGame(null); }} onRemove={() => { setDetailGame(null); setDialogError(''); setRemoveGame(detailGame); }} />}
+    {recordGame && <Modal title="游戏记录" className="game-records-modal" onClose={() => setRecordGame(null)}><div className="records-entry-heading"><strong>{recordGame.name}</strong><span>{sourceName(recordGame.source)}</span></div><GameRecords key={recordGame.id} gameId={recordGame.id} /></Modal>}
     {removeGame && <Modal ref={removeModal} title="移除游戏" busy={adding} onClose={() => setRemoveGame(null)}><p className="remove-description">移除“{removeGame.name}”及它的全部伴侣资料？游戏安装文件会保留。</p><p className="remove-source">游戏来源：{sourceName(removeGame.source)}</p><p className="remove-scope">将清空此条目的待办、备忘录、攻略标签页、AI 对话与摘要、窗口设置。</p><p className="remove-preserved">游戏存档、其他游戏资料、共享网页登录状态及软件设置会保留。</p>{dialogError && <Toast key={dialogError.id} tone="error" message={dialogError.message} onDismiss={() => setDialogError('')} />}<div className="modal-footer"><button className="secondary-button" disabled={adding} onClick={() => removeModal.current?.close()}>取消</button><button className="danger-button" disabled={adding} onClick={() => { void removeSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Trash2 size={17} />}移除游戏</button></div></Modal>}
     {closePrompt && <Modal ref={closeModal} title="关闭 Xin GameMate" onClose={() => { void resolveClose(); }}><p className="remove-description">隐藏到托盘可保持伴侣运行，也可以彻底退出软件。</p>{!info?.trayAvailable && <p className="dialog-error">系统托盘暂不可用，无法隐藏窗口。</p>}{closeError && <Toast key={closeError.id} tone="error" message={closeError.message} onDismiss={() => setCloseError('')} />}<label className="remember-close"><input type="checkbox" checked={rememberClose} onChange={event => setRememberClose(event.target.checked)} />记住选择</label><div className="modal-footer close-footer"><button className="secondary-button" onClick={() => closeModal.current?.close()}>取消</button><div><button className="secondary-button" onClick={() => { closeAction.current = 'quit'; closeModal.current?.close(); }}>彻底退出</button><button className="primary-button" disabled={!info?.trayAvailable} onClick={() => { closeAction.current = 'hide'; closeModal.current?.close(); }}>隐藏到托盘</button></div></div></Modal>}
   </div>;
@@ -477,7 +490,8 @@ function Companion({ gameId }: { gameId: string }) {
       </header>
       {error && <Toast key={error.id} tone="error" message={error.message} onDismiss={() => setError('')} />}
       {!game ? failed ? <div className="dialog-empty"><p>伴侣暂时无法加载</p><button className="secondary-button" onClick={() => location.reload()}>重新加载</button></div> : <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" />正在打开伴侣</div> : <>
-        {page === 'search' ? <CompanionBrowser key={game.id} gameName={game.name} /> : page === 'ai' ? <section className="companion-records companion-ai" aria-label="AI 问答"><h2>AI</h2><div><h3>AI 问答暂不可用</h3><p>模型可用后，可在这里提问并查看对话。</p></div></section> : <section className="companion-records"><h2>记录</h2><div><h3>待办事项</h3><p>暂无待办事项</p></div><div><h3>备忘录</h3><p>暂无备忘录</p></div></section>}
+        <div className="companion-records-content" hidden={page !== 'records'}><GameRecords key={game.id} gameId={game.id} passive={companionMode} /></div>
+        {page === 'search' ? <CompanionBrowser key={game.id} gameName={game.name} /> : page === 'ai' ? <section className="companion-records companion-ai" aria-label="AI 问答"><h2>AI</h2><div><h3>AI 问答暂不可用</h3><p>模型可用后，可在这里提问并查看对话。</p></div></section> : null}
         <footer className="companion-shortcuts"><CompanionOpacity key={gameId} gameId={gameId} value={overlay?.opacity ?? 100} disabled={companionMode || !overlay} onError={setError} /><small>{companionMode ? modeHint + ' 返回操作模式' : toggleHint + ' 唤出／收起 · ' + modeHint + ' 切换模式'}</small></footer>
       </>}
     </main>

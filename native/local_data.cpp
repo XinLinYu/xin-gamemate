@@ -1,6 +1,6 @@
 #include "local_data.h"
 
-#include <winsqlite/winsqlite3.h>
+#include "winsqlite_compat.h"
 #include <dpapi.h>
 #include <stdexcept>
 #include "policy.h"
@@ -80,17 +80,20 @@ LocalData::LocalData(const std::filesystem::path& root) : root_(root) {
     }
     int version = 0;
     { Statement query(database_, "PRAGMA user_version"); if (query.Row()) version = query.Number(0); }
-    if (version > 1) throw std::runtime_error("本机资料来自较新的软件版本，请使用新版本打开。");
-    if (version == 0) {
+    if (version > 2) throw std::runtime_error("本机资料来自较新的软件版本，请使用新版本打开。");
+    if (version < 2) {
       Execute(database_, "BEGIN IMMEDIATE");
       try {
-        Execute(database_, "CREATE TABLE IF NOT EXISTS games(id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, launch TEXT NOT NULL, identity TEXT NOT NULL UNIQUE, cover TEXT NOT NULL DEFAULT '')");
-        Execute(database_, "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-        Execute(database_, "CREATE TABLE entry_data(game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(game_id,key))");
-        Execute(database_, "CREATE TABLE credentials(id TEXT PRIMARY KEY, protected BLOB NOT NULL)");
-        Execute(database_, "PRAGMA user_version=1");
+        if (version == 0) {
+          Execute(database_, "CREATE TABLE IF NOT EXISTS games(id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, launch TEXT NOT NULL, identity TEXT NOT NULL UNIQUE, cover TEXT NOT NULL DEFAULT '')");
+          Execute(database_, "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+          Execute(database_, "CREATE TABLE entry_data(game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(game_id,key))");
+          Execute(database_, "CREATE TABLE credentials(id TEXT PRIMARY KEY, protected BLOB NOT NULL)");
+        }
+        Execute(database_, "CREATE TABLE game_records(game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('todo','memo')),title TEXT NOT NULL,body TEXT NOT NULL,completed INTEGER NOT NULL CHECK(completed IN (0,1)),revision INTEGER NOT NULL,PRIMARY KEY(game_id,id))");
+        Execute(database_, "PRAGMA user_version=2");
         Execute(database_, "COMMIT");
-        Log("data.schema_ready", 1);
+        Log("data.schema_ready", 2);
       } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
     }
   } catch (...) { sqlite3_close_v2(database_); database_ = nullptr; throw; }
@@ -123,6 +126,59 @@ void LocalData::WriteEntry(const std::string& id, const std::string& key, const 
   // UPDATE by replacement affects only this child row; the parent is never recreated.
   Statement query(database_, "INSERT INTO entry_data(game_id,key,value) VALUES(?,?,?) ON CONFLICT(game_id,key) DO UPDATE SET value=excluded.value");
   query.Bind(1, id); query.Bind(2, key); query.Bind(3, value); query.Row();
+}
+
+std::vector<GameRecord> LocalData::ReadRecords(const std::string& id) {
+  std::lock_guard lock(mutex_);
+  RequireEntry(id);
+  Statement query(database_, "SELECT id,kind,title,body,completed,revision FROM game_records WHERE game_id=? ORDER BY rowid");
+  query.Bind(1, id);
+  std::vector<GameRecord> result;
+  while (query.Row()) result.push_back({query.Text(0), query.Text(1), query.Text(2), query.Text(3), query.Number(4) != 0, query.Number(5)});
+  return result;
+}
+
+GameRecord LocalData::SaveRecord(const std::string& id, GameRecord record) {
+  if (!IsEntryId(record.id) || record.revision < 0 || (record.kind != "todo" && record.kind != "memo")) throw std::runtime_error("无法识别这条记录。");
+  if (record.title.size() + record.body.size() > 49152) throw std::runtime_error("这条记录超过 48 KiB，请拆成多条记录后保存。");
+  const auto blank = [](const std::string& text) { return text.find_first_not_of(" \t\r\n") == std::string::npos; };
+  if ((record.kind == "todo" && (blank(record.title) || !record.body.empty())) ||
+      (record.kind == "memo" && (record.completed || (blank(record.title) && blank(record.body))))) throw std::runtime_error("请填写记录内容后保存。");
+  std::lock_guard lock(mutex_);
+  Execute(database_, "BEGIN IMMEDIATE");
+  try {
+    RequireEntry(id);
+    {
+      Statement current(database_, "SELECT revision,kind FROM game_records WHERE game_id=? AND id=?");
+      current.Bind(1, id); current.Bind(2, record.id);
+      if (current.Row()) {
+        if (current.Number(0) != record.revision || current.Text(1) != record.kind) throw RecordConflict();
+      } else if (record.revision != 0) throw RecordConflict();
+    }
+    ++record.revision;
+    Statement save(database_, "INSERT INTO game_records(game_id,id,kind,title,body,completed,revision) VALUES(?,?,?,?,?,?,?) ON CONFLICT(game_id,id) DO UPDATE SET title=excluded.title,body=excluded.body,completed=excluded.completed,revision=excluded.revision");
+    save.Bind(1, id); save.Bind(2, record.id); save.Bind(3, record.kind); save.Bind(4, record.title); save.Bind(5, record.body);
+    save.Bind(6, record.completed ? "1" : "0"); save.Bind(7, std::to_string(record.revision)); save.Row();
+    Execute(database_, "COMMIT");
+    return record;
+  } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+}
+
+void LocalData::RemoveRecord(const std::string& id, const std::string& record_id, int revision) {
+  if (!IsEntryId(record_id) || revision < 1) throw std::runtime_error("无法识别这条记录。");
+  std::lock_guard lock(mutex_);
+  Execute(database_, "BEGIN IMMEDIATE");
+  try {
+    RequireEntry(id);
+    {
+      Statement current(database_, "SELECT revision FROM game_records WHERE game_id=? AND id=?");
+      current.Bind(1, id); current.Bind(2, record_id);
+      if (!current.Row() || current.Number(0) != revision) throw RecordConflict();
+    }
+    Statement remove(database_, "DELETE FROM game_records WHERE game_id=? AND id=?");
+    remove.Bind(1, id); remove.Bind(2, record_id); remove.Row();
+    Execute(database_, "COMMIT");
+  } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
 }
 
 bool LocalData::HasCredential(const std::string& id) {

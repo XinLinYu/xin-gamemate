@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,6 +36,17 @@ class Statement {
 
 void Execute(sqlite3* database, const char* sql);
 
+struct GameRecord {
+  std::string id, kind, title, body;
+  bool completed = false;
+  int revision = 0;
+};
+
+class RecordConflict : public std::runtime_error {
+ public:
+  RecordConflict() : std::runtime_error("另一窗口已修改或删除这条记录。草稿已保留，请核对最新内容。") {}
+};
+
 class LocalData {
  public:
   explicit LocalData(const std::filesystem::path& root);
@@ -46,6 +58,10 @@ class LocalData {
 
   std::optional<std::string> ReadEntry(const std::string& id, const std::string& key);
   void WriteEntry(const std::string& id, const std::string& key, const std::string& value);
+  // Complete entry context, including completed todos; never filters or truncates.
+  std::vector<GameRecord> ReadRecords(const std::string& id);
+  GameRecord SaveRecord(const std::string& id, GameRecord record);
+  void RemoveRecord(const std::string& id, const std::string& record_id, int revision);
   bool HasCredential(const std::string& id);
   void SaveCredential(const std::string& id, std::string_view secret);
   void RemoveCredential(const std::string& id);

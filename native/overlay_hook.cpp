@@ -277,7 +277,7 @@ UINT WINAPI RawBuffer(PRAWINPUT data, PUINT size, UINT header_size) {
 }
 void Draw(IDXGISwapChain* chain) {
   auto* shared = shared_state.load();
-  if (!shared || !Read(shared->alive) || !Read(shared->visible)) return;
+  if (!shared || !Read(shared->alive) || !Read(shared->visible) || GetForegroundWindow() != target_window) return;
   DXGI_SWAP_CHAIN_DESC desc{};
   if (FAILED(chain->GetDesc(&desc)) || desc.OutputWindow != target_window) return;
   std::unique_lock lock(graphics_mutex, std::try_to_lock); if (!lock.owns_lock()) return;

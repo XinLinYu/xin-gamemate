@@ -24,10 +24,13 @@ class OverlaySession {
   void SetCollapsed(bool collapsed);
   bool attached() const;
   void Hide();
+  void FollowTarget(const GameProcess& target);
+  void SetForeground(bool foreground);
   std::string Status();
   void WriteSettings(CefRefPtr<CefDictionaryValue> result);
   void SetShortcut(const std::string& key, const std::string& value);
   void SetRevealHandler(std::function<bool(HWND)> handler) { reveal_requested_ = std::move(handler); }
+  void SetForegroundHandler(std::function<void(HWND)> handler) { foreground_changed_ = std::move(handler); }
   void SetConfirmedTargets(std::vector<std::filesystem::path> paths) { confirmed_targets_ = std::move(paths); }
   void SetRevealTarget(const GameProcess& target) { reveal_target_ = target; }
  private:
@@ -35,7 +38,9 @@ class OverlaySession {
   void Toggle(HWND target = nullptr, bool test_target = false);
   bool MatchesTarget(HWND target, bool test_target);
   bool MatchesProcess(const GameProcess& target, bool test_target);
+  bool DesktopFixture(const GameProcess& target) const;
   void Attach(HWND target, const std::wstring& mapping_name, uint64_t created);
+  void Connect(const GameProcess& target);
   void Poll();
   void RequestCollapse(bool collapsed);
   HWND window_ = nullptr, desktop_ = nullptr;
@@ -60,9 +65,12 @@ class OverlaySession {
   bool test_mode_ = false;
   bool collapsed_ = false;
   bool interactive_ = true, visible_ = true;
+  bool foreground_ = false;
+  HWND last_foreground_ = nullptr;
   std::function<void(bool)> visibility_changed_;
   std::function<void(bool)> collapse_requested_;
   std::function<bool(HWND)> reveal_requested_;
+  std::function<void(HWND)> foreground_changed_;
   std::optional<GameProcess> reveal_target_;
 };
 }

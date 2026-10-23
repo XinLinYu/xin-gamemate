@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <map>
 #include <set>
 #include "game_sessions.h"
 #include "include/cef_app.h"
@@ -22,8 +23,9 @@ class ShellApp final : public CefApp,
   void Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data, bool test_mode);
   void ReleaseWindow();
   void RequestQuit();
-  bool OpenCompanion(const std::string& id);
+  bool OpenCompanion(const std::string& id, bool reveal = true);
   void ForgetCompanion(const std::string& id);
+  void RecordsChanged(const std::string& id, bool removed = false);
   CefRefPtr<CefTaskRunner> LaunchRunner();
   std::string CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   std::string SessionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
@@ -54,7 +56,9 @@ class ShellApp final : public CefApp,
   std::optional<GameProcess> active_target_, pending_target_;
   std::string pending_token_, association_previous_id_;
   bool companion_hidden_ = true;
-  unsigned last_running_ = 0;
+  bool foreground_failed_ = false;
+  struct CompanionVisibility { bool collapsed = true; bool hidden = false; unsigned generation = 0; };
+  std::map<std::string, CompanionVisibility> companion_visibility_;
   CefRefPtr<CefRequestContext> context_;
   CefRefPtr<CefRequestContext> web_context_;
   CefRefPtr<CefBrowser> web_browser_;
@@ -70,6 +74,9 @@ class ShellApp final : public CefApp,
   bool CreateBrowserFor(HostWindow& window, const std::string& url);
   bool EnsureCompanion(const std::string& url);
   bool RevealForeground(HWND target);
+  bool CompanionForeground() const;
+  void UpdateForeground(HWND foreground);
+  void UpdateCompanionVisibility();
   void BeginAssociation(const GameProcess& target);
   void PollSessions();
   void BrowserClosed();

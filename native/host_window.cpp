@@ -9,6 +9,7 @@
 #include "runtime.h"
 #include "game_library.h"
 #include "local_data.h"
+#include "frameless_dialog.h"
 
 namespace gamemate {
 namespace {
@@ -76,7 +77,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
   const int width = std::min(MulDiv(companion_ ? 640 : 1120, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
   const int height = std::min(MulDiv(companion_ ? 480 : 760, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
-  hwnd_ = CreateWindowExW(companion_ ? WS_EX_TOPMOST | WS_EX_LAYERED : 0, window_class.lpszClassName, L"Xin GameMate", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+  hwnd_ = CreateWindowExW(companion_ ? WS_EX_TOPMOST | WS_EX_LAYERED : 0, window_class.lpszClassName, L"Xin GameMate", (WS_OVERLAPPEDWINDOW & ~WS_CAPTION) | WS_POPUP | WS_CLIPCHILDREN,
                          monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2,
                          monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
                          width, height, nullptr, nullptr, instance, this);
@@ -138,6 +139,7 @@ void HostWindow::TrayCommand(UINT command) {
 }
 
 void HostWindow::Show() {
+  if (companion_ && !game_visible_) return;
   if (collapsed_ && collapse_requested_) { collapse_requested_(false); return; }
   if (companion_) {
     const auto foreground = GetForegroundWindow();
@@ -150,6 +152,11 @@ void HostWindow::Show() {
   SetForegroundWindow(hwnd_);
   if (browser_) browser_->GetHost()->SetFocus(true);
   Log("window.shown");
+}
+
+void HostWindow::SetGameVisible(bool visible) {
+  game_visible_ = visible;
+  if (companion_ && !visible) ShowWindow(hwnd_, SW_HIDE);
 }
 
 bool HostWindow::Hide() {
@@ -206,6 +213,12 @@ void HostWindow::SetSessionPage(const std::string& page) {
       ? "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'search'}}));"
       : page == "ai" ? "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'ai'}}));"
       : "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'records'}}));");
+}
+
+void HostWindow::RecordsChanged(const std::string& id, bool removed) {
+  if (!IsEntryId(id)) return;
+  const auto script = "window.dispatchEvent(new CustomEvent('gamemate-records-changed',{detail:{id:'" + id + "',removed:" + (removed ? "true" : "false") + "}}));";
+  ExecuteUiScript(script.c_str());
 }
 
 void HostWindow::ReportWindowError(const char* event) {
@@ -491,11 +504,11 @@ void HostWindow::CloseBrowser() {
   // If browser creation is still pending, BrowserCreated completes the close.
 }
 
-void HostWindow::Navigate(const std::string& url, const std::wstring& title) {
+void HostWindow::Navigate(const std::string& url, const std::wstring& title, bool show) {
   pending_url_ = url;
   SetWindowTextW(hwnd_, title.c_str());
   if (browser_) browser_->GetMainFrame()->LoadURL(url);
-  Show();
+  if (show) Show();
 }
 
 void HostWindow::ConfirmClose() {
@@ -515,7 +528,7 @@ void HostWindow::ConfirmClose() {
     Log("window.close_confirmation_requested");
     return;
   }
-  const int choice = MessageBoxW(hwnd_, tray_available_
+  const int choice = FramelessMessageBox(hwnd_, tray_available_
       ? L"是否隐藏到系统托盘？\n\n选择“是”：隐藏窗口，可从托盘恢复。\n选择“否”：彻底退出 Xin GameMate。\n选择“取消”：继续使用。"
       : L"系统托盘暂不可用，无法隐藏窗口。\n\n是否彻底退出 Xin GameMate？",
       L"关闭 Xin GameMate", tray_available_ ? MB_YESNOCANCEL : MB_YESNO);
@@ -531,7 +544,7 @@ void HostWindow::ShowLoadFailure(int code) {
   KillTimer(hwnd_, kUiReadyTimer);
   Log("ui.load_failed", code);
   Show();
-  const int choice = MessageBoxW(hwnd_, L"本地界面未能正常显示。\n\n选择“重试”重新加载；选择“取消”退出程序。", L"Xin GameMate", MB_RETRYCANCEL);
+  const int choice = FramelessMessageBox(hwnd_, L"本地界面未能正常显示。\n\n选择“重试”重新加载；选择“取消”退出程序。", L"Xin GameMate", MB_RETRYCANCEL);
   if (choice == IDRETRY && browser_) browser_->Reload();
   else RequestQuit();
 }
@@ -682,8 +695,14 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
       if (surface_) return 1;
       return DefWindowProcW(hwnd_, message, wparam, lparam);
     case WM_NCCALCSIZE:
-      if (wparam) return 0;
-      return DefWindowProcW(hwnd_, message, wparam, lparam);
+      return 0;
+    case WM_NCACTIVATE:
+      return DefWindowProcW(hwnd_, message, wparam, -1);
+    case WM_NCPAINT:
+      return 0;
+    case WM_STYLECHANGING:
+      if (wparam == GWL_STYLE) reinterpret_cast<STYLESTRUCT*>(lparam)->styleNew &= ~WS_CAPTION;
+      return 0;
     case WM_NCHITTEST:
       if (collapsed_) return HTCLIENT;
       return HitTest({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});

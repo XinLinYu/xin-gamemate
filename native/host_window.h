@@ -24,6 +24,7 @@ class HostWindow {
   bool Hide();
   void Minimize();
   void SetCollapsed(bool collapsed);
+  void SetGameVisible(bool visible);
   void SelectEntry(const std::string& id);
   void ForgetEntry(const std::string& id);
   void SavePlacement();
@@ -41,8 +42,9 @@ class HostWindow {
   void SetDraggableRegions(const std::vector<CefDraggableRegion>& regions);
   void RequestQuit();
   void CloseBrowser();
-  void Navigate(const std::string& url, const std::wstring& title);
+  void Navigate(const std::string& url, const std::wstring& title, bool show = true);
   void SetSessionPage(const std::string& page);
+  void RecordsChanged(const std::string& id, bool removed = false);
   void ShowLoadFailure(int code);
   void UiLoading();
   void UiReady();
@@ -90,6 +92,7 @@ class HostWindow {
   bool close_dialog_open_ = false;
   bool companion_ = false;
   bool collapsed_ = false;
+  bool game_visible_ = false;
   RECT expanded_bounds_{};
   LONG_PTR expanded_style_ = 0, expanded_ex_style_ = 0;
   HWND game_target_ = nullptr, return_focus_ = nullptr;
