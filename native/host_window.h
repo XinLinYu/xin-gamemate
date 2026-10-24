@@ -31,7 +31,11 @@ class HostWindow {
   void SetOpacity(int opacity);
   void SetInteractive(bool interactive, bool activate = true);
   void SetGameTarget(HWND target);
+  void SetDesktopFixture(bool enabled) { desktop_fixture_ = enabled; }
+  bool desktop_fixture() const { return desktop_fixture_; }
   RECT GameBounds() const { return game_bounds_; }
+  RECT PresentationBounds() const;
+  void SetMinimizeBounds(CefRect bounds);
   void SetGameBounds(RECT bounds, bool save);
   bool HandleOverlayInput(const overlay::Input& input);
   void RepairBounds();
@@ -44,6 +48,7 @@ class HostWindow {
   void CloseBrowser();
   void Navigate(const std::string& url, const std::wstring& title, bool show = true);
   void SetSessionPage(const std::string& page);
+  void SetAssociation(const std::string& token);
   void RecordsChanged(const std::string& id, bool removed = false);
   void ShowLoadFailure(int code);
   void UiLoading();
@@ -93,11 +98,13 @@ class HostWindow {
   bool companion_ = false;
   bool collapsed_ = false;
   bool game_visible_ = false;
+  bool desktop_fixture_ = false;
   RECT expanded_bounds_{};
   LONG_PTR expanded_style_ = 0, expanded_ex_style_ = 0;
   HWND game_target_ = nullptr, return_focus_ = nullptr;
   RECT game_bounds_{24, 24, 664, 504}, drag_bounds_{};
   POINT drag_start_{};
+  POINT entry_offset_{};
   int drag_hit_ = 0;
   bool entry_pressed_ = false, entry_dragged_ = false;
   bool interactive_ = true;

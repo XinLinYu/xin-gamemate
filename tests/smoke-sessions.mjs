@@ -28,8 +28,8 @@ const port = Number(portText), hostPid = Number(hostPidText), firstPid = Number(
 const checks = [], skipped = [], clients = [], extraGames = [];
 const check = (name, condition) => { assert.ok(condition, name); checks.push(name); };
 const pages = async () => (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
-async function waitUntil(operation, message) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+async function waitUntil(operation, message, attempts = 100) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try { if (await operation()) return; } catch { /* A real navigation may replace the V8 context. */ }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
@@ -97,11 +97,12 @@ async function revealEntry(pid, id) {
 }
 async function pageIs(page) { await companion.wait(`document.querySelector('.companion-nav button[aria-current="page"]')?.textContent === ${JSON.stringify(page === 'records' ? '记录' : '搜索')}`); }
 async function candidate() {
+  const token = (await companion.call('session.status')).data.associationToken;
+  await companion.wait(`document.querySelector('.association-shell')?.dataset.token===${JSON.stringify(token)}`);
   await companion.wait(`document.querySelector('.association-modal')?.open && document.querySelector('.association-modal')?.dataset.closing !== 'true' && !!document.querySelector('.association-modal .launch-entry')?.getBoundingClientRect().width`);
-  await waitUntil(async () => (await companion.call('app.info')).data.windowVisible, 'Association document is not visible in the native companion');
   const native = spawnSync(path.join(path.dirname(firstProgram), 'companion_tests.exe'), ['--window', String(hostPid), 'activate'], { windowsHide: true, encoding: 'utf8', timeout: 7000 });
-  check('association and main windows remain without a Windows title bar after activation', native.status === 0 && !JSON.parse(native.stdout).caption && !JSON.parse(native.stdout).mainCaption);
-  return companion.evaluate(`location.hash.split('/')[1]`);
+  check('association and main windows remain without a Windows title bar after non-client redraw', native.status === 0 && !JSON.parse(native.stdout).caption && !JSON.parse(native.stdout).mainCaption);
+  return token;
 }
 async function chooseEntry(id) {
   await companion.evaluate(`(() => { const select = document.querySelector('#association-game'); select.value = ${JSON.stringify(id)}; select.dispatchEvent(new Event('change',{bubbles:true})); })()`);
@@ -134,8 +135,8 @@ try {
     await revealEntry(secondPid, fixture.second); await pageIs('records');
     check('switching the foreground installation selects its own entry', (await companion.call('session.current')).data.id === fixture.second);
     await revealEntry(firstPid, fixture.first);
-    await companion.wait(`!document.querySelector('button[aria-label="关联当前游戏"]').disabled`);
-    await companion.click('button[aria-label="关联当前游戏"]');
+    await companion.wait(`!document.querySelector('button[aria-label="纠正游戏识别"]').disabled`);
+    await companion.click('button[aria-label="纠正游戏识别"]');
     const token = await candidate();
     check('association displays the captured program path', await companion.evaluate(`document.querySelector('.association-modal .launch-entry').textContent.endsWith('GameMateSessionGame.exe')`));
     await chooseEntry(fixture.second);
@@ -143,6 +144,7 @@ try {
     await companion.screenshot('correct-match.png');
     await companion.click('.association-modal .primary-button');
     await companion.wait(`location.hash === ${JSON.stringify('#companion/' + fixture.second)} && !!document.querySelector('.companion-nav')`);
+    await companion.wait(`!document.querySelector('.association-modal')`);
     check('manual correction changes the current entry through the normal UI', (await companion.call('session.current')).data.id === fixture.second);
     check('correction preserves each original record', (await main.call('data.read', { id: fixture.first, key: 'records' })).data.value === 'A original records' && (await main.call('data.read', { id: fixture.second, key: 'records' })).data.value === 'B original records');
     check('consumed association token cannot be reused', !(await companion.call('session.bind', { token, id: fixture.first })).ok);
@@ -167,36 +169,33 @@ try {
     await revealEntry(firstPid, fixture.second); await pageIs('records');
     check('software restart restores correction but resets first page to records', (await companion.call('session.current')).data.id === fixture.second);
     check('both entry records survive the full host restart', (await main.call('data.read', { id: fixture.first, key: 'records' })).data.value === 'A original records' && (await main.call('data.read', { id: fixture.second, key: 'records' })).data.value === 'B original records');
-    await companion.wait(`!document.querySelector('button[aria-label="关联当前游戏"]').disabled`);
-    await companion.click('button[aria-label="关联当前游戏"]'); const canceled = await candidate();
+    await companion.wait(`!document.querySelector('button[aria-label="纠正游戏识别"]').disabled`);
+    await companion.click('button[aria-label="纠正游戏识别"]'); const canceled = await candidate();
     const before = (await main.call('library.list')).data.map(entry => entry.id);
     check('native close request cancels an association instead of collapsing an empty canvas', (await companion.call('window.close')).ok);
     await companion.wait(`location.hash === ${JSON.stringify('#companion/' + fixture.second)} && !!document.querySelector('.companion-nav')`);
     check('canceling association preserves the entry set', JSON.stringify((await main.call('library.list')).data.map(entry => entry.id)) === JSON.stringify(before));
     check('canceled association token cannot write later', !(await companion.call('session.bind', { token: canceled, id: fixture.first })).ok);
-    await companion.wait(`!document.querySelector('button[aria-label="关联当前游戏"]').disabled`);
-    await companion.click('button[aria-label="关联当前游戏"]'); const removed = await candidate();
+    await companion.wait(`!document.querySelector('button[aria-label="纠正游戏识别"]').disabled`);
+    await companion.click('button[aria-label="纠正游戏识别"]'); const removed = await candidate();
     check('removing a pending target entry succeeds', (await main.call('library.remove', { id: fixture.second })).ok);
     check('deletion invalidates the old confirmation', !(await companion.call('session.bind', { token: removed, id: fixture.second })).ok);
     check('expired confirmation can still be closed natively', (await companion.call('window.close')).ok);
     await waitUntil(async () => !(await companion.call('app.info')).data.windowVisible, 'Expired association close did not hide the window');
     const database = new DatabaseSync(path.join(profile, 'library.sqlite3'), { readOnly: true });
     try { check('removal deletes the saved process match by cascade', database.prepare("SELECT count(*) AS n FROM entry_data WHERE key GLOB 'recognition.*'").get().n === 0); } finally { database.close(); }
-    check('unimported process opens a confirmation only on explicit reveal', reveal(secondPid) === 0);
-    const unimported = await candidate();
-    check('opening current-game confirmation does not import it', (await main.call('library.list')).data.length === before.length - 1);
-    await companion.click('.association-modal .secondary-button');
-    await waitUntil(async () => !(await companion.call('app.info')).data.windowVisible, 'Cancel did not hide an unassociated companion');
-    check('canceling current-game addition leaves entries unchanged', (await main.call('library.list')).data.length === before.length - 1);
-    check('canceled current-game token cannot add later', !(await companion.call('session.addCurrent', { token: unimported, name: 'late addition' })).ok);
-    check('current-game confirmation can be reopened', reveal(secondPid) === 0); await candidate();
-    await companion.click('.association-modes button:nth-child(2)');
-    await companion.click('.association-confirm input');
-    await companion.screenshot('add-current.png');
-    await companion.click('.association-modal .primary-button');
-    await companion.wait(`location.hash.startsWith('#companion/') && !!document.querySelector('.companion-nav')`); await pageIs('records');
-    const addedId = (await companion.call('session.current')).data.id;
-    check('confirmed addition creates a fresh stable entry ID', addedId !== fixture.second && (await main.call('library.list')).data.some(entry => entry.id === addedId));
+    check('explicit reveal of an unimported process is routed without creating a game entry', reveal(secondPid) === 0);
+    await companion.wait(`!document.querySelector('.association-modal')`);
+    check('unimported process leaves no confirmation token or activated companion', !(await companion.call('session.status')).data.associationToken && !(await companion.call('app.info')).data.windowVisible);
+    const blocked = await companion.call('session.addCurrent', { token: removed, name: 'late addition' });
+    check('the retired current-game import method is rejected at the bridge boundary', !blocked.ok && blocked.code === 400);
+    check('unimported reveal and retired method leave entries unchanged', (await main.call('library.list')).data.length === before.length - 1);
+    // Seed the normal library import outcome for the session checks. The main
+    // import UI and PrepareManual/Import are exercised by their own suites.
+    const addedId = randomUUID(), imported = new DatabaseSync(path.join(profile, 'library.sqlite3'));
+    try { imported.prepare("INSERT INTO games(id,name,source,launch,identity,cover) VALUES(?,'重新导入的游戏','manual',?,?,'')").run(addedId, path.resolve(secondProgram), 'manual:' + path.resolve(secondProgram).toLowerCase()); } finally { imported.close(); }
+    await revealEntry(secondPid, addedId); await pageIs('records');
+    check('a newly imported stable entry becomes available to the companion', (await companion.call('session.current')).data.id === addedId && (await main.call('library.list')).data.some(entry => entry.id === addedId));
     check('fresh entry has no deleted records', (await main.call('data.read', { id: addedId, key: 'records' })).data.value === null);
     check('other entry records survive removal and re-addition', (await main.call('data.read', { id: fixture.first, key: 'records' })).data.value === 'A original records');
     await companion.click('.companion-nav button:nth-child(2)'); await pageIs('search');
@@ -218,7 +217,13 @@ try {
     await new Promise((resolve, reject) => { extra.once('spawn', resolve); extra.once('error', reject); });
     await waitUntil(async () => (await main.call('session.status')).data.entries.some(entry => entry.id === addedId && entry.status === 'running'), 'Restarted game was not discovered');
     check('background restart keeps a manually hidden companion hidden', !(await companion.call('app.info')).data.windowVisible);
-    check('the restarted fixture can become foreground without revealing', spawnSync(firstProgram, ['--focus', String(hostPid), String(extra.pid)], { windowsHide: true, timeout: 7000 }).status === 0);
+    const focus = spawnSync(firstProgram, ['--focus', String(hostPid), String(extra.pid)], { windowsHide: true, timeout: 7000 });
+    if (focus.status === 3) {
+      await writeFile(path.join(output, 'focus-required.json'), JSON.stringify({ pid: extra.pid }));
+      console.log('Waiting for the restarted session fixture to receive foreground focus; the check will not be skipped.');
+      await waitUntil(() => spawnSync(firstProgram, ['--foreground-state', String(hostPid), String(extra.pid)], { windowsHide: true, timeout: 7000 }).status === 0, 'Focus the explicit restarted session fixture to verify foreground restore', 1200);
+    } else check('the restarted fixture foreground request succeeds', focus.status === 0);
+    check('the restarted fixture can become foreground without revealing', spawnSync(firstProgram, ['--foreground-state', String(hostPid), String(extra.pid)], { windowsHide: true, timeout: 7000 }).status === 0);
     await new Promise(resolve => setTimeout(resolve, 900));
     check('automatic foreground recognition also preserves manual hide after restart', !(await companion.call('app.info')).data.windowVisible);
     await revealEntry(extra.pid, addedId); await pageIs('records');

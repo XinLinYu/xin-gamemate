@@ -51,6 +51,10 @@ void RequireAt(HRESULT result, int line) {
 void Pump() { MSG message{}; while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); } }
 bool FocusTarget(HWND window) {
   MSG message{}; PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+  // Test runners may start the process with STARTF_USESHOWWINDOW/SW_HIDE.
+  // The first ShowWindow consumes that startup state; explicitly reveal the
+  // test target before asking Windows to activate it.
+  ShowWindow(window, SW_SHOWNOACTIVATE);
   const DWORD current = GetCurrentThreadId();
   const DWORD target = GetWindowThreadProcessId(window, nullptr);
   const DWORD foreground = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
@@ -192,9 +196,14 @@ struct Graphics {
   }
 };
 void RenderTests(const std::filesystem::path& dll, bool twelve) {
+  struct RestoreClip { RECT bounds{}; RestoreClip() { GetClipCursor(&bounds); } ~RestoreClip() { ClipCursor(&bounds); } } restore_clip;
   Graphics graphics(twelve); Mapping mapping;
   ShowWindow(graphics.window, SW_SHOW);
-  Check(FocusTarget(graphics.window), "render target owns foreground focus");
+  if (!FocusTarget(graphics.window)) {
+    std::cout << "Waiting for the explicit graphics verification window to receive foreground focus" << std::endl;
+    for (unsigned attempt = 0; attempt < 600 && GetForegroundWindow() != graphics.window; ++attempt) { Pump(); Sleep(100); }
+  }
+  Check(GetForegroundWindow() == graphics.window, "render target owns foreground focus");
   mapping.data->target_window = reinterpret_cast<uint64_t>(graphics.window);
   std::vector<unsigned char> pixels(256 * 128 * 4);
   for (size_t i = 0; i < pixels.size(); i += 4) { pixels[i + 2] = 255; pixels[i + 3] = 255; }
@@ -221,6 +230,15 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     Check(Read(mapping.data->api) == (twelve ? 12 : 11), "correct graphics backend selected");
     Check((color & 0x00ffffff) == 0x000000ff, "BGRA browser frame reaches the real swap-chain back buffer");
     Check(Read(mapping.data->presents) > 0, "overlay draw counted");
+    SendMessageW(graphics.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(32, 32));
+    SendMessageW(graphics.window, WM_LBUTTONUP, 0, MAKELPARAM(32, 32));
+    RECT requested_clip = restore_clip.bounds, applied_clip{}; InflateRect(&requested_clip, -1, -1);
+    Check(ClipCursor(&requested_clip) != FALSE, "game updates its cursor restriction during companion interaction");
+    const auto ime = RegisterWindowMessageW(L"XinGameMate.Overlay.IME.v1");
+    SendMessageW(graphics.window, ime, 5, 0); SendMessageW(graphics.window, ime, 3, 0);
+    GetClipCursor(&applied_clip);
+    Check(EqualRect(&requested_clip, &applied_clip), "cursor handoff restores the latest game restriction instead of overwriting it with the released desktop rectangle");
+    ClipCursor(&restore_clip.bounds);
     const auto other = CreateWindowW(L"STATIC", L"Foreground visibility verification", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         920, 0, 240, 160, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     Check(other && FocusTarget(other), "another application window owns foreground focus");
@@ -282,18 +300,55 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--focus") {
       const auto window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr);
       DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
-      return window && pid == std::wcstoul(argv[2], nullptr, 10) && FocusTarget(window) ? 0 : 3;
+      const bool focused = window && pid == std::wcstoul(argv[2], nullptr, 10) && FocusTarget(window);
+      if (!focused) std::cerr << "Test target foreground focus denied: window=" << window << " pid=" << pid << " visible=" << IsWindowVisible(window) << " foreground=" << GetForegroundWindow() << " error=" << GetLastError() << '\n';
+      return focused ? 0 : 3;
     }
-    if (argc == 3 && std::wstring(argv[1]) == L"--floating") {
+    if (argc == 3 && std::wstring(argv[1]) == L"--foreground") {
+      const auto window = GetForegroundWindow(); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      std::cout << pid << '\n';
+      return window && pid == std::wcstoul(argv[2], nullptr, 10) ? 0 : 3;
+    }
+    if (argc == 5 && std::wstring(argv[1]) == L"--floating") {
       HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
       Check(window && pid == std::wcstoul(argv[2], nullptr, 10), "floating input belongs to the explicit test target");
       Check(FocusTarget(window), "floating input target owns foreground focus");
+      const int x = std::stoi(argv[3]), y = std::stoi(argv[4]);
       const auto before = SendMessageW(window, WM_APP + 101, 0, 0);
-      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(200, 200)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(46, 46));
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
       const auto outside = SendMessageW(window, WM_APP + 101, 0, 0);
       Check(LOWORD(outside) == LOWORD(before) + 1 && HIWORD(outside) == HIWORD(before) + 1, "a gesture that starts outside the entry stays with the game");
-      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(46, 46)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(200, 200));
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(5, 5));
       Check(SendMessageW(window, WM_APP + 101, 0, 0) == outside, "an entry gesture released outside is consumed without a game click");
+      return 0;
+    }
+    if (argc == 5 && std::wstring(argv[1]) == L"--routing") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      Check(window && pid == std::stoul(argv[2]) && FocusTarget(window), "routing uses the explicit foreground graphics target");
+      const int x = std::stoi(argv[3]), y = std::stoi(argv[4]);
+      const auto before = SendMessageW(window, WM_APP + 101, 0, 0);
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+      SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, y));
+      SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+      const auto outside = SendMessageW(window, WM_APP + 101, 0, 0);
+      Check(LOWORD(outside) == LOWORD(before) + 1 && HIWORD(outside) == HIWORD(before) + 1, "an expanded game gesture remains paired when released over the companion");
+      SendMessageW(window, WM_KEYDOWN, 'W', 1);
+      Check(SendMessageW(window, WM_APP + 100, 0, 0) != 0, "clicking the game restores keyboard input without collapsing");
+      SendMessageW(window, WM_KEYUP, 'W', 0xc0000001);
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+      SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(5, 5));
+      SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(5, 5));
+      Check(SendMessageW(window, WM_APP + 101, 0, 0) == outside, "a companion gesture released over the game never leaks a game click");
+      SendMessageW(window, WM_KEYDOWN, 'W', 1);
+      Check(SendMessageW(window, WM_APP + 100, 0, 0) == 0, "companion keyboard input does not trigger game actions");
+      SendMessageW(window, WM_KEYUP, 'W', 0xc0000001);
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+      SendMessageW(window, WM_CAPTURECHANGED, 0, 0);
+      SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+      SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(5, 5));
+      const auto recovered = SendMessageW(window, WM_APP + 101, 0, 0);
+      Check(LOWORD(recovered) == LOWORD(outside) + 1 && HIWORD(recovered) == HIWORD(outside) + 1, "losing companion mouse capture cannot leave the game input locked");
+      Check(GetForegroundWindow() == window, "routing keeps the actual game in the foreground");
       return 0;
     }
     if (argc == 4 && std::wstring(argv[1]) == L"--lease") {

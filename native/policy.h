@@ -7,7 +7,7 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "0.5.0-alpha";
+inline constexpr char kVersion[] = "0.5.1-alpha";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));
@@ -37,7 +37,7 @@ inline bool IsAllowedMethod(std::string_view method) {
   return method == "app.info" || method == "window.hide" ||
          method == "window.show" || method == "window.minimize" || method == "window.toggleMaximize" ||
          method == "window.close" || method == "window.resolveClose" || method == "app.quit" || method == "library.list" ||
-         method == "window.opacity" ||
+         method == "window.opacity" || method == "window.layout" ||
          method == "library.scanSteam" || method == "library.pickManual" || method == "library.import" ||
          method == "library.open" || method == "library.remove" || method == "library.get" ||
          method == "settings.get" || method == "settings.set" ||
@@ -48,7 +48,7 @@ inline bool IsAllowedMethod(std::string_view method) {
          method == "credentials.save" || method == "credentials.remove" ||
          method == "session.status" || method == "session.current" || method == "session.page" ||
          method == "session.correct" || method == "session.candidate" || method == "session.bind" ||
-         method == "session.addCurrent" || method == "session.cancel";
+         method == "session.cancel";
 }
 
 inline bool IsCloseResponseAction(std::string_view action) {

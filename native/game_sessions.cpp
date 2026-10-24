@@ -210,6 +210,7 @@ void GameSessions::Bind(const GameProcess& target, const std::string& id) {
   if (stopped_) throw std::runtime_error("程序正在退出，请重开后再关联。");
   if (!IsCurrent(target)) throw std::runtime_error("原游戏窗口或进程已变化，请切回游戏重新唤出。");
   if (PlatformClient(target.executable)) throw std::runtime_error("当前窗口属于平台客户端，请切回实际游戏窗口再关联。");
+  if (Match(target, false).empty()) throw std::runtime_error("请先在主界面导入当前游戏，再返回游戏使用伴侣。");
   // One shared launcher path cannot distinguish installations that differ by arguments.
   unsigned shared = 0;
   const auto path = CanonicalProgramPath(target.executable);
@@ -217,17 +218,6 @@ void GameSessions::Bind(const GameProcess& target, const std::string& id) {
   if (shared > 1) throw std::runtime_error("多个条目共用此程序，无法确定具体安装。请切回实际游戏窗口再关联。");
   library_->BindProcess(id, target.executable);
 }
-GameEntry GameSessions::AddCurrent(const GameProcess& target, const std::string& name) {
-  if (stopped_ || !IsCurrent(target)) throw std::runtime_error("原游戏窗口或进程已变化，请切回游戏重新唤出。");
-  if (PlatformClient(target.executable)) throw std::runtime_error("当前窗口属于平台客户端，请切回实际游戏窗口再添加。");
-  const auto matches = Match(target, false);
-  if (matches.size() > 1) throw std::runtime_error("此程序对应多个安装，请切回实际游戏窗口再关联。");
-  if (matches.size() == 1) { Bind(target, matches[0]); return library_->Find(matches[0]); }
-  const auto candidate = library_->PrepareManual(target.executable);
-  library_->Import({candidate.id}, name, target.executable);
-  return library_->Find(candidate.id);
-}
-
 std::optional<GameProcess> GameSessions::TargetFor(const std::string& id) {
   std::lock_guard lock(state_mutex_);
   std::optional<GameProcess> result;

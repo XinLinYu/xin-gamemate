@@ -49,6 +49,7 @@ export interface SessionStatus {
   currentId: string;
   error: string;
   canCorrect: boolean;
+  associationToken?: string;
 }
 
 export interface AssociationCandidate {
@@ -75,14 +76,14 @@ export interface ShortcutPreferences {
 
 type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
-  'window.opacity' |
+  'window.opacity' | 'window.layout' |
   'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
   'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set' |
   'browser.open' | 'browser.bounds' | 'browser.action' | 'browser.status' | 'overlay.status' | 'overlay.mode' |
   'data.read' | 'data.write' | 'credentials.status' | 'credentials.save' | 'credentials.remove' |
   'records.list' | 'records.save' | 'records.remove' |
   'session.status' | 'session.current' | 'session.page' | 'session.correct' |
-  'session.candidate' | 'session.bind' | 'session.addCurrent' | 'session.cancel';
+  'session.candidate' | 'session.bind' | 'session.cancel';
 
 export interface OverlayStatus extends ShortcutPreferences {
   phase: 'idle' | 'attaching' | 'attached' | 'failed';

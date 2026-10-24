@@ -1,5 +1,7 @@
 #include "web_client.h"
 
+#include <cmath>
+
 #include "include/cef_parser.h"
 #include "include/cef_permission_handler.h"
 #include "include/wrapper/cef_helpers.h"
@@ -71,6 +73,7 @@ class WebClient final : public CefClient, public CefRenderHandler, public CefLif
   bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString&, uint32_t, CefRefPtr<CefPermissionPromptCallback> callback) override { callback->Continue(CEF_PERMISSION_RESULT_DENY); return true; }
   void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override { model->Clear(); }
   void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading, bool, bool) override { state_->loading = loading; if (loading) state_->error.clear(); }
+  void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) override { if (frame->IsMain()) browser->GetHost()->SetZoomLevel(std::log(0.9) / std::log(1.2)); }
   void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode code, const CefString&, const CefString&) override { if (frame->IsMain() && code != ERR_ABORTED) { state_->loading = false; state_->error = "网页加载失败（" + std::to_string(code) + "），请检查网络或重试。"; } }
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus, int, const CefString&) override { state_->loading = false; state_->error = "网页进程已结束，请重新加载网页。"; }
  private:

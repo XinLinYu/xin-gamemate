@@ -348,14 +348,12 @@ function LibraryApp() {
   </div>;
 }
 
-function Association({ token }: { token: string }) {
+function Association({ token, onComplete }: { token: string; onComplete?: () => void }) {
   const modal = useRef<ModalHandle>(null);
   const [candidate, setCandidate] = useState<AssociationCandidate | null>(null);
   const [games, setGames] = useState<GameEntry[]>([]);
-  const [mode, setMode] = useState<'existing' | 'add'>('existing');
   const [selected, setSelected] = useState('');
   const [selectedEntry, setSelectedEntry] = useState<GameDetails | null>(null);
-  const [name, setName] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -366,46 +364,44 @@ function Association({ token }: { token: string }) {
     setCandidate(null); setConfirmed(false); setBusy(false); setError('');
     void Promise.all([callHost('app.info'), callHost<AssociationCandidate>('session.candidate', { token }), callHost<GameEntry[]>('library.list')]).then(([, target, entries]) => {
       if (!current) return;
-      setCandidate(target); setGames(entries); setName(target.name);
+      setCandidate(target); setGames(entries);
       setSelected(target.suggestions.length === 1 ? target.suggestions[0] : '');
-      setMode(target.suggestions.length || entries.length ? 'existing' : 'add');
     }).catch(reason => { if (current) setError(errorText(reason)); });
     return () => { current = false; };
   }, [token, attempt]);
   useEffect(() => {
     let current = true; setSelectedEntry(null);
-    if (mode === 'existing' && selected) void callHost<GameDetails>('library.get', { id: selected }).then(value => { if (current) setSelectedEntry(value); }).catch(reason => { if (current) setError(errorText(reason)); });
+    if (selected) void callHost<GameDetails>('library.get', { id: selected }).then(value => { if (current) setSelectedEntry(value); }).catch(reason => { if (current) setError(errorText(reason)); });
     return () => { current = false; };
-  }, [selected, mode]);
+  }, [selected]);
   async function cancel() {
     setBusy(true);
-    try { await callHost('session.cancel', { token }); }
+    try { await callHost('session.cancel', { token }); onComplete?.(); }
     catch (reason) { setError(errorText(reason)); setDialogVersion(value => value + 1); }
     finally { setBusy(false); }
   }
   async function save() {
     if (!candidate || !confirmed || busy) return;
     setBusy(true); setError('');
-    try { await callHost(mode === 'existing' ? 'session.bind' : 'session.addCurrent', mode === 'existing' ? { token, id: selected } : { token, name: name.trim() }); }
+    try { await callHost('session.bind', { token, id: selected }); onComplete?.(); }
     catch (reason) { setError(errorText(reason)); }
     finally { setBusy(false); }
   }
-  return <main className="association-shell"><Modal ref={modal} key={dialogVersion} title="关联当前游戏" className="association-modal" busy={busy} onClose={() => { void cancel(); }}>
+  return <div className="association-shell" data-token={token}><Modal ref={modal} key={dialogVersion} title="纠正游戏识别" className="association-modal" busy={busy} onClose={() => { void cancel(); }}>
     {error && <Toast key={error.id} tone="error" message={error.message} onDismiss={() => setError('')} />}
     <div className="association-body">
     {!candidate ? <div className="dialog-empty">{error ? <button className="secondary-button" onClick={() => setAttempt(value => value + 1)}>重新读取当前窗口</button> : <><LoaderCircle size={22} className="spin" /><span role="status">正在读取当前窗口</span></>}</div> : <>
-      <p className="association-intro">核对当前程序后，关联已有游戏或确认添加当前游戏。</p>
+      <p className="association-intro">核对当前程序，将它匹配到正确的已导入游戏条目。</p>
       <dl className="game-details-facts"><div><dt>当前程序</dt><dd>{candidate.name}</dd></div><div><dt>程序位置</dt><dd className="launch-entry">{candidate.executable}</dd></div></dl>
       {candidate.platformClient ? <p className="dialog-error association-warning"><CircleAlert size={17} />当前是平台客户端，请返回实际游戏窗口重新唤出。</p> : <>
         {candidate.launcher && <p className="association-warning">当前窗口可能属于启动器。请确认选择的是实际游戏程序。</p>}
-        <div className="association-modes" role="group" aria-label="关联方式"><button className={mode === 'existing' ? 'selected' : ''} aria-pressed={mode === 'existing'} disabled={busy || !games.length} onClick={() => { setMode('existing'); setConfirmed(false); }}>关联已有条目</button><button className={mode === 'add' ? 'selected' : ''} aria-pressed={mode === 'add'} disabled={busy} onClick={() => { setMode('add'); setConfirmed(false); }}>添加当前游戏</button></div>
-        {mode === 'existing' ? <div className="association-choice"><label htmlFor="association-game">游戏条目</label><select id="association-game" value={selected} disabled={busy} onChange={event => { setSelected(event.target.value); setConfirmed(false); }}><option value="" disabled>请选择游戏</option>{games.map(game => <option key={game.id} value={game.id}>{game.name} · {sourceName(game.source)}</option>)}</select>{selected && <p className="association-entry">{selectedEntry ? selectedEntry.launchEntry : '正在读取条目启动入口'}</p>}</div> : <div className="manual-form association-choice"><label htmlFor="association-name">游戏名称</label><input id="association-name" value={name} maxLength={120} disabled={busy} onChange={event => setName(event.target.value)} /><p>确认后以当前程序建立条目，已有同一安装会沿用原资料。</p></div>}
+        <div className="association-choice"><label htmlFor="association-game">游戏条目</label><select id="association-game" value={selected} disabled={busy || !games.length} onChange={event => { setSelected(event.target.value); setConfirmed(false); }}><option value="" disabled>请选择游戏</option>{games.map(game => <option key={game.id} value={game.id}>{game.name} · {sourceName(game.source)}</option>)}</select>{selected && <p className="association-entry">{selectedEntry ? selectedEntry.launchEntry : '正在读取条目启动入口'}</p>}</div>
         <label className="association-confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event => setConfirmed(event.target.checked)} />确认当前窗口是实际游戏，而非平台或启动器</label>
       </>}
     </>}
     </div>
-    <div className="modal-footer"><button className="secondary-button" disabled={busy} onClick={() => modal.current?.close()}>取消</button><button className="primary-button" disabled={!candidate || candidate.platformClient || !confirmed || busy || (mode === 'existing' ? !selectedEntry : !name.trim())} onClick={() => { void save(); }}>{busy ? <LoaderCircle size={17} className="spin" /> : <Link2 size={17} />}{mode === 'existing' ? '确认关联' : '确认添加'}</button></div>
-  </Modal></main>;
+    <div className="modal-footer"><button className="secondary-button" disabled={busy} onClick={() => modal.current?.close()}>取消</button><button className="primary-button" disabled={!candidate || candidate.platformClient || !confirmed || busy || !selectedEntry} onClick={() => { void save(); }}>{busy ? <LoaderCircle size={17} className="spin" /> : <Link2 size={17} />}确认纠正</button></div>
+  </Modal></div>;
 }
 
 function CompanionOpacity({ gameId, value, disabled, onError }: { gameId: string; value: number; disabled: boolean; onError: (message: string) => void }) {
@@ -449,6 +445,14 @@ function Companion({ gameId }: { gameId: string }) {
   const [collapsed, setCollapsed] = useState(false);
   const [error, setError] = useFeedback();
   const [failed, setFailed] = useState(false);
+  const minimize = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const button = minimize.current;
+    if (!button || collapsed) return;
+    const report = () => { const rect = button.getBoundingClientRect(); void callHost('window.layout', { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }).catch(reason => setError(errorText(reason))); };
+    report(); const observer = new ResizeObserver(report); observer.observe(document.documentElement);
+    return () => observer.disconnect();
+  }, [collapsed, game, setError]);
   useEffect(() => {
     setGame(null); setPage('records'); setError(''); setFailed(false); let current = true;
     if (!gameId) { void callHost('app.info').catch(reason => setError(errorText(reason))); return; }
@@ -468,11 +472,13 @@ function Companion({ gameId }: { gameId: string }) {
     const restore = (event: Event) => setPage((event as CustomEvent<{ page: 'records' | 'search' | 'ai' }>).detail.page);
     const modeChanged = (event: Event) => setOverlay(previous => previous ? { ...previous, interactive: (event as CustomEvent<{ interactive: boolean }>).detail.interactive } : previous);
     const windowError = () => setError('窗口操作未能完成，请重试。');
+    const association = (event: Event) => { const token = (event as CustomEvent<{ token: string }>).detail.token; setSession(previous => ({ entries: [], currentId: '', error: '', canCorrect: false, ...previous, associationToken: token })); };
     window.addEventListener('gamemate-companion-state', update);
     window.addEventListener('gamemate-session-page', restore);
     window.addEventListener('gamemate-mode-state', modeChanged);
     window.addEventListener('gamemate-window-error', windowError);
-    return () => { window.removeEventListener('gamemate-companion-state', update); window.removeEventListener('gamemate-session-page', restore); window.removeEventListener('gamemate-mode-state', modeChanged); window.removeEventListener('gamemate-window-error', windowError); };
+    window.addEventListener('gamemate-association', association);
+    return () => { window.removeEventListener('gamemate-companion-state', update); window.removeEventListener('gamemate-session-page', restore); window.removeEventListener('gamemate-mode-state', modeChanged); window.removeEventListener('gamemate-window-error', windowError); window.removeEventListener('gamemate-association', association); };
   }, []);
   function changePage(next: 'records' | 'search' | 'ai') {
     setPage(next);
@@ -482,20 +488,23 @@ function Companion({ gameId }: { gameId: string }) {
   const toggleShortcut = overlay?.toggleShortcut ?? 'Ctrl+Alt+Space', modeShortcut = overlay?.modeShortcut ?? 'Ctrl+Alt+M';
   const toggleHint = toggleShortcut + (overlay?.toggleAvailable ? '' : '（不可用）'), modeHint = modeShortcut + (overlay?.modeAvailable ? '' : '（不可用）');
   return <>
+    <div className="companion-backdrop" aria-hidden="true" />
     <main className={'companion-shell' + (collapsed ? ' is-collapsed' : '') + (companionMode ? ' is-passive' : '')} aria-label={game ? game.name + '的游戏伴侣' : '游戏伴侣'} aria-hidden={collapsed || undefined} inert={collapsed}>
       <header className="companion-header">
-        {game && <nav className="companion-nav" aria-label="伴侣导航"><button aria-current={page === 'records' ? 'page' : undefined} onClick={() => changePage('records')}>记录</button><button aria-current={page === 'search' ? 'page' : undefined} onClick={() => changePage('search')}>搜索</button><button aria-current={page === 'ai' ? 'page' : undefined} onClick={() => changePage('ai')}>AI</button><button className="icon-button association-entry-button" aria-label="关联当前游戏" title={session?.canCorrect ? '关联当前游戏' : '切回实际游戏并按 ' + toggleShortcut + ' 唤出后关联'} disabled={!session?.canCorrect} onClick={() => { void callHost('session.correct').catch(reason => setError(errorText(reason))); }}><Link2 size={17} /></button></nav>}
+        {game && <nav className="companion-nav" aria-label="伴侣导航"><button aria-current={page === 'records' ? 'page' : undefined} onClick={() => changePage('records')}>记录</button><button aria-current={page === 'search' ? 'page' : undefined} onClick={() => changePage('search')}>搜索</button><button aria-current={page === 'ai' ? 'page' : undefined} onClick={() => changePage('ai')}>AI</button><button className="icon-button association-entry-button" aria-label="纠正游戏识别" title={session?.canCorrect ? '纠正游戏识别' : '切回实际游戏并按 ' + toggleShortcut + ' 唤出后纠正'} disabled={!session?.canCorrect} onClick={() => { void callHost<{ token: string }>('session.correct').then(value => setSession(previous => previous ? { ...previous, associationToken: value.token } : previous)).catch(reason => setError(errorText(reason))); }}><Link2 size={17} /></button></nav>}
         {game && <button className="icon-button companion-mode" aria-label="伴侣模式" aria-pressed={companionMode} title={!overlay?.modeAvailable ? '模式快捷键不可用，请先在设置中修改' : companionMode ? '返回操作模式（' + modeShortcut + '）' : '进入陪伴模式（' + modeShortcut + '）'} disabled={!overlay?.modeAvailable} onClick={() => { void callHost('overlay.mode', { interactive: companionMode }).catch(reason => setError(errorText(reason))); }}>{companionMode ? <MousePointer2Off size={17} /> : <MousePointer2 size={17} />}</button>}
-        <button className="icon-button" aria-label="最小化为悬浮图标" title="最小化为悬浮图标" onClick={() => { void callHost('window.minimize').catch(reason => setError(errorText(reason))); }}><Minus size={18} /></button>
+        <button ref={minimize} className="icon-button" aria-label="最小化为悬浮图标" title="最小化为悬浮图标" onClick={() => { void callHost('window.minimize').catch(reason => setError(errorText(reason))); }}><Minus size={18} /></button>
       </header>
       {error && <Toast key={error.id} tone="error" message={error.message} onDismiss={() => setError('')} />}
       {!game ? failed ? <div className="dialog-empty"><p>伴侣暂时无法加载</p><button className="secondary-button" onClick={() => location.reload()}>重新加载</button></div> : <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" />正在打开伴侣</div> : <>
         <div className="companion-records-content" hidden={page !== 'records'}><GameRecords key={game.id} gameId={game.id} passive={companionMode} /></div>
-        {page === 'search' ? <CompanionBrowser key={game.id} gameName={game.name} /> : page === 'ai' ? <section className="companion-records companion-ai" aria-label="AI 问答"><h2>AI</h2><div><h3>AI 问答暂不可用</h3><p>模型可用后，可在这里提问并查看对话。</p></div></section> : null}
+        <CompanionBrowser key={game.id} gameName={game.name} active={page === 'search'} />
+        {page === 'ai' && <section className="companion-records companion-ai" aria-label="AI 问答"><h2>AI</h2><div><h3>AI 问答暂不可用</h3><p>模型可用后，可在这里提问并查看对话。</p></div></section>}
         <footer className="companion-shortcuts"><CompanionOpacity key={gameId} gameId={gameId} value={overlay?.opacity ?? 100} disabled={companionMode || !overlay} onError={setError} /><small>{companionMode ? modeHint + ' 返回操作模式' : toggleHint + ' 唤出／收起 · ' + modeHint + ' 切换模式'}</small></footer>
       </>}
     </main>
     {collapsed && <button className="floating-entry" aria-label="展开游戏伴侣" title={'展开伴侣（' + toggleShortcut + '）'} onClick={() => { void callHost('window.show').catch(reason => setError(errorText(reason))); }}><Gamepad2 size={23} strokeWidth={1.7} /></button>}
+    {session?.associationToken && <Association key={session.associationToken} token={session.associationToken} onComplete={() => setSession(previous => previous ? { ...previous, associationToken: '' } : previous)} />}
   </>;
 }
 
@@ -504,6 +513,8 @@ export function App() {
   useEffect(() => { const update = () => setHash(location.hash); window.addEventListener('hashchange', update); return () => window.removeEventListener('hashchange', update); }, []);
   const companion = /^#companion\/([a-f0-9-]{36})$/i.exec(hash);
   const association = /^#association\/([a-f0-9-]{36})$/i.exec(hash);
+  const companionDocument = !!(companion || association || hash === '#entry');
+  useLayoutEffect(() => { document.documentElement.classList.toggle('companion-document', companionDocument); }, [companionDocument]);
   if (association) return <Association key={association[1]} token={association[1]} />;
   return companion || hash === '#entry' ? <Companion gameId={companion?.[1] ?? ''} /> : <LibraryApp />;
 }

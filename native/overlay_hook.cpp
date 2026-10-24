@@ -38,9 +38,13 @@ UINT ime_message = 0;
 SRWLOCK cursor_lock = SRWLOCK_INIT;
 RECT game_clip{};
 bool has_game_clip = false;
+bool cursor_borrowed = false;
 std::mutex graphics_mutex;
 Renderer renderer;
 std::atomic<bool> held_keys[256]{};
+std::atomic<bool> companion_keys[256]{};
+std::atomic<bool> keyboard_owned{false};
+std::atomic<unsigned> companion_buttons{0}, suppressed_buttons{0};
 std::atomic<bool> floating_pressed{false}, floating_suppressed{false}, floating_raw_up{false};
 POINT floating_start{}, floating_origin{};
 bool floating_dragged = false;
@@ -69,8 +73,23 @@ LONG initialization_error = 0;
 std::vector<void*> hook_targets;
 struct Callback { Callback() { ++callbacks; } ~Callback() { --callbacks; } };
 void Fail(HRESULT error) { if (auto* shared = shared_state.load()) { InterlockedExchange(&shared->render_error, error); InterlockedExchange(&shared->visible, 0); } }
-bool Interacting(Shared* shared) {
+bool Expanded(Shared* shared) {
   return shared && Read(shared->alive) && Read(shared->visible) && !Read(shared->collapsed) && Read(shared->interactive) && Read(shared->presents) > 0 && !Read(shared->render_error) && GetForegroundWindow() == target_window;
+}
+bool Interacting(Shared* shared) { return Expanded(shared) && keyboard_owned.load(); }
+bool InsideCompanion(Shared* shared, POINT point) {
+  return shared && point.x >= shared->left && point.y >= shared->top && point.x < shared->left + shared->width && point.y < shared->top + shared->height;
+}
+unsigned MouseButton(int key) {
+  return key == VK_LBUTTON ? 1 : key == VK_RBUTTON ? 2 : key == VK_MBUTTON ? 4 : key == VK_XBUTTON1 ? 8 : key == VK_XBUTTON2 ? 16 : 0;
+}
+bool GameMouseHeld() { return held_keys[VK_LBUTTON] || held_keys[VK_RBUTTON] || held_keys[VK_MBUTTON] || held_keys[VK_XBUTTON1] || held_keys[VK_XBUTTON2]; }
+bool OwnMouse(Shared* shared) {
+  if (!Expanded(shared)) return false;
+  if (companion_buttons.load()) return true;
+  if (GameMouseHeld()) return false;
+  POINT point{}; GetCursorPos(&point); ScreenToClient(target_window, &point);
+  return InsideCompanion(shared, point);
 }
 bool Floating(Shared* shared) {
   return shared && Read(shared->alive) && Read(shared->visible) && Read(shared->collapsed) && Read(shared->presents) > 0 && !Read(shared->render_error) && GetForegroundWindow() == target_window;
@@ -84,6 +103,12 @@ bool SuppressFloatingLeft() {
   if (!Floating(shared)) return false;
   POINT point{}; GetCursorPos(&point); ScreenToClient(target_window, &point);
   return floating_suppressed.load() || (!held_keys[VK_LBUTTON] && InsideEntry(shared, point));
+}
+bool SuppressKey(int key) {
+  if (key < 0 || key >= 256) return false;
+  auto* shared = shared_state.load();
+  if (MouseButton(key)) return OwnMouse(shared) || (key == VK_LBUTTON && SuppressFloatingLeft());
+  return Interacting(shared);
 }
 uint32_t Modifiers() {
   uint32_t flags = 0;
@@ -108,15 +133,24 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         CallWindowProcW(original_window_proc, window, key == VK_MENU ? WM_SYSKEYUP : WM_KEYUP, key, (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | 0xc0000001);
       }
       for (const auto [key, up] : {std::pair{VK_LBUTTON, WM_LBUTTONUP}, {VK_RBUTTON, WM_RBUTTONUP}, {VK_MBUTTON, WM_MBUTTONUP}}) if (held_keys[key] || (original_async_key && (original_async_key(key) & 0x8000))) { held_keys[key] = false; CallWindowProcW(original_window_proc, window, up, 0, 0); }
-      AcquireSRWLockExclusive(&cursor_lock); has_game_clip = GetClipCursor(&game_clip) != FALSE; ReleaseSRWLockExclusive(&cursor_lock);
-      original_clip_cursor(nullptr);
       return 1;
     }
     if (wparam == 3) {
-      if (GetForegroundWindow() == target_window) { AcquireSRWLockShared(&cursor_lock); original_clip_cursor(has_game_clip ? &game_clip : nullptr); ReleaseSRWLockShared(&cursor_lock); }
+      if (interaction_captured) EndInteractionCapture(true);
+      AcquireSRWLockExclusive(&cursor_lock);
+      if (cursor_borrowed && GetForegroundWindow() == target_window) original_clip_cursor(has_game_clip ? &game_clip : nullptr);
+      cursor_borrowed = false; ReleaseSRWLockExclusive(&cursor_lock);
       return 1;
     }
+    if (wparam == 5) {
+      AcquireSRWLockExclusive(&cursor_lock);
+      if (!cursor_borrowed) { has_game_clip = GetClipCursor(&game_clip) != FALSE; cursor_borrowed = true; }
+      ReleaseSRWLockExclusive(&cursor_lock);
+      original_clip_cursor(nullptr); return 1;
+    }
     if (wparam == 1) {
+      keyboard_owned = false; companion_buttons = 0; suppressed_buttons = 0;
+      for (auto& key : companion_keys) key = false;
       floating_pressed = false; floating_suppressed = false; floating_raw_up = false;
       for (int key = 1; key < 256; ++key) held_keys[key] = original_async_key && (original_async_key(key) & 0x8000);
       if (!overlay_ime) { overlay_ime = ImmCreateContext(); if (overlay_ime) game_ime = ImmAssociateContext(window, overlay_ime); }
@@ -129,12 +163,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   }
   auto* shared = shared_state.load();
   if (interaction_captured && (message == WM_KILLFOCUS || message == WM_CANCELMODE || message == WM_CAPTURECHANGED)) {
+    companion_buttons = 0;
     EndInteractionCapture(false);
     if (shared) { Input input; input.message = kCaptureLost; Push(*shared, input); }
   }
   if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && floating_pressed)) {
     floating_pressed = false; floating_suppressed = false; floating_raw_up = false; EndFloatingCapture(false);
   }
+  if (message == WM_KILLFOCUS || message == WM_CANCELMODE) { keyboard_owned = false; companion_buttons = 0; }
   if (Floating(shared)) {
     const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     if (message == WM_SETCURSOR && SuppressFloatingLeft()) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
@@ -170,11 +206,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     }
     if (floating_suppressed && message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) wparam &= ~static_cast<WPARAM>(MK_LBUTTON);
   }
-  if (shared && Interacting(shared)) {
-    if (message == WM_SETCURSOR) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
-    if (message == WM_INPUT) return DefWindowProcW(window, message, wparam, lparam);
+  if (Expanded(shared)) {
+    if (message == WM_SETCURSOR && (Interacting(shared) || OwnMouse(shared))) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
     Input input; input.message = message; input.wparam = wparam; input.lparam = lparam; input.modifiers = Modifiers();
-    if (message == WM_IME_COMPOSITION) {
+    if (message == WM_IME_COMPOSITION && Interacting(shared)) {
       const HIMC context = ImmGetContext(window);
       if (context) {
         for (const auto [flag, type] : {std::pair{GCS_RESULTSTR, kImeCommit}, std::pair{GCS_COMPSTR, kImeUpdate}}) if (lparam & flag) {
@@ -189,11 +224,39 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       }
       return 0;
     }
-    if (message == WM_IME_ENDCOMPOSITION) { input.message = kImeCancel; Push(*shared, input); }
-    if (message >= WM_KEYFIRST && message <= WM_KEYLAST) { Push(*shared, input); return 0; }
+    if (message == WM_IME_ENDCOMPOSITION && Interacting(shared)) { input.message = kImeCancel; Push(*shared, input); }
+    if (message >= WM_KEYFIRST && message <= WM_KEYLAST) {
+      const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
+      const bool system_switch = wparam == VK_TAB && (Modifiers() & (1u << 3));
+      const bool owned = !system_switch && (up && wparam < 256 ? companion_keys[wparam].load() : Interacting(shared));
+      if (!up && wparam < 256 && message != WM_CHAR && message != WM_SYSCHAR) companion_keys[wparam] = owned;
+      if (owned) {
+        Push(*shared, input); return 0;
+      }
+    }
     if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) {
-      if (message == WM_LBUTTONDOWN && !interaction_captured) {
-        interaction_previous_capture = GetCapture(); interaction_captured = true; SetCapture(window);
+      POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) ScreenToClient(window, &point);
+      const int key = message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP ? VK_LBUTTON :
+          message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK || message == WM_RBUTTONUP ? VK_RBUTTON :
+          message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK || message == WM_MBUTTONUP ? VK_MBUTTON :
+          message == WM_XBUTTONDOWN || message == WM_XBUTTONDBLCLK || message == WM_XBUTTONUP ? (GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2) : 0;
+      const bool up = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP || message == WM_XBUTTONUP;
+      const unsigned button = MouseButton(key);
+      bool owned = companion_buttons.load() || (!GameMouseHeld() && InsideCompanion(shared, point));
+      if (button) {
+        if (up) owned = (suppressed_buttons.load() & button) != 0;
+        else {
+          if (owned) { companion_buttons.fetch_or(button); suppressed_buttons.fetch_or(button); }
+          else suppressed_buttons.fetch_and(~button);
+          keyboard_owned = owned;
+          if (!owned) { Input cancel; cancel.message = kCaptureLost; Push(*shared, cancel); }
+        }
+      }
+      if (owned && button && !up && !interaction_captured) { interaction_previous_capture = GetCapture(); interaction_captured = true; SetCapture(window); }
+      if (!owned) {
+        if (key) held_keys[key] = !up;
+        return CallWindowProcW(original_window_proc, window, message, wparam, lparam);
       }
       input.modifiers &= ~((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
       if (wparam & MK_SHIFT) input.modifiers |= 1u << 1;
@@ -201,11 +264,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       if (wparam & MK_LBUTTON) input.modifiers |= 1u << 4;
       if (wparam & MK_MBUTTON) input.modifiers |= 1u << 5;
       if (wparam & MK_RBUTTON) input.modifiers |= 1u << 6;
-      POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-      if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) ScreenToClient(window, &point);
       input.x = point.x - shared->left; input.y = point.y - shared->top;
       Push(*shared, input);
-      if (message == WM_LBUTTONUP && interaction_captured) EndInteractionCapture(true);
+      if (up) { companion_buttons.fetch_and(~button); if (!companion_buttons.load() && interaction_captured) EndInteractionCapture(true); }
       return 0;
     }
   }
@@ -227,19 +288,44 @@ LRESULT CALLBACK InstallOnWindow(int code, WPARAM wparam, LPARAM lparam) {
   }
   return CallNextHookEx(nullptr, code, wparam, lparam);
 }
-SHORT WINAPI AsyncKey(int key) { Callback active; return Interacting(shared_state.load()) || (key == VK_LBUTTON && SuppressFloatingLeft()) ? 0 : original_async_key(key); }
-SHORT WINAPI KeyState(int key) { Callback active; return Interacting(shared_state.load()) || (key == VK_LBUTTON && SuppressFloatingLeft()) ? 0 : original_key_state(key); }
-BOOL WINAPI KeyboardState(PBYTE keys) { Callback active; const BOOL result = original_keyboard_state(keys); if (result && keys) { if (Interacting(shared_state.load())) std::memset(keys, 0, 256); else if (SuppressFloatingLeft()) keys[VK_LBUTTON] = 0; } return result; }
-BOOL WINAPI CursorPos(int x, int y) { Callback active; return Interacting(shared_state.load()) ? TRUE : original_cursor_pos(x, y); }
+SHORT WINAPI AsyncKey(int key) { Callback active; return SuppressKey(key) ? 0 : original_async_key(key); }
+SHORT WINAPI KeyState(int key) { Callback active; return SuppressKey(key) ? 0 : original_key_state(key); }
+BOOL WINAPI KeyboardState(PBYTE keys) {
+  Callback active; const BOOL result = original_keyboard_state(keys);
+  if (result && keys) {
+    const bool keyboard = Interacting(shared_state.load()), mouse = OwnMouse(shared_state.load()), floating = SuppressFloatingLeft();
+    for (int key = 1; key < 256; ++key) if (MouseButton(key) ? mouse || (key == VK_LBUTTON && floating) : keyboard) keys[key] = 0;
+  }
+  return result;
+}
+BOOL WINAPI CursorPos(int x, int y) { Callback active; return Interacting(shared_state.load()) || OwnMouse(shared_state.load()) ? TRUE : original_cursor_pos(x, y); }
 BOOL WINAPI Clip(const RECT* rect) {
   Callback active;
-  if (!Interacting(shared_state.load())) return original_clip_cursor(rect);
-  AcquireSRWLockExclusive(&cursor_lock); has_game_clip = rect != nullptr; if (rect) game_clip = *rect; ReleaseSRWLockExclusive(&cursor_lock);
+  if (!Interacting(shared_state.load()) && !OwnMouse(shared_state.load())) {
+    const BOOL result = original_clip_cursor(rect);
+    if (result) { AcquireSRWLockExclusive(&cursor_lock); if (cursor_borrowed) { has_game_clip = rect != nullptr; if (rect) game_clip = *rect; } ReleaseSRWLockExclusive(&cursor_lock); }
+    return result;
+  }
+  AcquireSRWLockExclusive(&cursor_lock); has_game_clip = rect != nullptr; if (rect) game_clip = *rect; cursor_borrowed = true; ReleaseSRWLockExclusive(&cursor_lock);
   return original_clip_cursor(nullptr);
 }
-HCURSOR WINAPI SetCursorHook(HCURSOR cursor) { Callback active; return original_set_cursor(Interacting(shared_state.load()) ? LoadCursorW(nullptr, IDC_ARROW) : cursor); }
+HCURSOR WINAPI SetCursorHook(HCURSOR cursor) { Callback active; return original_set_cursor(Interacting(shared_state.load()) || OwnMouse(shared_state.load()) ? LoadCursorW(nullptr, IDC_ARROW) : cursor); }
 void ClearRawInput(RAWINPUT* input, UINT size) {
-  if (!Interacting(shared_state.load())) {
+  if (input->header.dwType == RIM_TYPEKEYBOARD && size >= offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD)) {
+    const bool keyboard = Interacting(shared_state.load());
+    const auto key = input->data.keyboard.VKey;
+    const bool released = (input->data.keyboard.Flags & RI_KEY_BREAK) != 0;
+    if (!released && key < 256) companion_keys[key] = keyboard;
+    if (keyboard || (released && key < 256 && companion_keys[key])) { input->data.keyboard = {}; input->data.keyboard.VKey = 255; }
+    return;
+  }
+  if (input->header.dwType == RIM_TYPEMOUSE && size >= offsetof(RAWINPUT, data) + sizeof(RAWMOUSE) && Expanded(shared_state.load())) {
+    auto& flags = input->data.mouse.usButtonFlags;
+    for (const auto [button, up] : {std::pair{1u, RI_MOUSE_LEFT_BUTTON_UP}, {2u, RI_MOUSE_RIGHT_BUTTON_UP}, {4u, RI_MOUSE_MIDDLE_BUTTON_UP}, {8u, RI_MOUSE_BUTTON_4_UP}, {16u, RI_MOUSE_BUTTON_5_UP}}) {
+      if ((flags & up) && (suppressed_buttons.load() & button)) flags &= ~up;
+    }
+  }
+  if (!OwnMouse(shared_state.load())) {
     if (Floating(shared_state.load()) && input->header.dwType == RIM_TYPEMOUSE && size >= offsetof(RAWINPUT, data) + sizeof(RAWMOUSE)) {
       auto& flags = input->data.mouse.usButtonFlags;
       if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) floating_raw_up = false;
@@ -249,7 +335,6 @@ void ClearRawInput(RAWINPUT* input, UINT size) {
     return;
   }
   if (input->header.dwType == RIM_TYPEMOUSE && size >= offsetof(RAWINPUT, data) + sizeof(RAWMOUSE)) input->data.mouse = {};
-  else if (input->header.dwType == RIM_TYPEKEYBOARD && size >= offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD)) { input->data.keyboard = {}; input->data.keyboard.VKey = 255; }
 }
 UINT WINAPI RawInput(HRAWINPUT handle, UINT command, LPVOID data, PUINT size, UINT header_size) {
   Callback active;
@@ -265,7 +350,7 @@ UINT WINAPI RawBuffer(PRAWINPUT data, PUINT size, UINT header_size) {
   Callback active; const UINT capacity = size ? *size : 0;
   const auto result = original_raw_buffer(data, size, header_size);
   auto* shared = shared_state.load();
-  if (data && result != UINT_MAX && (Interacting(shared) || Floating(shared))) {
+  if (data && result != UINT_MAX && (Expanded(shared) || Floating(shared))) {
     auto* input = data; const auto* end = reinterpret_cast<unsigned char*>(data) + capacity;
     for (UINT index = 0; index < result && reinterpret_cast<unsigned char*>(input) + sizeof(RAWINPUTHEADER) <= end; ++index) {
       const UINT bytes = input->header.dwSize;
@@ -400,17 +485,25 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   }
   InterlockedExchange(&shared->error, ok ? 0 : initialization_error ? initialization_error : ERROR_NOT_SUPPORTED);
   InterlockedExchange(&shared->ready, ok ? 1 : -1);
-  bool previous_interaction = false;
+  bool previous_interaction = false, previous_cursor = false, previous_expanded = false;
   while (ok && Read(shared->alive) && IsWindow(target_window) && WaitForSingleObject(host, 0) == WAIT_TIMEOUT) {
+    const bool expanded = Expanded(shared);
+    if (expanded && !previous_expanded) keyboard_owned = true;
+    if (!expanded) { keyboard_owned = false; companion_buttons = 0; }
+    previous_expanded = expanded;
     const bool interactive = Interacting(shared);
     if (interactive != previous_interaction) {
       if (interactive) {
         DWORD_PTR released = 0; SendMessageTimeoutW(target_window, ime_message, 2, 0, SMTO_ABORTIFHUNG, 1000, &released);
       } else {
-        DWORD_PTR restored = 0; SendMessageTimeoutW(target_window, ime_message, 3, 0, SMTO_ABORTIFHUNG, 1000, &restored);
         Input input; input.message = kCaptureLost; Push(*shared, input);
       }
       previous_interaction = interactive;
+    }
+    const bool cursor = interactive || OwnMouse(shared);
+    if (cursor != previous_cursor) {
+      DWORD_PTR response = 0; SendMessageTimeoutW(target_window, ime_message, cursor ? 5 : 3, 0, SMTO_ABORTIFHUNG, 1000, &response);
+      previous_cursor = cursor;
     }
     Sleep(10);
   }

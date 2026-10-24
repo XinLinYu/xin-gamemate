@@ -57,6 +57,7 @@ function query(request, persistent = false) {
 const call = method => query(JSON.stringify({ version: 1, method }));
 let currentAction;
 async function click(selector) {
+  await evaluate(`document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({block:'nearest',inline:'nearest'})`);
   const measure = () => evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) throw Error('Missing test control'); const rect = element.getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; })()`);
   let point = await measure();
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
@@ -97,7 +98,7 @@ try {
   check('app brand logo loads through the protected asset handler', await evaluate(`document.querySelector('.brand-icon').decode().then(() => document.querySelector('.brand-icon').naturalWidth === 1254)`));
   check('favicon uses the same approved icon', await evaluate(`(async () => { const icon = new Image(); icon.src = document.querySelector('link[rel="icon"]').href; await icon.decode(); return icon.naturalWidth === 1254 && icon.src === document.querySelector('.brand-icon').src; })()`));
   const info = (await call('app.info')).data;
-  check('versioned bridge returns host information', info.version === '0.5.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
+  check('versioned bridge returns host information', info.version === '0.5.1-alpha' && info.cefVersion.startsWith('152.0.14+'));
   check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,maximized,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));
@@ -105,6 +106,8 @@ try {
   check('brand icon and title use the enlarged bold styling without overlapping the collapse button', await evaluate(`(() => { const icon = document.querySelector('.brand-icon'); const name = document.querySelector('.brand-name'); const button = document.querySelector('.collapse-button'); return icon.width === 32 && parseFloat(getComputedStyle(name).fontSize) === 15 && Number(getComputedStyle(name).fontWeight) >= 700 && name.getBoundingClientRect().right < button.getBoundingClientRect().left; })()`));
   await click('button[aria-label="最大化"]');
   check('maximize control changes the real native window and updates its label', await waitFor(`document.querySelector('button[aria-label="还原窗口"]') !== null`) && (await call('app.info')).data.maximized);
+  check('maximized library adds columns instead of enlarging covers beyond 210 DIP', await evaluate(`(()=>{const cards=[...document.querySelectorAll('.games-grid .game-cover')];return cards.length>0 && cards.every(card=>card.getBoundingClientRect().width<=211) && getComputedStyle(document.querySelector('.games-grid')).gridTemplateColumns.split(' ').length>=4})()`));
+  await writeFile(path.join(output, 'library-maximized.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await click('button[aria-label="还原窗口"]');
   check('restore returns the native window to its normal state', await waitFor(`document.querySelector('button[aria-label="最大化"]') !== null`) && !(await call('app.info')).data.maximized);
   check('source filters align with the left content edge', await evaluate(`(() => { const main = document.querySelector('.main-content'); return Math.abs(document.querySelector('.source-filters').getBoundingClientRect().left - main.getBoundingClientRect().left - parseFloat(getComputedStyle(main).paddingLeft)) < 1; })()`));
@@ -309,6 +312,7 @@ try {
     await press('Escape', 'Escape', 27);
     check('details close after showing the request result', await waitFor(`!document.querySelector('dialog')`));
     const missing = entries.find(entry => entry.name === '失效入口验证');
+    await evaluate(`document.querySelector(${JSON.stringify('button[aria-label=' + JSON.stringify('打开游戏：' + missing.name) + ']')}).scrollIntoView({block:'nearest'})`);
     await evaluate(`window.__feedbackOrigin = { top: document.querySelector('.library-results').getBoundingClientRect().top, scroll: document.querySelector('.main-content').scrollTop };`);
     await click('button[aria-label=' + JSON.stringify('打开游戏：' + missing.name) + ']');
     check('failed game launch reports its actual missing entry', await waitFor(`document.querySelector('[role="alert"]')?.textContent.includes('游戏入口已不存在')`));

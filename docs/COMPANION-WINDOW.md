@@ -2,10 +2,33 @@
 
 2026-10-23：模块 06 已完成开发及本机自查。沿用现有 Win32／CEF 宿主、原生覆盖通道、游戏识别服务及 SQLite 条目资料；实际游戏和多屏人工验收保留独立边界。
 
+## 运行本轮实测修复版
+
+先彻底退出旧宿主；如果游戏进程加载过旧版覆盖组件，请同时重启该游戏，再运行：
+
+```text
+out/build/companion-fixes/app/Release/XinGameMate.exe
+```
+
+游戏先从主界面导入，再回到游戏唤出伴侣。展开时，伴侣内操作只给伴侣，点击窗口外的游戏区域立即归还键鼠；输入文字和跨边界拖动不同时触发游戏动作，鼠标捕获丢失也会释放手势。陪伴模式继续整窗穿透，原生覆盖失败时不激活桌面伴侣作为替代。
+
+顶部“纠正游戏识别”在同一游戏内弹层完成；搜索页不再显示“关联当前游戏”复选框，但仍自动拼接游戏名。后退、前进、刷新位于来源选择左侧，切换到记录或 AI 后再回来保留搜索表单、同一个网页实例、导航历史、阅读位置和媒体进度，返回时视频保持暂停。网页采用独立 90% 缩放，可信界面浮层在网页上方合成，命中检测采用相同层级；外网页面仍没有宿主桥。
+
+收起后的浮标中心与最小化按钮中心对齐，拖动浮标后沿用该锚点，靠边展开时作必要的防越界调整。主界面封面保持约 190–210 DIP，宽屏增加列数，窄屏继续适配。
+
+### 视频仍待更换媒体构建
+
+当前固定 CEF 152 标准包实测不支持 H.264／AAC；公开 B 站样本在播放器初始化时检查 `video/mp4; codecs="avc1.42E01E,mp4a.40.2"` 和 `video/mp4; codecs="avc1.42001E, mp4a.40.2"`，分别返回 `false` 和空字符串，随后显示 HTML5 不支持提示。VP8／VP9／AV1 能力正常，媒体依赖尚未更换，B 站播放不计为通过。
+
+诊断入口为 `tests/probe-media.mjs <debug-port> <output-json>`，只针对隔离测试宿主。结果见 `out/verification/companion-fixes-media-final-02/result.json`。修复需要来源和分发条件可核验的媒体版 CEF；尚未开始大体积源码下载或编译。官方构建选项见 [CEF 专有编解码说明](https://support.google.com/webdesigner/answer/10043691?hl=en)。
+
+下一步优先核验可直接集成的同版本媒体构建。若必须自行构建 Chromium／CEF，需先取得用户对大体积下载、磁盘占用和长时间编译的明确授权；取得媒体构建后，再验证实际 B 站视频播放及现有离屏覆盖链路。其余修复可从上述运行入口先行实测。
+
 ## 已确认的行为
 
 - 两组软件级快捷键默认是 `Ctrl+Alt+Space`（唤出／收起）和 `Ctrl+Alt+M`（操作／陪伴）。主界面设置可修改；只有系统注册及保存成功才显示为生效。冲突时拒绝新组合并保留旧组合，两个动作不能使用同一组合。
 - 每次展开均进入操作模式；首次与后续页面继续由本次游玩管理。收起或隐藏时模式键不展开窗口，唤出键可以恢复隐藏的伴侣。陪伴模式保持内容可见并将输入交还游戏，透明度与点击穿透分别管理。
+- 操作模式按伴侣矩形和当前手势归属分配输入，窗口外仍可操作游戏。键盘、轮询键态与 Raw Input 使用一致归属；文字输入只作用于伴侣，拖动保持起点归属，捕获丢失会取消手势。
 - 伴侣窗口移除 Windows 标题栏，顶部空白可拖动，边缘可缩放；右上角继续只有模式和最小化。底部左侧常驻透明度滑块和百分比，调整即保存；快捷键提示位于右侧并靠右对齐，不再增加设置按钮或弹窗。默认完全不透明，最低保留 30% 可见度。浮标约 44 DIP，可点击展开、拖动及隐藏。
 - 主界面、伴侣、浮标和关联窗在窗口样式上移除系统标题栏，统一处理客户区计算和非客户区激活／重绘，点击浮标也不会出现系统标题栏。原生故障提示和文件选择器在其模态调用期间使用当前线程的局部窗口钩子移除标题栏，不替换原生的选择、校验与取消流程。
 - 悬浮入口和伴侣窗口仅在实际游戏中显示。普通窗口承载与原生覆盖分别保存位置、大小，透明度共用，原有设置保留；切到桌面不展示普通窗口伴侣。窗口与浮标在显示器、工作区、DPI 或游戏画面尺寸变化后保持在可操作区域；不同条目的设置互不混用。
@@ -28,7 +51,7 @@
 
 窗口设置保存在统一条目资料的原生保留键 `window.settings`；通用界面资料接口不能覆盖该键。透明度保存请求携带原条目 ID，切换游戏后拒绝旧请求。桌面位置使用工作区坐标，游戏内位置使用目标客户区坐标，分别记录尺寸及 DPI，收起不会把 44 DIP 写成内容窗口尺寸。DXGI 缓冲区与客户区尺寸不同时，内容、裁切和光标采用同一比例映射，输入仍使用客户区坐标。数据库保存失败时保留当前调整并提示重试；透明度及快捷键在保存失败后恢复原值或原注册。
 
-桌面陪伴模式沿用 Win32 分层窗口，透明度由 `SetLayeredWindowAttributes` 应用，点击穿透使用分层窗口的 `WS_EX_TRANSPARENT` 规则；焦点交接失败时保留操作模式并报错。游戏覆盖沿用原有 DX11／DX12 通道，透明度在像素着色器混合时应用，原有图形状态保存与恢复继续生效。位置、缩放及浮标手势沿用有界输入通道，游戏环境验证范围不因此扩大。
+普通 Win32 分层窗口及既有桌面位置字段继续保留用于资料兼容和显式隔离夹具，正式运行不自动降级为可激活桌面伴侣。游戏覆盖沿用原有 DX11／DX12 通道，透明度在像素着色器混合时应用，原有图形状态保存与恢复继续生效。位置、缩放及浮标手势沿用有界输入通道。
 
 2026-10-23 实施前复核的官方资料：[全局快捷键注册与冲突](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey)、[分层窗口和输入穿透](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features)、[窗口透明度](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setlayeredwindowattributes)、[显示器定位](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-monitorfromrect)、[DPI 变化建议矩形](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged)、[Direct3D 常量缓冲区](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-buffers-constant-how-to)。CEF 拖动区域继续复用固定版本头文件 `include/cef_drag_handler.h` 的 `OnDraggableRegionsChanged` 扩展点。
 
@@ -46,6 +69,18 @@ ctest --test-dir out/build/windows-x64 -C Release --output-on-failure
 三个宿主脚本均使用独立 Profile，检查正常退出、CEF 关闭完成及无残留子进程。可用 `-BuildDirectory` 指向已构建目录，使用 `-OutputDirectory` 指定新的证据目录。
 
 ## 本机验证结果
+
+### 2026-10-24：本轮实测问题修复
+
+修复版完整构建通过。以下检查分别使用隔离资料，复用同一候选版本仍适用的证据：
+
+- 游戏库 123 项：最大化时封面宽度不超过 210 DIP，宽屏增加列数，窄屏和导入流程保持可用。证据：`out/verification/companion-fixes-final-02/host/results/`。
+- 浏览器与原生覆盖链路 57 项，零跳过：区域输入与跨边界手势、识别纠正取消及确认后的游戏前台、搜索草稿和同一网页实例保留、浮标锚点、来源菜单绘制与命中、90% 网页缩放、VP8 播放及缩放后最终画面。证据：`out/verification/companion-fixes-focus-trace-browser/browser/results/`。最终缩放轨迹为原生几何 836×624、CEF 从 830×620 收敛到 835×624，符合 125% DPI 的整数 DIP 映射；该次没有焦点恢复或检查跳过。
+- 会话 27＋36 项，零跳过：只接入已导入安装，拒绝旧快速添加接口，先导入后恢复正常使用。证据：`out/verification/companion-fixes-import-gate-sessions/`；对应策略与会话原生套件见 `out/verification/companion-fixes-import-gate-native.log`。
+- 记录 40＋13＋10 项：编辑、重启恢复和删除回归。证据：`out/verification/companion-fixes-records-01/`。
+- 自建 DX11／DX12 原生目标 119 项：覆盖图形状态恢复、鼠标区域与键盘归属、捕获丢失和游戏光标约束交还。证据：`out/verification/companion-fixes-cursor-native.log`。
+
+已查看最大化游戏库实图，以及自建 DX11 窗口中来源菜单完整覆盖红色网页的实际画面；菜单背景的真实缓冲区回读为白色 `0xFFFFFF`，结果见 `out/verification/companion-fixes-visual-final/visual-result.json`。最终宿主均完成正常关闭；真实游戏、独占全屏和保护环境仍需对应实机验收。B 站播放保留为未通过项，按上文媒体依赖继续处理。
 
 ### 2026-10-23：游戏内入口、Steam 导入与全窗口无标题栏
 

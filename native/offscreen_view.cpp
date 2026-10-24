@@ -42,6 +42,12 @@ void OffscreenView::SetWebBounds(CefRect rect) {
   if (web_browser_) web_browser_->GetHost()->WasResized();
   Compose();
 }
+void OffscreenView::SetWebVisible(bool visible) {
+  if (web_visible_ == visible) return;
+  web_visible_ = visible;
+  if (!visible) { CancelInput(); web_focused_ = false; web_popup_ = {}; }
+  Compose();
+}
 void OffscreenView::SetFrameSink(std::function<void(const void*, int, int)> sink) { sink_ = std::move(sink); Compose(); }
 void OffscreenView::SetCollapsed(bool collapsed) {
   if (collapsed_ == collapsed) return;
@@ -96,7 +102,8 @@ void OffscreenView::WebPaint(PaintElementType type, const void* pixels, int widt
 }
 void OffscreenView::Compose() {
   if (main_.pixels.empty()) return;
-  composed_ = main_;
+  composed_.width = main_.width; composed_.height = main_.height;
+  composed_.pixels.assign(main_.pixels.size(), 0);
   const float scale = Scale();
   const auto draw = [&](const Image& image, int x, int y, int limit_width, int limit_height) {
     const int width = std::min(image.width, limit_width), height = std::min(image.height, limit_height);
@@ -110,10 +117,11 @@ void OffscreenView::Compose() {
     }
   };
   const int x = static_cast<int>(web_bounds_.x * scale), y = static_cast<int>(web_bounds_.y * scale);
-  if (!collapsed_ && web_browser_ && web_bounds_.width > 0 && web_bounds_.height > 0) {
+  if (!collapsed_ && web_visible_ && web_browser_ && web_bounds_.width > 0 && web_bounds_.height > 0) {
     draw(web_, x, y, static_cast<int>(web_bounds_.width * scale), static_cast<int>(web_bounds_.height * scale));
     draw(web_popup_, x + static_cast<int>(web_popup_rect_.x * scale), y + static_cast<int>(web_popup_rect_.y * scale), web_popup_.width, web_popup_.height);
   }
+  draw(main_, 0, 0, main_.width, main_.height);
   draw(popup_, static_cast<int>(popup_rect_.x * scale), static_cast<int>(popup_rect_.y * scale), popup_.width, popup_.height);
   InvalidateRect(window_, nullptr, FALSE);
   if (sink_) sink_(composed_.pixels.data(), composed_.width, composed_.height);
@@ -165,7 +173,9 @@ void OffscreenView::SendInput(const overlay::Input& input) {
     target->GetHost()->SendKeyEvent(event); return;
   }
   CefMouseEvent event; event.x = static_cast<int>(input.x / Scale()); event.y = static_cast<int>(input.y / Scale()); event.modifiers = input.modifiers;
-  const bool inside = web_browser_ && web_bounds_.Contains(event.x, event.y);
+  const int px = input.x, py = input.y;
+  const bool ui_pixel = px >= 0 && py >= 0 && px < main_.width && py < main_.height && main_.pixels[(static_cast<size_t>(py) * main_.width + px) * 4 + 3] > 16;
+  const bool inside = web_visible_ && web_browser_ && web_bounds_.Contains(event.x, event.y) && !ui_pixel;
   const bool click = input.message == WM_LBUTTONDOWN || input.message == WM_MBUTTONDOWN || input.message == WM_RBUTTONDOWN;
   if (click) {
     web_focused_ = inside; browser_->GetHost()->SetFocus(!inside);

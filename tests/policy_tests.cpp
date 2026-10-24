@@ -31,8 +31,8 @@ int main() {
   for (const char* method : {"records.list", "records.save", "records.remove"}) check(IsAllowedMethod(method), method);
   for (const char* method : {"records.execute", "records.clearAll"}) check(!IsAllowedMethod(method), method);
   for (const char* method : {"credentials.read", "credentials.use", "data.execute"}) check(!IsAllowedMethod(method), method);
-  for (const char* method : {"session.status", "session.current", "session.page", "session.correct", "session.candidate", "session.bind", "session.addCurrent", "session.cancel"}) check(IsAllowedMethod(method), method);
-  for (const char* method : {"session.attachPid", "session.exec", "session.bindPath"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"session.status", "session.current", "session.page", "session.correct", "session.candidate", "session.bind", "session.cancel"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"session.attachPid", "session.exec", "session.bindPath", "session.addCurrent"}) check(!IsAllowedMethod(method), method);
   for (const char* path : {"../logs/host.log", "assets/../secret.js", "assets/%2e%2e/secret.js",
        "assets/%252e%252e/secret.js", "assets/a.js?path=secret", "assets/a.js/secret", "assets//a.js",
        "assets/a\\b.js", "assets/c:/a.js", "assets/.hidden", "assets/config.json", "index.html/evil",

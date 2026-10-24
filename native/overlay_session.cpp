@@ -118,6 +118,7 @@ void OverlaySession::SetCollapsed(bool collapsed) {
   collapsed_ = collapsed;
   visible_ = true;
   if (shared_) {
+    if (host_) { const auto bounds = host_->PresentationBounds(); shared_->left = bounds.left; shared_->top = bounds.top; }
     InterlockedExchange(&shared_->entry_size, MulDiv(44, GetDpiForWindow(desktop_), 96));
     InterlockedExchange(&shared_->collapsed, collapsed ? 1 : 0);
     InterlockedExchange(&shared_->visible, foreground_ ? 1 : 0);
@@ -130,6 +131,7 @@ void OverlaySession::SetForeground(bool foreground) {
   foreground_ = foreground;
   if (shared_) InterlockedExchange(&shared_->visible, foreground && visible_ ? 1 : 0);
   if (surface_) surface_->SetInteraction(foreground && visible_ && !collapsed_ && interactive_);
+  if (surface_ && foreground && visible_ && !collapsed_) surface_->Resize();
   visibility_changed_(foreground && visible_ && !collapsed_);
 }
 bool OverlaySession::DesktopFixture(const GameProcess& target) const {
@@ -140,6 +142,7 @@ bool OverlaySession::DesktopFixture(const GameProcess& target) const {
 }
 void OverlaySession::FollowTarget(const GameProcess& target) {
   reveal_target_ = target;
+  if (host_) host_->SetDesktopFixture(DesktopFixture(target));
   if (DesktopFixture(target)) return;
   if (GameSessions::IsCurrent(target) && MatchesProcess(target, false)) Connect(target);
 }
@@ -227,7 +230,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   shared_->interactive = !collapsed_ && interactive_ ? 1 : 0;
   if (host_) {
     host_->SetGameTarget(foreground);
-    const auto bounds = host_->GameBounds(); shared_->left = bounds.left; shared_->top = bounds.top;
+    const auto bounds = host_->PresentationBounds(); shared_->left = bounds.left; shared_->top = bounds.top;
     shared_->opacity = host_->settings().opacity;
   }
   shared_->entry_size = MulDiv(44, GetDpiForWindow(desktop_), 96);
@@ -332,7 +335,7 @@ void OverlaySession::Poll() {
   }
   if (host_) {
     host_->RepairBounds();
-    const auto bounds = host_->GameBounds(); shared_->left = bounds.left; shared_->top = bounds.top;
+    const auto bounds = host_->PresentationBounds(); shared_->left = bounds.left; shared_->top = bounds.top;
     InterlockedExchange(&shared_->opacity, host_->settings().opacity);
   }
   if (overlay::Read(shared_->dropped_inputs)) { overlay::Input cancel; cancel.message = overlay::kCaptureLost; surface_->SendInput(cancel); InterlockedExchange(&shared_->dropped_inputs, 0); Log("overlay.input_queue_full"); }

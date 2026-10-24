@@ -17,6 +17,7 @@ HWND FindWindowFor(DWORD pid) {
 }
 bool FocusTarget(HWND window) {
   MSG message{}; PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+  ShowWindow(window, SW_SHOWNOACTIVATE);
   const DWORD current = GetCurrentThreadId();
   const DWORD target = GetWindowThreadProcessId(window, nullptr);
   const DWORD foreground = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
@@ -46,13 +47,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   return static_cast<int>(pid);
 #else
   int count = 0; auto args = CommandLineToArgvW(GetCommandLineW(), &count);
-  if (count == 4 && (std::wstring_view(args[1]) == L"--reveal" || std::wstring_view(args[1]) == L"--foreground-reveal" || std::wstring_view(args[1]) == L"--focus")) {
+  if (count == 4 && (std::wstring_view(args[1]) == L"--reveal" || std::wstring_view(args[1]) == L"--foreground-reveal" || std::wstring_view(args[1]) == L"--focus" || std::wstring_view(args[1]) == L"--foreground-state")) {
     const auto host = static_cast<DWORD>(wcstoul(args[2], nullptr, 10));
     const auto target = FindWindowFor(static_cast<DWORD>(wcstoul(args[3], nullptr, 10)));
     const bool foreground = std::wstring_view(args[1]) == L"--foreground-reveal";
     const bool focus_only = std::wstring_view(args[1]) == L"--focus";
+    const bool focus_state = std::wstring_view(args[1]) == L"--foreground-state";
     LocalFree(args);
     if (!target) return 2;
+    if (focus_state) return GetAncestor(GetForegroundWindow(), GA_ROOT) == target ? 0 : 3;
     const bool focused = FocusTarget(target);
     if (focus_only) return focused ? 0 : 3;
     HWND control = nullptr;

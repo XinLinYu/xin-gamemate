@@ -13,7 +13,6 @@
 
 namespace gamemate {
 class GameLibrary;
-struct GameEntry;
 
 struct GameProcess {
   DWORD pid = 0;
@@ -47,7 +46,6 @@ class GameSessions {
   std::string error();
   std::vector<std::string> Match(const GameProcess& target, bool require_graphics = true);
   void Bind(const GameProcess& target, const std::string& id);
-  GameEntry AddCurrent(const GameProcess& target, const std::string& name);
   std::optional<GameProcess> TargetFor(const std::string& id);
   static std::optional<GameProcess> Capture(HWND window);
   static bool IsCurrent(const GameProcess& target);

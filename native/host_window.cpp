@@ -145,7 +145,7 @@ void HostWindow::Show() {
     const auto foreground = GetForegroundWindow();
     if (foreground && foreground != hwnd_) return_focus_ = foreground;
     SetInteractive(true, false);
-    if (game_target_) { if (shown_) shown_(); ShowWindow(hwnd_, SW_HIDE); return; }
+    if (game_target_ || !desktop_fixture_) { if (shown_) shown_(); ShowWindow(hwnd_, SW_HIDE); return; }
   }
   if (shown_) shown_();
   ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
@@ -184,7 +184,7 @@ void HostWindow::SetCollapsed(bool collapsed) {
   collapsed_ = collapsed;
   if (surface_) surface_->SetCollapsed(collapsed);
   const int size = MulDiv(44, GetDpiForWindow(hwnd_), 96);
-  const RECT bounds = collapsed ? RECT{previous.left, previous.top, previous.left + size, previous.top + size} : expanded_bounds_;
+  const RECT bounds = collapsed ? RECT{previous.left + entry_offset_.x, previous.top + entry_offset_.y, previous.left + entry_offset_.x + size, previous.top + entry_offset_.y + size} : expanded_bounds_;
   const auto next_ex_style = collapsed ? (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW : expanded_ex_style_;
   if (!set_style(GWL_STYLE, collapsed ? (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP : expanded_style_) ||
       !set_style(GWL_EXSTYLE, next_ex_style) ||
@@ -213,6 +213,11 @@ void HostWindow::SetSessionPage(const std::string& page) {
       ? "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'search'}}));"
       : page == "ai" ? "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'ai'}}));"
       : "window.dispatchEvent(new CustomEvent('gamemate-session-page',{detail:{page:'records'}}));");
+}
+void HostWindow::SetAssociation(const std::string& token) {
+  if (!token.empty() && !IsEntryId(token)) return;
+  const auto script = "window.dispatchEvent(new CustomEvent('gamemate-association',{detail:{token:'" + token + "'}}));";
+  ExecuteUiScript(script.c_str());
 }
 
 void HostWindow::RecordsChanged(const std::string& id, bool removed) {
@@ -277,7 +282,7 @@ void HostWindow::SetInteractive(bool interactive, bool activate) {
   style = interactive || collapsed_ ? style & ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) : style | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
   SetLastError(ERROR_SUCCESS);
   if (!SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, style) && GetLastError()) throw std::runtime_error("无法切换伴侣操作模式，请重试。");
-  if (activate && !game_target_ && !collapsed_) {
+  if (activate && desktop_fixture_ && !game_target_ && !collapsed_) {
     const HWND foreground = GetForegroundWindow();
     if (!interactive && foreground == hwnd_ && IsWindow(return_focus_) && !SetForegroundWindow(return_focus_)) {
       SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, previous_style);
@@ -316,7 +321,7 @@ void HostWindow::RestorePlacement() {
   }
   bounds = FitCompanionBounds(bounds, monitor.rcWork, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
   expanded_bounds_ = bounds;
-  if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); bounds.right = bounds.left + size; bounds.bottom = bounds.top + size; }
+  if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); bounds.left += entry_offset_.x; bounds.top += entry_offset_.y; bounds.right = bounds.left + size; bounds.bottom = bounds.top + size; }
   if (!SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE))
     throw std::runtime_error("无法恢复伴侣窗口位置，请重试。");
 }
@@ -332,7 +337,7 @@ void HostWindow::RepairBounds() {
   SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE);
   if (collapsed_) {
     const LONG width = expanded_bounds_.right - expanded_bounds_.left, height = expanded_bounds_.bottom - expanded_bounds_.top;
-    expanded_bounds_ = FitCompanionBounds({bounds.left, bounds.top, bounds.left + width, bounds.top + height}, monitor.rcWork, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
+    expanded_bounds_ = {bounds.left - entry_offset_.x, bounds.top - entry_offset_.y, bounds.left - entry_offset_.x + width, bounds.top - entry_offset_.y + height};
   }
 }
 void HostWindow::SetGameTarget(HWND target) {
@@ -349,8 +354,8 @@ void HostWindow::SetGameBounds(RECT bounds, bool save) {
   game_bounds_ = FitCompanionBounds(bounds, area, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
   if (collapsed_) {
     const LONG width = game_bounds_.right - game_bounds_.left, height = game_bounds_.bottom - game_bounds_.top, size = MulDiv(44, dpi, 96);
-    game_bounds_.left = std::clamp(bounds.left, 0L, std::max(0L, area.right - size));
-    game_bounds_.top = std::clamp(bounds.top, 0L, std::max(0L, area.bottom - size));
+    game_bounds_.left = std::clamp(bounds.left + entry_offset_.x, 0L, std::max(0L, area.right - size)) - entry_offset_.x;
+    game_bounds_.top = std::clamp(bounds.top + entry_offset_.y, 0L, std::max(0L, area.bottom - size)) - entry_offset_.y;
     game_bounds_.right = game_bounds_.left + width; game_bounds_.bottom = game_bounds_.top + height;
   }
   RECT outer{0, 0, game_bounds_.right - game_bounds_.left, game_bounds_.bottom - game_bounds_.top};
@@ -359,6 +364,20 @@ void HostWindow::SetGameBounds(RECT bounds, bool save) {
   RECT current{}; GetWindowRect(hwnd_, &current);
   if (!collapsed_ && !EqualRect(&current, &expanded_bounds_)) SetWindowPos(hwnd_, HWND_TOPMOST, expanded_bounds_.left, expanded_bounds_.top, outer.right - outer.left, outer.bottom - outer.top, SWP_NOACTIVATE);
   if (save) SavePlacementSafely();
+}
+RECT HostWindow::PresentationBounds() const {
+  RECT bounds = game_bounds_;
+  if (collapsed_) {
+    OffsetRect(&bounds, entry_offset_.x, entry_offset_.y);
+    const LONG size = MulDiv(44, GetDpiForWindow(hwnd_), 96);
+    bounds.right = bounds.left + size; bounds.bottom = bounds.top + size;
+  }
+  return bounds;
+}
+void HostWindow::SetMinimizeBounds(CefRect bounds) {
+  if (collapsed_) return;
+  const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+  entry_offset_ = {MulDiv(bounds.x * 2 + bounds.width - 44, dpi, 192), MulDiv(bounds.y * 2 + bounds.height - 44, dpi, 192)};
 }
 int HostWindow::CompanionHitTest(POINT point) const {
   const int scale = static_cast<int>(GetDpiForWindow(hwnd_)), edge = MulDiv(7, scale, 96);
@@ -377,7 +396,7 @@ int HostWindow::CompanionHitTest(POINT point) const {
 }
 bool HostWindow::HandleOverlayInput(const overlay::Input& input) {
   if (input.message == overlay::kMoveEntry) {
-    RECT bounds = game_bounds_; OffsetRect(&bounds, input.x - bounds.left, input.y - bounds.top); SetGameBounds(bounds, input.wparam != 0); return true;
+    RECT bounds = game_bounds_; const auto shown = PresentationBounds(); OffsetRect(&bounds, input.x - shown.left, input.y - shown.top); SetGameBounds(bounds, input.wparam != 0); return true;
   }
   if (input.message == overlay::kCaptureLost) { if (drag_hit_) { drag_hit_ = 0; ResizeBrowser(); SavePlacementSafely(); } return false; }
   if (input.message == WM_LBUTTONDOWN && interactive_ && !collapsed_) {

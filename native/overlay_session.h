@@ -23,6 +23,8 @@ class OverlaySession {
   void SetMode(bool interactive);
   void SetCollapsed(bool collapsed);
   bool attached() const;
+  bool Follows(const GameProcess& target) const { return shared_ && reinterpret_cast<HWND>(shared_->target_window) == target.window && overlay::Read(shared_->alive); }
+  bool UsesDesktopFixture(const GameProcess& target) const { return DesktopFixture(target); }
   void Hide();
   void FollowTarget(const GameProcess& target);
   void SetForeground(bool foreground);

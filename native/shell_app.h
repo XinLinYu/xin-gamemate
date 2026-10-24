@@ -67,6 +67,7 @@ class ShellApp final : public CefApp,
   std::string web_url_;
   bool web_pending_ = false;
   bool web_closing_ = false;
+  bool web_page_visible_ = true, web_companion_visible_ = false, web_effective_visible_ = false;
   CefRefPtr<CefThread> launch_thread_;
   int browser_count_ = 0;
   bool quitting_ = false;

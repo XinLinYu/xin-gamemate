@@ -110,8 +110,11 @@ int wmain(int argc, wchar_t** argv) {
     check(sessions.Match(*other_target) == std::vector<std::string>{b.id}, "other installation rules remain after deletion");
     check(library->List().size() == 2, "observing an unimported running program never auto-adds it");
     const auto current = gamemate::GameSessions::Capture(replacement.WaitWindow());
-    const auto added = sessions.AddCurrent(*current, "Confirmed current game");
-    check(added.id != a.id && library->List().size() == 3, "manual confirmation creates a fresh entry for the current game");
+    rejects([&] { sessions.Bind(*current, b.id); }, "an unimported foreground program cannot be bound before library import");
+    const auto candidate = library->PrepareManual(current->executable);
+    library->Import({candidate.id}, "Imported current game");
+    const auto added = library->Find(candidate.id);
+    check(added.id != a.id && library->List().size() == 3, "normal library import creates a fresh entry before companion use");
     check(!library->data().ReadEntry(added.id, "records"), "readded installation does not restore deleted records");
     Microsoft::WRL::ComPtr<IShellLinkW> link; Microsoft::WRL::ComPtr<IPersistFile> file;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) || FAILED(link.As(&file)) ||
