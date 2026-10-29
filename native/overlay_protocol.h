@@ -7,7 +7,7 @@
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 3;
+constexpr uint32_t kProtocol = 4;
 constexpr int kMaxWidth = 2048;
 constexpr int kMaxHeight = 1536;
 constexpr unsigned kInputCapacity = 128;
@@ -61,6 +61,9 @@ struct Shared {
   int height = 0;
   volatile LONG ime_x = 24;
   volatile LONG ime_y = 110;
+  volatile LONG ime_requested = 0;
+  volatile LONG ime_active = 0;
+  volatile LONG ime_error = 0;
   Input inputs[kInputCapacity]{};
   unsigned char pixels[static_cast<size_t>(kMaxWidth) * kMaxHeight * 4]{};
 };

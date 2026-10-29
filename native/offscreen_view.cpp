@@ -32,9 +32,9 @@ void OffscreenView::Image::Set(const void* data, int w, int h) {
   width = w; height = h; pixels.resize(static_cast<size_t>(w) * h * 4);
   std::memcpy(pixels.data(), data, pixels.size());
 }
-void OffscreenView::SetBrowser(CefRefPtr<CefBrowser> browser) { browser_ = browser; }
+void OffscreenView::SetBrowser(CefRefPtr<CefBrowser> browser) { browser_ = browser; if (!browser) { main_editable_ = false; input_focused_ = false; } }
 void OffscreenView::SetWebBrowser(CefRefPtr<CefBrowser> browser) {
-  if (!browser) { web_focused_ = false; web_ = {}; web_popup_ = {}; }
+  if (!browser) { web_focused_ = false; web_editable_ = false; web_ = {}; web_popup_ = {}; }
   web_browser_ = browser; Compose();
 }
 void OffscreenView::SetWebBounds(CefRect rect) {
@@ -139,6 +139,7 @@ void OffscreenView::Resize() {
   if (web_browser_) { web_browser_->GetHost()->NotifyScreenInfoChanged(); web_browser_->GetHost()->WasResized(); }
 }
 void OffscreenView::CancelInput() {
+  input_focused_ = false;
   mouse_capture_ = nullptr;
   for (const auto& browser : {browser_, web_browser_}) if (browser) {
     browser->GetHost()->SendCaptureLostEvent(); browser->GetHost()->ImeCancelComposition(); browser->GetHost()->SetFocus(false);
@@ -154,6 +155,25 @@ void OffscreenView::PositionIme(const CefRect& bounds) {
   ImmSetCompositionWindow(context, &form); ImmReleaseContext(window_, context);
 }
 void OffscreenView::OnImeCompositionRangeChanged(CefRefPtr<CefBrowser>, const CefRange&, const RectList& bounds) { if (!bounds.empty()) PositionIme(bounds.back()); }
+bool OffscreenView::HandleTextInputMessage(CefRefPtr<CefBrowser> browser, CefRefPtr<CefProcessMessage> message) {
+  if (message->GetName() != kTextInputStateMessage) return false;
+  const auto args = message->GetArgumentList();
+  if (args->GetSize() != 5 || args->GetType(0) != VTYPE_BOOL) { Log("ime.focus_message_invalid"); return true; }
+  for (size_t index = 1; index < 5; ++index) if (args->GetType(index) != VTYPE_INT) { Log("ime.focus_message_invalid"); return true; }
+  const bool web = web_browser_ && browser->IsSame(web_browser_);
+  if (web) web_editable_ = args->GetBool(0);
+  else if (browser_ && browser->IsSame(browser_)) main_editable_ = args->GetBool(0);
+  else return true;
+  if (args->GetBool(0) && web == web_focused_ && ime_sink_) {
+    RECT client{}; GetClientRect(window_, &client);
+    const int64_t offset_x = web ? static_cast<int64_t>(web_bounds_.x * Scale()) : 0;
+    const int64_t offset_y = web ? static_cast<int64_t>(web_bounds_.y * Scale()) : 0;
+    const auto x = std::clamp<int64_t>(offset_x + args->GetInt(1) + 4, 0, std::max(0L, client.right - 1));
+    const auto y = std::clamp<int64_t>(offset_y + args->GetInt(2) + args->GetInt(4), 0, std::max(0L, client.bottom - 1));
+    ime_sink_(static_cast<int>(x), static_cast<int>(y));
+  }
+  return true;
+}
 void OffscreenView::SendInput(const overlay::Input& input) {
   if (!interactive_ || !browser_) return;
   if (input.message == overlay::kCaptureLost) { CancelInput(); return; }
@@ -178,6 +198,7 @@ void OffscreenView::SendInput(const overlay::Input& input) {
   const bool inside = web_visible_ && web_browser_ && web_bounds_.Contains(event.x, event.y) && !ui_pixel;
   const bool click = input.message == WM_LBUTTONDOWN || input.message == WM_MBUTTONDOWN || input.message == WM_RBUTTONDOWN;
   if (click) {
+    input_focused_ = true;
     web_focused_ = inside; browser_->GetHost()->SetFocus(!inside);
     if (web_browser_) web_browser_->GetHost()->SetFocus(inside);
   }
@@ -199,7 +220,7 @@ bool OffscreenView::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam, LR
   if (message == WM_KILLFOCUS || message == WM_CANCELMODE) { CancelInput(); return false; }
   if (message == WM_CAPTURECHANGED) { if (mouse_capture_) mouse_capture_->GetHost()->SendCaptureLostEvent(); mouse_capture_ = nullptr; return false; }
   if (!interactive_) return false;
-  if (message == WM_SETFOCUS) { (web_focused_ && web_browser_ ? web_browser_ : browser_)->GetHost()->SetFocus(true); return false; }
+  if (message == WM_SETFOCUS) { input_focused_ = true; (web_focused_ && web_browser_ ? web_browser_ : browser_)->GetHost()->SetFocus(true); return false; }
   overlay::Input input; input.message = message; input.wparam = wparam; input.lparam = lparam; input.modifiers = Modifiers();
   if (message >= WM_KEYFIRST && message <= WM_KEYLAST) { SendInput(input); result = 0; return true; }
   if (message == WM_IME_COMPOSITION) {

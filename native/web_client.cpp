@@ -38,6 +38,9 @@ class WebClient final : public CefClient, public CefRenderHandler, public CefLif
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>, CefProcessId source, CefRefPtr<CefProcessMessage> message) override {
+    return source == PID_RENDERER && surface_->HandleTextInputMessage(browser, message);
+  }
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { const auto bounds = surface_->web_bounds(); rect = {0, 0, std::max(1, bounds.width), std::max(1, bounds.height)}; }
   bool GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& info) override { return surface_->GetScreenInfo(browser, info); }
   bool GetScreenPoint(CefRefPtr<CefBrowser> browser, int x, int y, int& sx, int& sy) override { const auto bounds = surface_->web_bounds(); return surface_->GetScreenPoint(browser, x + bounds.x, y + bounds.y, sx, sy); }

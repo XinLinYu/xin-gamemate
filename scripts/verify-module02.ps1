@@ -2,9 +2,12 @@
 param(
     [string]$BuildDirectory = 'out/build/windows-x64',
     [string]$OutputDirectory = ('out/verification/module02-' + (Get-Date -Format 'yyyyMMdd-HHmmss')),
-    [ValidateSet('all', 'host', 'browser')][string]$Suite = 'all'
+    [ValidateSet('all', 'host', 'browser')][string]$Suite = 'all',
+    [string]$H264AacFixture,
+    [switch]$NativeIme
 )
 $ErrorActionPreference = 'Stop'
+if ($H264AacFixture) { $H264AacFixture = (Resolve-Path -LiteralPath $H264AacFixture -ErrorAction Stop).Path }
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $BuildDirectory))
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $OutputDirectory))
@@ -39,7 +42,10 @@ function Invoke-HostChecks([string]$Name, [int]$Port, [bool]$BrowserChecks) {
     $hostProcess = Start-Process -FilePath $application -ArgumentList $arguments -WindowStyle Hidden -PassThru
     try {
         if ($BrowserChecks) {
-            & node (Join-Path $projectRoot 'tests/smoke-browser.mjs') $Port $fixture.probeId $hostProcess.Id $graphicsTest $results $mediaFile *> (Join-Path $results 'test.log')
+            $browserArguments = @((Join-Path $projectRoot 'tests/smoke-browser.mjs'), $Port, $fixture.probeId, $hostProcess.Id, $graphicsTest, $results, $mediaFile)
+            if ($H264AacFixture) { $browserArguments += $H264AacFixture }
+            if ($NativeIme) { $browserArguments += '--native-ime' }
+            & node @browserArguments *> (Join-Path $results 'test.log')
         } else {
             & node (Join-Path $projectRoot 'tests/smoke-host.mjs') $Port $results $fixture.probeId *> (Join-Path $results 'test.log')
         }

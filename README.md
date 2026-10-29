@@ -4,7 +4,7 @@
 
 # Xin GameMate
 
-当前版本：`v0.5.1-alpha`。
+当前版本：`v0.6.0-alpha`。
 
 Windows 11 游戏伴侣。产品范围见 [软件设计](WORKSPACE-DESIGN.md)，开发按 [待办清单](docs/DEVELOPMENT-PLAN.md)逐项推进。
 
@@ -20,7 +20,7 @@ Windows 11 游戏伴侣。产品范围见 [软件设计](WORKSPACE-DESIGN.md)，
 
 模块 06 已补齐两组快捷键自定义、桌面与游戏内操作／陪伴模式、拖动缩放、按条目保存窗口设置及托盘恢复。伴侣窗口采用无 Windows 标题栏布局，底部左侧直接调节透明度并自动保存，右侧快捷键提示靠右对齐。完整构建、6 个本机测试套件、45 项真实 CEF／Win32 窗口及 42 项网页／原生链路检查通过；主界面与会话回归通过，实际前台焦点的 1 项跳过单独记录。验证窗口拖动残影已修复并检查旧位置像素，真实游戏的局部重绘等路径仍需实际适配验证。使用 `scripts/verify-module06.ps1` 可复现，详见[伴侣窗口说明](docs/COMPANION-WINDOW.md)。
 
-2026-10-24 实测修复版位于 `out/build/companion-fixes/app/Release/XinGameMate.exe`：展开后按伴侣内外分配输入，识别纠正在游戏内完成，搜索切页保留状态，浮标对齐最小化按钮；游戏库宽屏增加列数，搜索导航按钮合并至来源选择左侧，网页默认 90%，下拉菜单在网页上方显示。57 项浏览器／原生链路检查零跳过通过，并已检查实际图形画面。B 站 HTML5 报错已定位为当前 CEF 缺失 H.264／AAC 支持，尚未修复；运行方式、完整验证证据及后续依赖见[伴侣修复说明](docs/COMPANION-WINDOW.md)。
+2026-10-24 的实测修复包含：展开后按伴侣内外分配输入，识别纠正在游戏内完成，搜索切页保留状态，浮标对齐最小化按钮；游戏库宽屏增加列数，搜索导航按钮合并至来源选择左侧，网页默认 90%，下拉菜单在网页上方显示。2026-10-29 媒体 CEF 已接入默认 IDE 运行目录 `out/build/windows-x64/app/Release/`，不再只存在于独立媒体构建目录；本地 H.264／AAC 实际解码及 B 站播放、暂停、进度跳转通过。伴侣搜索框同时接通原生中文输入法，微软拼音的真实输入、Ctrl+Space 中英切换及游戏输入交还已验证。运行方式与证据见[伴侣修复说明](docs/COMPANION-WINDOW.md)。
 
 模块 07 已完成待办与纯文本备忘录。从游戏详情点击“记录”，或在伴侣记录页增删改；自动保存并在两处同步，完成项默认折叠，可恢复为未完成。失败保留草稿并提供重试，双窗口冲突需明确选择，删除有确认。完整读取保留已完成待办及全部正文，供后续 AI 接入。完整构建、278 项受影响原生检查、63 项真实 CEF 记录检查、129 项游戏库及 71 项窗口回归通过，已核对重启恢复与实际界面。可运行 `scripts/verify-module07.ps1`，使用说明见[游戏记录](docs/GAME-RECORDS.md)；下一项为 08 搜索与内置浏览器。
 
@@ -38,7 +38,7 @@ Windows 11 游戏伴侣。产品范围见 [软件设计](WORKSPACE-DESIGN.md)，
 ./scripts/build.ps1
 ```
 
-首次执行会下载已固定版本的官方 CEF 最小发行包、校验发布方 SHA-1，并使用 `npm ci` 安装锁文件中的界面依赖。CEF 放在 `.deps/`，构建输出放在 `out/`。完整构建成功后的运行入口为：
+先将 `cmake/cef-version.json` 指定的媒体 SDK ZIP 放入 `.deps/`。默认准备流程只导入本地媒体 SDK 到 `.deps/cef-media`；缺少归档时停止，不会静默改用不支持 H.264／AAC 的标准包。构建脚本仍使用 `npm ci` 安装锁文件中的界面依赖。构建输出放在 `out/`，运行入口为：
 
 ```text
 out/build/windows-x64/app/Release/XinGameMate.exe
@@ -55,3 +55,7 @@ ctest --preset windows-x64
 ```
 
 CEF 最小包只含 Release，当前预设相应只构建 Release。工程及安全边界详见 [工程基础说明](docs/ENGINEERING-FOUNDATION.md)。
+
+### IDE 与其他开发机复用媒体 SDK
+
+CLion 重载 CMake 后，沿用 `windows-x64` 预设和 `gamemate_runtime` 运行目标即可。预设默认使用媒体 SDK；换电脑时另带完整 SDK ZIP，不必保留数百 GB Chromium 源码。显式标准包准备仍由 `scripts/prepare-cef.ps1 -Standard` 提供，仅用于标准内核对照，构建时需明确指定对应 `CEF_ROOT`。SDK 备份与离线接入命令见[媒体 CEF 使用与构建](docs/CEF-MEDIA-BUILD.md)。

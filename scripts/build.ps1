@@ -22,7 +22,7 @@ try {
 } finally { Pop-Location }
 Push-Location $projectRoot
 try {
-    & $cmakeExe --preset windows-x64
+    & $cmakeExe --preset windows-x64 "-DPOWERSHELL_EXECUTABLE=$(Join-Path $PSHOME 'pwsh.exe')"
     $configureExit = $LASTEXITCODE
     if ($configureExit -ne 0) { throw "CMake configure failed ($configureExit)." }
     & $cmakeExe --build --preset windows-x64

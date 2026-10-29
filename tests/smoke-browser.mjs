@@ -7,18 +7,26 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 
-const [portArg, probeId, hostPid, targetArg, outputArg, mediaArg] = process.argv.slice(2);
+const arguments_ = process.argv.slice(2), nativeIme = arguments_.includes('--native-ime');
+const [portArg, probeId, hostPid, targetArg, outputArg, mediaArg, h264AacArg] = arguments_.filter(argument => argument !== '--native-ime');
 const port = Number(portArg), targetExe = path.resolve(targetArg), output = path.resolve(outputArg);
-if (!Number.isInteger(port) || !probeId || !/^\d+$/.test(hostPid)) throw Error('Usage: <debug-port> <probe-id> <host-pid> <graphics-test-exe> <output>');
+if (!Number.isInteger(port) || !probeId || !/^\d+$/.test(hostPid)) throw Error('Usage: <debug-port> <probe-id> <host-pid> <graphics-test-exe> <output> <vp8-webm> [h264-aac-mp4]');
 await mkdir(output, { recursive: true });
 const videoBytes = await readFile(path.resolve(mediaArg));
 assert.ok(videoBytes.includes(Buffer.from('V_VP8')), 'the pinned media fixture contains VP8 video');
+const h264AacBytes = h264AacArg ? await readFile(path.resolve(h264AacArg)) : null;
+if (h264AacBytes) assert.ok(h264AacBytes.includes(Buffer.from('avc1')) && h264AacBytes.includes(Buffer.from('mp4a')), 'the additional MP4 fixture contains AVC video and AAC audio');
 const checks = [], sessions = [], skipped = [];
 const resizeTrace = [], foregroundInterruptions = [];
 const run = promisify(execFile);
 let graphics;
 let graphicsLog = '';
+let h264Aac = null;
+let nativeImeProof = null;
 const fixture = createServer((request, response) => {
+  if (request.url === '/video.mp4' && h264AacBytes) {
+    response.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': h264AacBytes.length }); response.end(h264AacBytes); return;
+  }
   if (request.url === '/video.webm') {
     response.writeHead(200, { 'Content-Type': 'video/webm', 'Content-Length': videoBytes.length }); response.end(videoBytes); return;
   }
@@ -58,7 +66,7 @@ try {
   await waitFor(() => main.evaluate(`typeof gamemateQuery === 'function' && !!document.querySelector('.app-shell')`), 'trusted host UI did not become ready');
   // Let the normal session recognizer associate the actual graphics process.
   // Host PID 0 disables the fixture's legacy explicit overlay-attach message.
-  graphics = spawn(targetExe, ['--serve', '0'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  graphics = spawn(targetExe, ['--serve', '0', ...(nativeIme ? ['--ime-disabled'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   graphics.stdout.on('data', data => { graphicsLog += data; }); graphics.stderr.on('data', data => { graphicsLog += data; }); graphics.on('error', error => { graphicsLog += error.message; });
   await waitFor(async () => (await main.call('session.status')).entries.some(entry=>entry.id===probeId && entry.status==='running'), 'actual graphics process was not recognized');
   await focusGraphics();
@@ -137,6 +145,30 @@ try {
   let nativeFocus = true;
   const webZoom = (await web.evaluate('devicePixelRatio')) / point.scale;
   const gamePosition = await companion.call('overlay.status');
+  if (nativeIme) {
+    const contextBefore = Number((await run(targetExe, ['--ime-context', String(graphics.pid)], { windowsHide: true })).stdout.trim());
+    const draft = await companion.evaluate(`document.querySelector('.companion-search input').value`);
+    await companion.evaluate(`(()=>{window.__nativeImeEvents=[];const input=document.querySelector('.companion-search input');for(const type of ['compositionstart','compositionupdate','compositionend','input'])input.addEventListener(type,event=>window.__nativeImeEvents.push({type:event.type,data:event.data,isComposing:event.isComposing}));Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'');input.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+    const query = await companion.evaluate(`(()=>{const r=document.querySelector('.companion-search input').getBoundingClientRect();return {x:r.x+12,y:r.y+r.height/2}})()`);
+    await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + query.x * point.scale)), String(Math.round(gamePosition.top + query.y * point.scale)), ''], { windowsHide: true });
+    await waitFor(async () => (await companion.call('overlay.status')).imeActive, 'the native input context did not activate for the trusted search field');
+    const nativeTyping = await run(targetExe, ['--type-ime', String(graphics.pid), path.join(output, 'native-ime-composition.bmp')], { windowsHide: true });
+    nativeImeProof = await companion.evaluate(`({value:document.querySelector('.companion-search input').value,events:window.__nativeImeEvents})`);
+    nativeImeProof.modes = nativeTyping.stdout.match(/IME_MODES (\d+) (\d+) (\d+)/)?.slice(1).map(Number);
+    nativeImeProof.shortcut = 'Ctrl+Space';
+    check('system Chinese IME composes and commits into the trusted search field', /[\u3400-\u9fff]/u.test(nativeImeProof.value) && nativeImeProof.events.some(event=>event.type==='compositionstart') && nativeImeProof.events.some(event=>event.type==='compositionend'));
+    const englishInput = nativeImeProof.events.filter(event=>event.type==='input' && !event.isComposing && /^[a-z]$/i.test(event.data??'')).map(event=>event.data).join('');
+    check('Ctrl+Space switches the native IME to English and back', /abc/i.test(englishInput) && nativeImeProof.events.filter(event=>event.type==='compositionend').length >= 2);
+    check('real IME typing leaves the game in the foreground', (await companion.call('overlay.status')).targetForeground);
+    await companion.evaluate(`(()=>{const input=document.querySelector('.companion-search input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(draft)});input.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+    await run(targetExe, ['--input', String(graphics.pid), '1', '1', ''], { windowsHide: true });
+    await waitFor(async () => !(await companion.call('overlay.status')).imeActive, 'the game input context was not released after clicking the game area');
+    const contextAfter = Number((await run(targetExe, ['--ime-context', String(graphics.pid)], { windowsHide: true })).stdout.trim());
+    nativeImeProof.contextBefore = contextBefore; nativeImeProof.contextAfter = contextAfter;
+    check('leaving the search field restores the game input context even when the game disabled IME', contextBefore === 0 && contextAfter === 0);
+    await run(targetExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
+    check('clicking the game after IME typing restores game keyboard input', true);
+  }
   try { await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + (point.x + field.x * webZoom) * point.scale)), String(Math.round(gamePosition.top + (point.y + field.y * webZoom) * point.scale)), '游戏内中文'], { windowsHide: true }); }
   catch (error) {
     if (!error.stderr?.includes('foreground focus')) throw error;
@@ -153,11 +185,17 @@ try {
     const sourcePoint = await companion.evaluate(`(()=>{const r=document.querySelector('.companion-search select').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
     await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + sourcePoint.x * point.scale)), String(Math.round(gamePosition.top + sourcePoint.y * point.scale)), ''], { windowsHide: true });
     await waitFor(() => companion.evaluate(`document.querySelector('.companion-search select').matches(':open')`), 'source picker did not open through native input');
+    await companion.evaluate(`Promise.all(document.querySelector('.companion-search select').getAnimations({subtree:true}).map(animation=>animation.finished))`);
     await run(targetExe, ['--capture', hostPid, path.join(output, 'source-picker.bmp')], { windowsHide: true });
     const option = await companion.evaluate(`(()=>{const r=document.querySelector('.companion-search option[value="google"]').getBoundingClientRect();return {x:r.right-12,y:r.y+r.height/2}})()`);
-    const pickerPixel = await run(targetExe, ['--pixel', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale))], { windowsHide: true });
-    const pickerColor = Number(pickerPixel.stdout.trim());
-    check('source picker paints above the contrasting external webpage in the real game buffer', [pickerColor & 255, (pickerColor >>> 8) & 255, (pickerColor >>> 16) & 255].every(channel => channel >= 220));
+    let pickerColor;
+    await waitFor(async () => {
+      const pixel = await run(targetExe, ['--pixel', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale))], { windowsHide: true });
+      pickerColor = Number(pixel.stdout.trim());
+      return [pickerColor & 255, (pickerColor >>> 8) & 255, (pickerColor >>> 16) & 255].every(channel => channel >= 220);
+    }, 'source picker paints above the contrasting external webpage in the real game buffer', 20);
+    check('source picker paints above the contrasting external webpage in the real game buffer', true);
+    await writeFile(path.join(output, 'source-picker-pixel.json'), JSON.stringify({ color: pickerColor, option, scale: point.scale, left: gamePosition.left, top: gamePosition.top }, null, 2));
     await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale)), ''], { windowsHide: true });
     await waitFor(() => companion.evaluate(`document.querySelector('.companion-search select').value==='google' && !document.querySelector('.companion-search select').matches(':open')`), 'source picker click went through to the external webpage');
     check('source picker native hit testing targets the trusted UI instead of the webpage underneath', true);
@@ -181,6 +219,28 @@ try {
   check('real CEF decodes the pinned Chromium VP8 fixture over local HTTP', video.time > 0 && video.decoded > 3);
   await waitFor(async () => (await companion.call('overlay.status')).frames > beforeVideo + 4, 'video frames did not update the native frame channel');
   check('video updates reach the same native frame channel', true);
+  if (h264AacBytes) {
+    const beforeH264 = (await companion.call('overlay.status')).frames;
+    const decoded = await web.evaluate(`(async () => {
+      document.querySelector('#video').pause(); document.querySelector('#video').remove();
+      const player=document.createElement('video'); player.id='video'; player.style.width='190px'; player.muted=true; player.loop=true;
+      player.src=${JSON.stringify(local + '/video.mp4')}; document.body.prepend(player); player.scrollIntoView({block:'start'});
+      await player.play(); await new Promise(resolve=>setTimeout(resolve,1000));
+      const context=new OfflineAudioContext(2,1,48000);
+      const audio=await context.decodeAudioData(await (await fetch(player.src)).arrayBuffer());
+      let peak=0; for(let channel=0;channel<audio.numberOfChannels;channel++) for(const sample of audio.getChannelData(channel)) peak=Math.max(peak,Math.abs(sample));
+      const canvas=document.createElement('canvas'); canvas.width=player.videoWidth; canvas.height=player.videoHeight; canvas.getContext('2d').drawImage(player,0,0);
+      return {time:player.currentTime,frames:player.getVideoPlaybackQuality().totalVideoFrames,width:player.videoWidth,height:player.videoHeight,
+        audio:{channels:audio.numberOfChannels,sampleRate:audio.sampleRate,frames:audio.length,seconds:audio.duration,peak},picture:canvas.toDataURL('image/png').split(',')[1]};
+    })()`);
+    const { picture, ...measurements } = decoded;
+    h264Aac = { fixture: path.basename(h264AacArg), ...measurements };
+    check('real companion browser decodes H.264 picture frames', h264Aac.time > 0 && h264Aac.frames > 3 && h264Aac.width > 0 && h264Aac.height > 0);
+    check('AAC audio is actually decoded into nonzero PCM samples', h264Aac.audio.frames > 0 && h264Aac.audio.channels > 0 && h264Aac.audio.peak > 0.0001);
+    await writeFile(path.join(output, 'h264-decoded-frame.png'), Buffer.from(picture, 'base64'));
+    await waitFor(async () => (await companion.call('overlay.status')).frames > beforeH264 + 4, 'H.264 frames did not reach the native overlay');
+    check('H.264 playback reaches the native frame channel before lifecycle checks', true);
+  }
   const webIdBeforeCollapse = webTarget.id;
   const frameBeforeCollapse = await companion.call('overlay.status');
   await companion.evaluate(`document.querySelector('.companion-header button[aria-label="最小化为悬浮图标"]').click()`);
@@ -278,14 +338,14 @@ try {
     check('a cancelled floating drag does not follow later button-free mouse movement', (await companion.call('overlay.status')).collapsed);
     await companion.call('window.show');
   }
-  await writeFile(path.join(output, 'browser-smoke.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, video, resizeTrace, foregroundInterruptions, evidence: 'Real CEF, pinned Chromium VP8 fixture over local HTTP, native DX11 target through normal host controller', unverified: ['real games', 'exclusive fullscreen', 'protected environments', 'manual Chinese IME candidate UI', 'real video websites', 'performance targets'] }, null, 2));
+  await writeFile(path.join(output, 'browser-smoke.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, video, h264Aac, nativeImeProof, resizeTrace, foregroundInterruptions, evidence: 'Real CEF, local Chromium media fixtures, native DX11 target through normal host controller', unverified: ['real games', 'exclusive fullscreen', 'protected environments', nativeIme ? 'other input methods' : 'native Chinese IME candidate UI', 'real video websites', 'performance targets'] }, null, 2));
   console.log(`Verified ${checks.length} browser/native integration checks; ${skipped.length} explicit skips.`);
 } catch (error) {
   const diagnostics = {};
   diagnostics.graphics = { pid: graphics?.pid, exitCode: graphics?.exitCode, signal: graphics?.signalCode };
   try { diagnostics.sessions = await main?.call('session.status'); diagnostics.entry = await main?.call('library.get', { id: probeId }); } catch {}
   try { diagnostics.overlay = await companion?.call('overlay.status'); diagnostics.companion = await companion?.evaluate(`({active:document.activeElement?.tagName,search:document.querySelector('.companion-search input')?.value,scale:devicePixelRatio,header:(()=>{const h=document.querySelector('.companion-header');const r=h?.getBoundingClientRect();return h?{x:r.x,y:r.y,width:r.width,height:r.height,region:getComputedStyle(h).webkitAppRegion,point:document.elementFromPoint(320,35)?.outerHTML}:null})()})`); diagnostics.web = await web?.evaluate(`({active:document.activeElement?.tagName,value:document.querySelector('#text')?.value,scale:devicePixelRatio,visibility:document.visibilityState,video:(()=>{const p=document.querySelector('#video');if(!p)return null;const r=p.getBoundingClientRect();return {time:p.currentTime,paused:p.paused,decoded:p.getVideoPlaybackQuality().totalVideoFrames,rect:{x:r.x,y:r.y,width:r.width,height:r.height}}})()})`); } catch {}
-  await writeFile(path.join(output, 'browser-failure.json'), JSON.stringify({ error: error.message, checks, diagnostics, graphicsLog, resizeTrace, foregroundInterruptions }, null, 2)); throw error;
+  await writeFile(path.join(output, 'browser-failure.json'), JSON.stringify({ error: error.message, checks, nativeImeProof, diagnostics, graphicsLog, resizeTrace, foregroundInterruptions }, null, 2)); throw error;
 } finally {
   if (main) { try { await main.call('app.quit'); } catch {} }
   if (graphics?.pid) graphics.kill();

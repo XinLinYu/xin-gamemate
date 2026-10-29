@@ -4,9 +4,11 @@
 #include <functional>
 #include <vector>
 #include "include/cef_render_handler.h"
+#include "include/cef_process_message.h"
 #include "overlay_protocol.h"
 
 namespace gamemate {
+inline constexpr char kTextInputStateMessage[] = "XinGameMate.TextInput.v1";
 class OffscreenView final : public CefRenderHandler {
  public:
   explicit OffscreenView(HWND window);
@@ -29,6 +31,8 @@ class OffscreenView final : public CefRenderHandler {
   int web_frames() const { return web_frames_; }
   bool resize_failed() const { return resize_failed_; }
   void PositionIme(const CefRect& bounds);
+  bool HandleTextInputMessage(CefRefPtr<CefBrowser> browser, CefRefPtr<CefProcessMessage> message);
+  bool text_input_active() const { return interactive_ && input_focused_ && !collapsed_ && (web_focused_ ? web_visible_ && web_editable_ : main_editable_); }
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override;
   bool GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) override;
   bool GetScreenPoint(CefRefPtr<CefBrowser>, int x, int y, int& screen_x, int& screen_y) override;
@@ -48,6 +52,7 @@ class OffscreenView final : public CefRenderHandler {
   CefRect expanded_view_;
   float expanded_scale_ = 1;
   bool web_focused_ = false;
+  bool input_focused_ = false, main_editable_ = false, web_editable_ = false;
   bool web_visible_ = true;
   bool tracking_mouse_ = false;
   int ui_frames_ = 0, web_frames_ = 0;

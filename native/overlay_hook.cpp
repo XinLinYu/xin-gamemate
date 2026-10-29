@@ -26,6 +26,9 @@ CreateHwndChain original_create_hwnd_chain = nullptr;
 SHORT (WINAPI* original_async_key)(int) = nullptr;
 SHORT (WINAPI* original_key_state)(int) = nullptr;
 BOOL (WINAPI* original_keyboard_state)(PBYTE) = nullptr;
+BOOL (WINAPI* original_peek_w)(LPMSG, HWND, UINT, UINT, UINT) = nullptr;
+BOOL (WINAPI* original_peek_a)(LPMSG, HWND, UINT, UINT, UINT) = nullptr;
+BOOL (WINAPI* original_translate)(const MSG*) = nullptr;
 BOOL (WINAPI* original_cursor_pos)(int, int) = nullptr;
 BOOL (WINAPI* original_clip_cursor)(const RECT*) = nullptr;
 HCURSOR (WINAPI* original_set_cursor)(HCURSOR) = nullptr;
@@ -34,6 +37,14 @@ UINT (WINAPI* original_raw_buffer)(PRAWINPUT, PUINT, UINT) = nullptr;
 WNDPROC original_window_proc = nullptr;
 HWND target_window = nullptr;
 HIMC game_ime = nullptr, overlay_ime = nullptr;
+bool ime_borrowed = false, ime_changing = false, ime_caret_owned = false, ime_caret_saved = false;
+POINT game_caret{};
+thread_local bool system_keyboard_state = false;
+struct SystemKeyboardScope {
+  bool previous;
+  explicit SystemKeyboardScope(bool enabled) : previous(system_keyboard_state) { system_keyboard_state = enabled; }
+  ~SystemKeyboardScope() { system_keyboard_state = previous; }
+};
 UINT ime_message = 0;
 SRWLOCK cursor_lock = SRWLOCK_INIT;
 RECT game_clip{};
@@ -77,6 +88,57 @@ bool Expanded(Shared* shared) {
   return shared && Read(shared->alive) && Read(shared->visible) && !Read(shared->collapsed) && Read(shared->interactive) && Read(shared->presents) > 0 && !Read(shared->render_error) && GetForegroundWindow() == target_window;
 }
 bool Interacting(Shared* shared) { return Expanded(shared) && keyboard_owned.load(); }
+void PositionIme(HWND window, Shared& shared) {
+  RECT client{}; GetClientRect(window, &client);
+  const POINT point{std::clamp(shared.left + Read(shared.ime_x), 0L, std::max(0L, client.right - 1)),
+      std::clamp(shared.top + Read(shared.ime_y), 0L, std::max(0L, client.bottom - 1))};
+  COMPOSITIONFORM composition{}; composition.dwStyle = CFS_POINT; composition.ptCurrentPos = point;
+  ImmSetCompositionWindow(overlay_ime, &composition);
+  CANDIDATEFORM candidate{}; candidate.dwStyle = CFS_CANDIDATEPOS; candidate.ptCurrentPos = point;
+  ImmSetCandidateWindow(overlay_ime, &candidate);
+  if (ime_caret_owned || ime_caret_saved) SetCaretPos(point.x, point.y);
+}
+void UpdateIme(HWND window, bool enabled) {
+  if (ime_changing) return;
+  ime_changing = true;
+  SystemKeyboardScope system_keys(true);
+  auto* shared = shared_state.load();
+  if (enabled && !ime_borrowed) {
+    const bool created = !overlay_ime;
+    if (created) overlay_ime = ImmCreateContext();
+    if (overlay_ime) {
+      ime_borrowed = true;
+      game_ime = ImmAssociateContext(window, overlay_ime);
+      if (created) {
+        DWORD conversion = 0, sentence = 0;
+        if (game_ime && ImmGetConversionStatus(game_ime, &conversion, &sentence)) {
+          ImmSetConversionStatus(overlay_ime, conversion, sentence);
+          ImmSetOpenStatus(overlay_ime, ImmGetOpenStatus(game_ime));
+        } else if (ImmIsIME(GetKeyboardLayout(0))) {
+          ImmSetConversionStatus(overlay_ime, IME_CMODE_NATIVE, 0); ImmSetOpenStatus(overlay_ime, TRUE);
+        }
+      }
+      GUITHREADINFO info{sizeof(info)};
+      ime_caret_saved = GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret == window && GetCaretPos(&game_caret);
+      if (!info.hwndCaret) ime_caret_owned = CreateCaret(window, nullptr, 1, 1) != FALSE;
+      DefWindowProcW(window, WM_IME_SETCONTEXT, TRUE, ISC_SHOWUIALL & ~ISC_SHOWUICOMPOSITIONWINDOW);
+    }
+    if (shared) InterlockedExchange(&shared->ime_error, overlay_ime ? 0 : ERROR_NOT_SUPPORTED);
+  } else if (!enabled && ime_borrowed) {
+    ImmNotifyIME(overlay_ime, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    DefWindowProcW(window, WM_IME_SETCONTEXT, FALSE, 0);
+    ime_borrowed = false;
+    ImmAssociateContext(window, game_ime); game_ime = nullptr;
+    if (ime_caret_owned) { DestroyCaret(); ime_caret_owned = false; }
+    else if (ime_caret_saved) SetCaretPos(game_caret.x, game_caret.y);
+    ime_caret_saved = false;
+  }
+  if (shared) {
+    InterlockedExchange(&shared->ime_active, ime_borrowed ? 1 : 0);
+    if (ime_borrowed) PositionIme(window, *shared);
+  }
+  ime_changing = false;
+}
 bool InsideCompanion(Shared* shared, POINT point) {
   return shared && point.x >= shared->left && point.y >= shared->top && point.x < shared->left + shared->width && point.y < shared->top + shared->height;
 }
@@ -120,7 +182,11 @@ uint32_t Modifiers() {
 }
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   Callback active;
+  // A system message-pump call can dispatch game code reentrantly. Game code
+  // must still see the input lease, while Windows/IMM can read real modifiers.
+  SystemKeyboardScope game_keys(false);
   if (message == ime_message) {
+    if (wparam == 7) { auto* shared = shared_state.load(); UpdateIme(window, Interacting(shared) && Read(shared->ime_requested)); return 1; }
     if (wparam == 4) {
       if (reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window, GWLP_WNDPROC)) == WindowProc) SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original_window_proc));
       else retained_subclass = true;
@@ -153,15 +219,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       for (auto& key : companion_keys) key = false;
       floating_pressed = false; floating_suppressed = false; floating_raw_up = false;
       for (int key = 1; key < 256; ++key) held_keys[key] = original_async_key && (original_async_key(key) & 0x8000);
-      if (!overlay_ime) { overlay_ime = ImmCreateContext(); if (overlay_ime) game_ime = ImmAssociateContext(window, overlay_ime); }
     }
     if (!wparam) {
       if (interaction_captured) EndInteractionCapture(true);
-      if (overlay_ime) { ImmAssociateContext(window, game_ime); ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
+      UpdateIme(window, false);
+      if (overlay_ime) { ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
     }
     return 1;
   }
   auto* shared = shared_state.load();
+  UpdateIme(window, Interacting(shared) && Read(shared->ime_requested));
   if (interaction_captured && (message == WM_KILLFOCUS || message == WM_CANCELMODE || message == WM_CAPTURECHANGED)) {
     companion_buttons = 0;
     EndInteractionCapture(false);
@@ -170,7 +237,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && floating_pressed)) {
     floating_pressed = false; floating_suppressed = false; floating_raw_up = false; EndFloatingCapture(false);
   }
-  if (message == WM_KILLFOCUS || message == WM_CANCELMODE) { keyboard_owned = false; companion_buttons = 0; }
+  if (message == WM_KILLFOCUS || message == WM_CANCELMODE) { keyboard_owned = false; companion_buttons = 0; UpdateIme(window, false); }
   if (Floating(shared)) {
     const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     if (message == WM_SETCURSOR && SuppressFloatingLeft()) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
@@ -209,8 +276,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   if (Expanded(shared)) {
     if (message == WM_SETCURSOR && (Interacting(shared) || OwnMouse(shared))) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
     Input input; input.message = message; input.wparam = wparam; input.lparam = lparam; input.modifiers = Modifiers();
+    if (Interacting(shared) && Read(shared->ime_requested) &&
+        (message == WM_IME_SETCONTEXT || message == WM_IME_NOTIFY || message == WM_IME_REQUEST || message == WM_INPUTLANGCHANGEREQUEST || message == WM_INPUTLANGCHANGE)) {
+      SystemKeyboardScope system_keys(true);
+      if (message == WM_IME_SETCONTEXT) lparam &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+      return DefWindowProcW(window, message, wparam, lparam);
+    }
+    if (message == WM_IME_STARTCOMPOSITION && Interacting(shared)) { if (ime_borrowed) PositionIme(window, *shared); return 0; }
     if (message == WM_IME_COMPOSITION && Interacting(shared)) {
-      const HIMC context = ImmGetContext(window);
+      const HIMC context = ime_borrowed ? ImmGetContext(window) : nullptr;
       if (context) {
         for (const auto [flag, type] : {std::pair{GCS_RESULTSTR, kImeCommit}, std::pair{GCS_COMPSTR, kImeUpdate}}) if (lparam & flag) {
           const auto bytes = ImmGetCompositionStringW(context, flag, nullptr, 0);
@@ -219,12 +293,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             ImmGetCompositionStringW(context, flag, input.text, bytes); Push(*shared, input);
           }
         }
-        COMPOSITIONFORM form{}; form.dwStyle = CFS_POINT; form.ptCurrentPos = {shared->left + Read(shared->ime_x), shared->top + Read(shared->ime_y)};
-        ImmSetCompositionWindow(context, &form); ImmReleaseContext(window, context);
+        PositionIme(window, *shared); ImmReleaseContext(window, context);
       }
       return 0;
     }
-    if (message == WM_IME_ENDCOMPOSITION && Interacting(shared)) { input.message = kImeCancel; Push(*shared, input); }
+    if (message == WM_IME_ENDCOMPOSITION && Interacting(shared)) { input.message = kImeCancel; Push(*shared, input); return 0; }
     if (message >= WM_KEYFIRST && message <= WM_KEYLAST) {
       const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
       const bool system_switch = wparam == VK_TAB && (Modifiers() & (1u << 3));
@@ -250,6 +323,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
           if (owned) { companion_buttons.fetch_or(button); suppressed_buttons.fetch_or(button); }
           else suppressed_buttons.fetch_and(~button);
           keyboard_owned = owned;
+          UpdateIme(window, owned && Read(shared->ime_requested));
           if (!owned) { Input cancel; cancel.message = kCaptureLost; Push(*shared, cancel); }
         }
       }
@@ -288,16 +362,24 @@ LRESULT CALLBACK InstallOnWindow(int code, WPARAM wparam, LPARAM lparam) {
   }
   return CallNextHookEx(nullptr, code, wparam, lparam);
 }
-SHORT WINAPI AsyncKey(int key) { Callback active; return SuppressKey(key) ? 0 : original_async_key(key); }
-SHORT WINAPI KeyState(int key) { Callback active; return SuppressKey(key) ? 0 : original_key_state(key); }
+SHORT WINAPI AsyncKey(int key) { Callback active; return !system_keyboard_state && SuppressKey(key) ? 0 : original_async_key(key); }
+SHORT WINAPI KeyState(int key) { Callback active; return !system_keyboard_state && SuppressKey(key) ? 0 : original_key_state(key); }
 BOOL WINAPI KeyboardState(PBYTE keys) {
   Callback active; const BOOL result = original_keyboard_state(keys);
-  if (result && keys) {
+  if (result && keys && !system_keyboard_state) {
     const bool keyboard = Interacting(shared_state.load()), mouse = OwnMouse(shared_state.load()), floating = SuppressFloatingLeft();
     for (int key = 1; key < 256; ++key) if (MouseButton(key) ? mouse || (key == VK_LBUTTON && floating) : keyboard) keys[key] = 0;
   }
   return result;
 }
+template<class Function, class... Arguments> BOOL SystemMessage(Function original, Arguments... arguments) {
+  Callback active;
+  SystemKeyboardScope system_keys(GetCurrentThreadId() == GetWindowThreadProcessId(target_window, nullptr));
+  return original(arguments...);
+}
+BOOL WINAPI PeekW(LPMSG message, HWND window, UINT first, UINT last, UINT remove) { return SystemMessage(original_peek_w, message, window, first, last, remove); }
+BOOL WINAPI PeekA(LPMSG message, HWND window, UINT first, UINT last, UINT remove) { return SystemMessage(original_peek_a, message, window, first, last, remove); }
+BOOL WINAPI Translate(const MSG* message) { return SystemMessage(original_translate, message); }
 BOOL WINAPI CursorPos(int x, int y) { Callback active; return Interacting(shared_state.load()) || OwnMouse(shared_state.load()) ? TRUE : original_cursor_pos(x, y); }
 BOOL WINAPI Clip(const RECT* rect) {
   Callback active;
@@ -464,6 +546,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   ok = ok && (initialized == MH_OK || initialized == MH_ERROR_ALREADY_INITIALIZED) && InstallGraphics();
   ok = ok && Hook(reinterpret_cast<void*>(GetAsyncKeyState), AsyncKey, original_async_key) &&
       Hook(reinterpret_cast<void*>(GetKeyState), KeyState, original_key_state) && Hook(reinterpret_cast<void*>(GetKeyboardState), KeyboardState, original_keyboard_state) &&
+      Hook(reinterpret_cast<void*>(PeekMessageW), PeekW, original_peek_w) && Hook(reinterpret_cast<void*>(PeekMessageA), PeekA, original_peek_a) &&
+      Hook(reinterpret_cast<void*>(TranslateMessage), Translate, original_translate) &&
       Hook(reinterpret_cast<void*>(SetCursorPos), CursorPos, original_cursor_pos) && Hook(reinterpret_cast<void*>(ClipCursor), Clip, original_clip_cursor) &&
       Hook(reinterpret_cast<void*>(SetCursor), SetCursorHook, original_set_cursor) &&
       Hook(reinterpret_cast<void*>(GetRawInputData), RawInput, original_raw_input) && Hook(reinterpret_cast<void*>(GetRawInputBuffer), RawBuffer, original_raw_buffer);
@@ -485,13 +569,20 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   }
   InterlockedExchange(&shared->error, ok ? 0 : initialization_error ? initialization_error : ERROR_NOT_SUPPORTED);
   InterlockedExchange(&shared->ready, ok ? 1 : -1);
-  bool previous_interaction = false, previous_cursor = false, previous_expanded = false;
+  bool previous_interaction = false, previous_cursor = false, previous_expanded = false, previous_ime = false;
+  LONG previous_ime_x = -1, previous_ime_y = -1;
   while (ok && Read(shared->alive) && IsWindow(target_window) && WaitForSingleObject(host, 0) == WAIT_TIMEOUT) {
     const bool expanded = Expanded(shared);
     if (expanded && !previous_expanded) keyboard_owned = true;
     if (!expanded) { keyboard_owned = false; companion_buttons = 0; }
     previous_expanded = expanded;
     const bool interactive = Interacting(shared);
+    const bool ime = interactive && Read(shared->ime_requested);
+    const LONG ime_x = Read(shared->ime_x), ime_y = Read(shared->ime_y);
+    if (ime != previous_ime || (ime && (ime_x != previous_ime_x || ime_y != previous_ime_y))) {
+      DWORD_PTR response = 0; SendMessageTimeoutW(target_window, ime_message, 7, 0, SMTO_ABORTIFHUNG, 1000, &response);
+      previous_ime = ime; previous_ime_x = ime_x; previous_ime_y = ime_y;
+    }
     if (interactive != previous_interaction) {
       if (interactive) {
         DWORD_PTR released = 0; SendMessageTimeoutW(target_window, ime_message, 2, 0, SMTO_ABORTIFHUNG, 1000, &released);
@@ -510,6 +601,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   shared_state = nullptr;
   DWORD_PTR response = 0;
   if (subclassed && IsWindow(target_window)) { SendMessageTimeoutW(target_window, ime_message, 3, 0, SMTO_ABORTIFHUNG, 1000, &response); SendMessageTimeoutW(target_window, ime_message, 0, 0, SMTO_ABORTIFHUNG, 1000, &response); }
+  InterlockedExchange(&shared->ime_active, 0);
   MH_DisableHook(MH_ALL_HOOKS);
   if (subclassed && IsWindow(target_window)) { SendMessageTimeoutW(target_window, ime_message, 4, 0, SMTO_ABORTIFHUNG, 1000, &response); if (subclass_installed.load()) retained_subclass = true; }
   while (callbacks.load()) Sleep(1);

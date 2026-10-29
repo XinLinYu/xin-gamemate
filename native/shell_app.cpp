@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "include/cef_client.h"
+#include "include/cef_dom.h"
 #include "include/cef_parser.h"
 #include "include/cef_permission_handler.h"
 #include "include/cef_scheme.h"
@@ -259,6 +260,7 @@ class ShellClient final : public CefClient,
   }
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                                  CefProcessId source, CefRefPtr<CefProcessMessage> message) override {
+    if (source == PID_RENDERER && owner_.surface() && owner_.surface()->HandleTextInputMessage(browser, message)) return true;
     return router_->OnProcessMessageReceived(browser, frame, source, message);
   }
   bool OnQuery(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int64_t query_id, const CefString& request,
@@ -1053,6 +1055,16 @@ void ShellApp::OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDict
   if (extra_info && extra_info->GetBool("trustedUi")) trusted_browsers_.insert(browser->GetIdentifier());
 }
 void ShellApp::OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) { trusted_browsers_.erase(browser->GetIdentifier()); }
+void ShellApp::OnFocusedNodeChanged(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefDOMNode> node) {
+  if (!frame) return;
+  const bool editable = node && node->IsEditable();
+  const auto bounds = editable && node->IsElement() ? node->GetElementBounds() : CefRect{};
+  auto message = CefProcessMessage::Create(kTextInputStateMessage);
+  auto args = message->GetArgumentList();
+  args->SetBool(0, editable); args->SetInt(1, bounds.x); args->SetInt(2, bounds.y); args->SetInt(3, bounds.width); args->SetInt(4, bounds.height);
+  // Native focus metadata only; external pages still receive no host bridge.
+  frame->SendProcessMessage(PID_BROWSER, message);
+}
 void ShellApp::OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) {
   if (trusted_browsers_.contains(browser->GetIdentifier()) && frame->IsMain() && IsTrustedDocument(frame->GetURL().ToString())) {
     renderer_router_->OnContextCreated(browser, frame, context);

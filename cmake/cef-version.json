@@ -4,5 +4,6 @@
   "distribution": "minimal",
   "archive": "cef_binary_152.0.14+g8a0b5b9+chromium-152.0.7977.167_windows64_minimal.tar.bz2",
   "sha1": "0bad9c7d50f2fbf508bdf47e8f885590bb4d19ae",
-  "source": "https://cef-builds.spotifycdn.com/"
+  "source": "https://cef-builds.spotifycdn.com/",
+  "mediaArchive": "cef-media-sdk-152.0.14-windows64-validated-20261029.zip"
 }

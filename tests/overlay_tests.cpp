@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
@@ -23,10 +24,45 @@ unsigned game_left_down = 0, game_left_up = 0;
 WNDPROC third_party_previous = nullptr;
 ComPtr<ID3D12Device> diagnostic_device;
 std::function<unsigned(int, int)> sample_presented_pixel;
+bool disable_game_ime = false, ime_test_prepared = false;
+HKL ime_test_layout = nullptr;
+BOOL ime_test_open = FALSE;
+DWORD ime_test_conversion = 0, ime_test_sentence = 0;
 LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   if (message == WM_APP + 100) return game_key_down ? 1 : 0;
   if (message == WM_APP + 101) return MAKELONG(game_left_down, game_left_up);
   if (message == WM_APP + 102 && sample_presented_pixel) return sample_presented_pixel(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+  if (message == WM_APP + 105) { const auto context = ImmGetContext(window); if (context) ImmReleaseContext(window, context); return context ? 1 : 0; }
+  if (message == WM_APP + 106) {
+    const auto context = ImmGetContext(window); if (!context) return 0;
+    DWORD conversion = 0, sentence = 0;
+    const bool valid = ImmGetConversionStatus(context, &conversion, &sentence) != FALSE;
+    const uint64_t state = conversion | (static_cast<uint64_t>(ImmGetOpenStatus(context) != FALSE) << 32) | (static_cast<uint64_t>(valid) << 33);
+    ImmReleaseContext(window, context); return static_cast<LRESULT>(state);
+  }
+  if (message == WM_APP + 103) {
+    std::vector<HKL> layouts(GetKeyboardLayoutList(0, nullptr));
+    GetKeyboardLayoutList(static_cast<int>(layouts.size()), layouts.data());
+    HKL chinese = nullptr;
+    for (const auto layout : layouts) if (PRIMARYLANGID(LOWORD(reinterpret_cast<uintptr_t>(layout))) == LANG_CHINESE) { chinese = layout; break; }
+    if (!chinese || ime_test_prepared) return 0;
+    const auto context = ImmGetContext(window); if (!context) return 0;
+    ime_test_layout = GetKeyboardLayout(0); ime_test_open = ImmGetOpenStatus(context);
+    ImmGetConversionStatus(context, &ime_test_conversion, &ime_test_sentence);
+    ime_test_prepared = true;
+    ActivateKeyboardLayout(chinese, 0);
+    ImmSetOpenStatus(context, TRUE);
+    ImmSetConversionStatus(context, IME_CMODE_NATIVE, 0);
+    ImmReleaseContext(window, context); return 1;
+  }
+  if (message == WM_APP + 104 && ime_test_prepared) {
+    ActivateKeyboardLayout(ime_test_layout, 0);
+    if (const auto context = ImmGetContext(window)) {
+      ImmSetConversionStatus(context, ime_test_conversion, ime_test_sentence); ImmSetOpenStatus(context, ime_test_open); ImmReleaseContext(window, context);
+    }
+    ime_test_prepared = false; return 1;
+  }
+  if (disable_game_ime && (message == WM_IME_SETCONTEXT || message == WM_IME_STARTCOMPOSITION || message == WM_IME_COMPOSITION || message == WM_IME_ENDCOMPOSITION)) return 0;
   if (message == WM_LBUTTONDOWN) ++game_left_down;
   if (message == WM_LBUTTONUP) ++game_left_up;
   if (message == WM_KEYDOWN && wparam == 'W') game_key_down = true;
@@ -393,6 +429,65 @@ int wmain(int argc, wchar_t** argv) {
       for (const wchar_t* text = argv[5]; *text; ++text) SendMessageW(window, WM_CHAR, *text, 1);
       return 0;
     }
+    if (argc == 3 && std::wstring(argv[1]) == L"--ime-context") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      if (!window || pid != std::wcstoul(argv[2], nullptr, 10)) return 2;
+      std::cout << SendMessageW(window, WM_APP + 105, 0, 0) << '\n'; return 0;
+    }
+    if ((argc == 3 || argc == 4) && std::wstring(argv[1]) == L"--type-ime") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      Check(window && pid == std::wcstoul(argv[2], nullptr, 10) && GetForegroundWindow() == window, "native IME input belongs to the foreground test target");
+      Check(SendMessageW(window, WM_APP + 103, 0, 0) != 0, "an existing Chinese keyboard layout and input context are available");
+      struct Restore { HWND window; ~Restore() { SendMessageW(window, WM_APP + 104, 0, 0); } } restore{window};
+      const auto key = [window](WORD code) {
+        if (GetForegroundWindow() != window) throw std::runtime_error("Foreground changed; native IME keystrokes were stopped");
+        INPUT input{}; input.type = INPUT_KEYBOARD; input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(code, MAPVK_VK_TO_VSC)); input.ki.dwFlags = KEYEVENTF_SCANCODE;
+        const bool down = ::SendInput(1, &input, sizeof(INPUT)) == 1;
+        Sleep(35); input.ki.dwFlags |= KEYEVENTF_KEYUP;
+        const bool up = ::SendInput(1, &input, sizeof(INPUT)) == 1;
+        if (!down || !up) throw std::runtime_error("Windows did not accept the native IME test keystrokes");
+        Sleep(60);
+      };
+      const auto type = [&](const char* text) { for (; *text; ++text) key(*text == ' ' ? VK_SPACE : static_cast<WORD>(*text - 'a' + 'A')); };
+      const auto toggle = [&]() {
+        INPUT control{}; control.type = INPUT_KEYBOARD; control.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_CONTROL, MAPVK_VK_TO_VSC)); control.ki.dwFlags = KEYEVENTF_SCANCODE;
+        if (::SendInput(1, &control, sizeof(INPUT)) != 1) throw std::runtime_error("Ctrl key was not accepted");
+        try { Sleep(35); key(VK_SPACE); }
+        catch (...) { control.ki.dwFlags |= KEYEVENTF_KEYUP; ::SendInput(1, &control, sizeof(INPUT)); throw; }
+        control.ki.dwFlags |= KEYEVENTF_KEYUP;
+        if (::SendInput(1, &control, sizeof(INPUT)) != 1) throw std::runtime_error("Ctrl key release was not accepted");
+        Sleep(250);
+      };
+      const auto native_mode = static_cast<uint64_t>(SendMessageW(window, WM_APP + 106, 0, 0));
+      type("zhongwen"); Sleep(500);
+      if (argc == 4) {
+        Check(GetForegroundWindow() == window, "IME capture belongs to the foreground fixture only");
+        RECT client{}; GetClientRect(window, &client); POINT origin{}; ClientToScreen(window, &origin);
+        const int width = client.right, height = client.bottom;
+        BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+        HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen); void* pixels = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0); HGDIOBJ previous = SelectObject(dc, bitmap);
+        const bool captured = pixels && BitBlt(dc, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT);
+        std::ofstream file(std::filesystem::path(argv[3]), std::ios::binary);
+        if (captured && file) {
+          for (int index = 0; index < width * height; ++index) static_cast<unsigned char*>(pixels)[index * 4 + 3] = 255;
+          BITMAPFILEHEADER header{}; header.bfType = 0x4d42; header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader); header.bfSize = header.bfOffBits + width * height * 4;
+          file.write(reinterpret_cast<const char*>(&header), sizeof(header)); file.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader)); file.write(static_cast<const char*>(pixels), width * height * 4);
+        }
+        SelectObject(dc, previous); DeleteObject(bitmap); DeleteDC(dc); ReleaseDC(nullptr, screen);
+        Check(captured && file.good(), "native IME composition and candidate image captured");
+      }
+      key(VK_SPACE); Sleep(500);
+      toggle();
+      const auto english_mode = static_cast<uint64_t>(SendMessageW(window, WM_APP + 106, 0, 0));
+      type("abc"); Sleep(250);
+      toggle();
+      const auto restored_mode = static_cast<uint64_t>(SendMessageW(window, WM_APP + 106, 0, 0));
+      type("ceshi "); Sleep(700);
+      std::cout << "IME_MODES " << native_mode << ' ' << english_mode << ' ' << restored_mode << '\n';
+      Check(GetForegroundWindow() == window, "native IME typing preserves the foreground game target");
+      return 0;
+    }
     if (argc == 4 && std::wstring(argv[1]) == L"--capture") {
       SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
       HWND window = FindWindowW(L"XinGameMate.CompanionWindow", nullptr);
@@ -410,9 +505,11 @@ int wmain(int argc, wchar_t** argv) {
       std::ofstream output(std::filesystem::path(argv[3]), std::ios::binary); output.write(reinterpret_cast<const char*>(&file), sizeof(file)); output.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader)); output.write(static_cast<const char*>(pixels), width * height * 4);
       SelectObject(dc, previous); DeleteObject(bitmap); DeleteDC(dc); return output ? 0 : 1;
     }
-    if (argc == 3 && std::wstring(argv[1]) == L"--serve") {
+    if ((argc == 3 || (argc == 4 && std::wstring(argv[3]) == L"--ime-disabled")) && std::wstring(argv[1]) == L"--serve") {
       const DWORD host = std::wcstoul(argv[2], nullptr, 10);
       Graphics graphics(false); ShowWindow(graphics.window, SW_SHOWDEFAULT); ShowWindow(graphics.window, SW_SHOW); FocusTarget(graphics.window);
+      disable_game_ime = argc == 4;
+      const HIMC original_ime = disable_game_ime ? ImmAssociateContext(graphics.window, nullptr) : nullptr;
       ComPtr<ID3D11Texture2D> background_buffer; ComPtr<ID3D11RenderTargetView> background_target;
       Require(graphics.chain->GetBuffer(0, IID_PPV_ARGS(&background_buffer)));
       Require(graphics.device11->CreateRenderTargetView(background_buffer.Get(), nullptr, &background_target));
@@ -431,6 +528,8 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(10);
       }
       sample_presented_pixel = {};
+      if (disable_game_ime && IsWindow(graphics.window)) ImmAssociateContext(graphics.window, original_ime);
+      disable_game_ime = false;
       return 0;
     }
     ProtocolTests();

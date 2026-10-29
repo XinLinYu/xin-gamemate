@@ -16,11 +16,17 @@ std::filesystem::path HookPath() {
   wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
   return std::filesystem::path(path).parent_path() / L"XinGameMate.Overlay.dll";
 }
-uintptr_t RemoteModule(DWORD pid, const std::wstring& name) {
+uintptr_t RemoteModule(DWORD pid, const std::wstring& name, const std::filesystem::path& expected = {}) {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
   if (snapshot == INVALID_HANDLE_VALUE) return 0;
   MODULEENTRY32W entry{sizeof(entry)}; uintptr_t result = 0;
-  if (Module32FirstW(snapshot, &entry)) do { if (_wcsicmp(entry.szModule, name.c_str()) == 0) { result = reinterpret_cast<uintptr_t>(entry.modBaseAddr); break; } } while (Module32NextW(snapshot, &entry));
+  if (Module32FirstW(snapshot, &entry)) do { if (_wcsicmp(entry.szModule, name.c_str()) == 0) {
+    if (!expected.empty() && _wcsicmp(std::filesystem::path(entry.szExePath).lexically_normal().c_str(), expected.lexically_normal().c_str()) != 0) {
+      CloseHandle(snapshot);
+      throw std::runtime_error("游戏仍加载着另一构建目录的覆盖组件，请退出游戏后重新启动再使用新版伴侣。");
+    }
+    result = reinterpret_cast<uintptr_t>(entry.modBaseAddr); break;
+  } } while (Module32NextW(snapshot, &entry));
   CloseHandle(snapshot); return result;
 }
 }
@@ -259,6 +265,7 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   if (!IsWow64Process2(process_, &machine, &native) || machine != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_AMD64) throw std::runtime_error("当前覆盖组件仅支持 Windows x64 程序。");
   const auto dll = HookPath();
   if (!std::filesystem::is_regular_file(dll)) throw std::runtime_error("原生覆盖组件缺失，请重新构建或恢复程序文件。");
+  RemoteModule(pid, dll.filename().wstring(), dll);
   const std::wstring path = dll.wstring();
   const size_t bytes = (path.size() + 1) * sizeof(wchar_t);
   void* remote_path = VirtualAllocEx(process_, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -275,7 +282,7 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   const auto wait = WaitForSingleObject(load, 3000); CloseHandle(load);
   if (wait == WAIT_OBJECT_0) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE);
   else throw std::runtime_error("覆盖组件加载超时，接入未完成。");
-  const uintptr_t module = RemoteModule(pid, dll.filename().wstring());
+  const uintptr_t module = RemoteModule(pid, dll.filename().wstring(), dll);
   if (!module) throw std::runtime_error("覆盖组件未能加载，当前环境尚未通过兼容验证。");
   HMODULE local = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
   const auto entry = local ? GetProcAddress(local, "StartOverlay") : nullptr;
@@ -328,6 +335,7 @@ void OverlaySession::Poll() {
     }
   }
   overlay::Input input;
+  InterlockedExchange(&shared_->ime_requested, surface_->text_input_active() ? 1 : 0);
   for (unsigned count = 0; count < overlay::kInputCapacity && overlay::Pop(*shared_, input); ++count) {
     if (input.message == overlay::kExpand) { if (collapsed_ && overlay::Read(shared_->visible)) RequestCollapse(false); }
     else if (host_ && host_->HandleOverlayInput(input)) {}
@@ -356,6 +364,9 @@ std::string OverlaySession::Status() {
   result->SetBool("dxgiFullscreen", shared_ && overlay::Read(shared_->fullscreen));
   result->SetInt("renderError", shared_ ? overlay::Read(shared_->render_error) : 0);
   result->SetInt("initializationError", shared_ ? overlay::Read(shared_->error) : 0);
+  result->SetBool("imeRequested", shared_ && overlay::Read(shared_->ime_requested));
+  result->SetBool("imeActive", shared_ && overlay::Read(shared_->ime_active));
+  result->SetInt("imeError", shared_ ? overlay::Read(shared_->ime_error) : 0);
   result->SetInt("inputRead", shared_ ? overlay::Read(shared_->input_read) : 0);
   result->SetInt("inputWrite", shared_ ? overlay::Read(shared_->input_write) : 0);
   result->SetInt("frameWidth", shared_ ? shared_->width : 0);

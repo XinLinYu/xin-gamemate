@@ -7,7 +7,11 @@
       "displayName": "Windows x64 / MSVC / CEF sandbox",
       "generator": "Visual Studio 17 2022",
       "architecture": "x64",
-      "binaryDir": "${sourceDir}/out/build/windows-x64"
+      "binaryDir": "${sourceDir}/out/build/windows-x64",
+      "cacheVariables": {
+        "CEF_ROOT": "${sourceDir}/.deps/cef-media",
+        "CEF_DEBUG_INFO_FLAG": "/Z7"
+      }
     }
   ],
   "buildPresets": [
