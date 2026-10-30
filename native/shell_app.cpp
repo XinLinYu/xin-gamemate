@@ -20,6 +20,7 @@
 #include "policy.h"
 #include "runtime.h"
 #include "game_library.h"
+#include "steam_metadata.h"
 #include "local_data.h"
 #include "frameless_dialog.h"
 #include "overlay_session.h"
@@ -45,7 +46,7 @@ class AssetFactory final : public CefSchemeHandlerFactory {
     std::error_code error;
     const bool cover = relative->starts_with("assets/covers/");
     const auto suffix = cover ? relative->substr(14) : *relative;
-    if (cover && (suffix.size() != 40 || !IsEntryId(suffix.substr(0, 36)) || !suffix.ends_with(".jpg"))) return nullptr;
+    if (cover && (suffix.size() != 40 || !IsEntryId(suffix.substr(0, 36)) || !(suffix.ends_with(".jpg") || suffix.ends_with(".png")))) return nullptr;
     const auto base = std::filesystem::canonical(cover ? covers_ : root_, error);
     const auto file = std::filesystem::canonical(base / suffix, error);
     if (error || !std::filesystem::is_regular_file(file, error)) return nullptr;
@@ -78,8 +79,9 @@ CefRefPtr<CefDictionaryValue> EntryJson(const GameEntry& entry) {
   result->SetString("id", entry.id);
   result->SetString("name", entry.name);
   result->SetString("source", entry.source);
-  result->SetString("cover", entry.cover.empty() ? "" : "/assets/covers/" + entry.cover);
+  result->SetString("cover", entry.cover.empty() ? "" : "/assets/covers/" + entry.cover + "?v=" + entry.metadata_at);
   result->SetBool("imported", entry.imported);
+  result->SetBool("pinned", entry.pin_order > 0);
   // Importing or dispatching a launch is not evidence of overlay compatibility.
   result->SetString("compatibility", "unverified");
   return result;
@@ -145,7 +147,13 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
     return params->GetSize() == 2 && params->GetType("id") == VTYPE_STRING && IsEntryId(params->GetString("id").ToString()) &&
         params->GetType("opacity") == VTYPE_INT && params->GetInt("opacity") >= 30 && params->GetInt("opacity") <= 100;
   }
-  const bool id_method = method == "library.open" || method == "library.remove" || method == "library.get";
+  const bool id_method = method == "library.open" || method == "library.remove" || method == "library.get" || method == "library.directory";
+  if (method == "library.pin" || method == "library.rename") {
+    if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
+    const auto params = request->GetDictionary("params");
+    if (params->GetSize() != 2 || params->GetType("id") != VTYPE_STRING || !IsEntryId(params->GetString("id").ToString())) return false;
+    return method == "library.pin" ? params->GetType("pinned") == VTYPE_BOOL : params->GetType("name") == VTYPE_STRING && params->GetString("name").ToString().size() <= 480;
+  }
   if (!(id_method || method == "library.import" || method == "settings.set" || method == "window.resolveClose")) return request->GetSize() == 2;
   if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
   const auto params = request->GetDictionary("params");
@@ -285,7 +293,7 @@ class ShellClient final : public CefClient,
       return true;
     }
     const auto method = dictionary->GetString("method").ToString();
-    if (owner_.surface() && (method == "library.scanSteam" || method == "library.pickManual" || method == "library.import")) {
+    if (owner_.surface() && (method == "library.scanSteam" || method == "library.pickManual" || method == "library.pickSteam" || method == "library.refreshSteam" || method == "library.import")) {
       Log("bridge.denied_import_context"); callback->Failure(403, "请从主界面导入游戏。"); return true;
     }
     try {
@@ -325,20 +333,25 @@ class ShellClient final : public CefClient,
       callback->Success("{}");
       PostMessageW(owner_.handle(), WM_APP + 2, 0, 0);
     } else if (method == "library.scanSteam") {
-      pending_[query_id] = callback;
-      CefRefPtr<ShellClient> self = this;
-      auto library = library_;
-      if (!CefPostTask(TID_FILE_BACKGROUND, base::BindOnce([](CefRefPtr<ShellClient> self, std::shared_ptr<GameLibrary> library, int64_t query_id) {
-        std::string result, error;
-        try { result = EntriesJson(library->ScanSteam()); }
-        catch (const std::exception& reason) { error = reason.what(); Log("library.scan_failed"); }
-        CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellClient> self, int64_t query_id, std::string result, std::string error) {
-          auto pending = self->pending_.extract(query_id);
-          if (pending.empty()) return;
-          if (error.empty()) pending.mapped()->Success(result);
-          else pending.mapped()->Failure(500, error);
-        }, self, query_id, result, error));
-      }, self, library, query_id))) { pending_.erase(query_id); callback->Failure(500, "无法开始扫描，请重试。"); }
+      ScanSteam(query_id, callback);
+    } else if (method == "library.pickSteam") {
+      CefSetOSModalLoop(true);
+      bool selected = false;
+      try { selected = library_->PickSteamLibrary(owner_.handle()); }
+      catch (...) { CefSetOSModalLoop(false); throw; }
+      CefSetOSModalLoop(false);
+      if (selected) ScanSteam(query_id, callback);
+      else callback->Success("null");
+    } else if (method == "library.refreshSteam") {
+      app_.StartMetadata(true); callback->Success("{}");
+    } else if (method == "library.steamStatus") {
+      auto result = CefDictionaryValue::Create(); auto issues = CefListValue::Create();
+      const auto warnings = library_->SteamScanIssues();
+      for (size_t index = 0; index < warnings.size(); ++index) issues->SetString(index, warnings[index]);
+      result->SetList("issues", issues);
+      const auto entries = CefParseJSON(EntriesJson(library_->SteamCandidates()), JSON_PARSER_RFC);
+      result->SetList("entries", entries->GetList());
+      auto value = CefValue::Create(); value->SetDictionary(result); callback->Success(CefWriteJSON(value, JSON_WRITER_DEFAULT));
     } else if (method == "library.pickManual") {
       pending_[query_id] = callback;
       callback = nullptr;
@@ -364,6 +377,15 @@ class ShellClient final : public CefClient,
       std::vector<std::string> ids;
       for (size_t index = 0; index < values->GetSize(); ++index) ids.push_back(values->GetString(index).ToString());
       callback->Success(EntriesJson(library_->Import(ids, params->HasKey("name") ? params->GetString("name").ToString() : "")));
+      app_.LibraryChanged(); app_.StartMetadata();
+    } else if (method == "library.rename" || method == "library.pin") {
+      const auto params = dictionary->GetDictionary("params");
+      const auto id = params->GetString("id").ToString();
+      if (method == "library.rename") library_->Rename(id, params->GetString("name").ToString());
+      else library_->Pin(id, params->GetBool("pinned"));
+      callback->Success(EntriesJson(library_->List())); app_.LibraryChanged();
+    } else if (method == "library.directory") {
+      library_->OpenDirectory(owner_.handle(), dictionary->GetDictionary("params")->GetString("id").ToString()); callback->Success("{}");
     } else if (method == "library.open") {
       const auto id = dictionary->GetDictionary("params")->GetString("id").ToString();
       Log("game.open_requested");
@@ -505,6 +527,21 @@ class ShellClient final : public CefClient,
   }
 
  private:
+  void ScanSteam(int64_t query_id, CefRefPtr<Callback> callback) {
+    pending_[query_id] = callback;
+    CefRefPtr<ShellClient> self = this;
+    if (!CefPostTask(TID_FILE_BACKGROUND, base::BindOnce([](CefRefPtr<ShellClient> self, std::shared_ptr<GameLibrary> library, int64_t query_id) {
+      std::string result, error;
+      try { result = EntriesJson(library->ScanSteam()); }
+      catch (const std::exception& reason) { error = reason.what(); Log("library.scan_failed"); }
+      CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellClient> self, int64_t query_id, std::string result, std::string error) {
+        auto pending = self->pending_.extract(query_id);
+        if (pending.empty()) return;
+        if (error.empty()) { pending.mapped()->Success(result); self->app_.LibraryChanged(); self->app_.StartMetadata(); }
+        else pending.mapped()->Failure(500, error);
+      }, self, query_id, result, error));
+    }, self, library_, query_id))) { pending_.erase(query_id); callback->Failure(500, "无法开始扫描，请重试。"); }
+  }
   ~ShellClient() override { router_->RemoveHandler(this); }
   HostWindow& owner_;
   ShellApp& app_;
@@ -525,6 +562,31 @@ void ShellApp::RecordsChanged(const std::string& id, bool removed) {
   if (companion_) companion_->RecordsChanged(id, removed);
 }
 
+void ShellApp::LibraryChanged(bool metadata_failed, bool metadata_complete) {
+  if (window_) window_->LibraryChanged(metadata_failed, metadata_complete);
+  if (companion_) companion_->LibraryChanged(metadata_failed, metadata_complete);
+}
+void ShellApp::StartMetadata(bool scan) {
+  if (quitting_) return;
+  if (metadata_running_) { metadata_pending_ = true; return; }
+  if (!metadata_thread_) metadata_thread_ = CefThread::CreateThread("Steam metadata", TP_NORMAL, ML_TYPE_DEFAULT, true, COM_INIT_MODE_NONE);
+  if (!metadata_thread_) throw std::runtime_error("无法创建游戏资料更新任务，请重试。");
+  metadata_running_ = true;
+  CefRefPtr<ShellApp> self = this;
+  const auto library = library_; const auto cancelled = metadata_cancelled_;
+  if (!metadata_thread_->GetTaskRunner()->PostTask(CefCreateClosureTask(base::BindOnce([](CefRefPtr<ShellApp> self, std::shared_ptr<GameLibrary> library, std::shared_ptr<std::atomic<bool>> cancelled, bool scan) {
+    bool complete = false;
+    try { if (scan && !cancelled->load()) library->RefreshSteamLocal(); complete = RefreshSteamMetadata(*library, *cancelled); }
+    catch (const std::exception&) { Log("library.metadata_refresh_failed"); }
+    CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellApp> self, bool complete) {
+      self->metadata_running_ = false;
+      if (self->quitting_) return;
+      self->LibraryChanged(!complete, true);
+      if (self->metadata_pending_) { self->metadata_pending_ = false; self->StartMetadata(); }
+    }, self, complete));
+  }, self, library, cancelled, scan)))) { metadata_running_ = false; throw std::runtime_error("无法开始游戏资料更新，请重试。"); }
+}
+
 void ShellApp::Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data, bool test_mode) {
   instance_ = instance;
   assets_ = std::move(assets);
@@ -532,6 +594,8 @@ void ShellApp::Configure(HINSTANCE instance, std::filesystem::path assets, std::
   test_mode_ = test_mode;
 }
 void ShellApp::ReleaseWindow() {
+  *metadata_cancelled_ = true;
+  if (metadata_thread_) { metadata_thread_->Stop(); metadata_thread_ = nullptr; }
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   if (launch_thread_) { launch_thread_->Stop(); launch_thread_ = nullptr; }
@@ -1029,6 +1093,7 @@ void ShellApp::RequestQuit() {
   if (quitting_) return;
   if (companion_) { try { companion_->SavePlacement(); } catch (const std::exception&) { Log("companion.settings_exit_save_failed"); } }
   quitting_ = true;
+  *metadata_cancelled_ = true;
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   pending_token_.clear(); pending_target_.reset(); active_target_.reset();

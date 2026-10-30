@@ -23,6 +23,13 @@ int main() {
   check(AssetPath(std::string(kUiOrigin) + "/assets/xingamemate-icon.png").has_value(), "PNG brand asset");
   check(AssetPath(std::string(kUiOrigin) + "/assets/covers/12345678-1234-1234-1234-123456789abc.jpg").has_value(), "local cover asset");
   check(IsEntryId("12345678-1234-1234-1234-123456789abc"), "stable game ID");
+  check(AssetPath(std::string(kUiOrigin) + "/assets/covers/12345678-1234-1234-1234-123456789abc.png?v=123").has_value(), "cover revision reloads through the same protected handler");
+  check(!AssetPath(std::string(kUiOrigin) + "/assets/covers/12345678-1234-1234-1234-123456789abc.jpg?v=../secret"), "cover query cannot address other files");
+  check(SteamAssetPath("42", "steam/apps/42/${FILENAME}?t=123", "resource/library_schinese.jpg") == "/store_item_assets/steam/apps/42/resource/library_schinese.jpg?t=123", "Steam asset preserves the returned per-resource path");
+  for (const char* file : {"../other.jpg", "https://evil.test/a.jpg", "%2e%2e/private.jpg", "a\\b.jpg", "//evil.test/a.jpg", "x.jpg\r\nHeader:value"}) check(!SteamAssetPath("42", "steam/apps/42/${FILENAME}", file), "untrusted Steam asset path rejected");
+  check(!SteamAssetPath("42", "steam/apps/43/${FILENAME}", "cover.jpg"), "Steam image must match the requested AppID");
+  check(!SteamAssetPath("42", "steam/apps/42/no-placeholder.jpg", "cover.jpg"), "unknown Steam asset format is not guessed");
+  for (const char* method : {"library.pin", "library.rename", "library.directory", "library.pickSteam", "library.steamStatus", "library.refreshSteam"}) check(IsAllowedMethod(method), method);
   check(!IsEntryId("../../private-file"), "game IDs cannot address paths");
   check(!IsEntryId("12345678_1234-1234-1234-123456789abc"), "malformed ID rejected");
   check(IsDataKey("records.memo-1"), "bounded data key");

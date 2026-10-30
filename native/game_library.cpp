@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cwctype>
 #include <fstream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include "runtime.h"
 #include "local_data.h"
@@ -112,27 +114,51 @@ KeyValue ReadVdf(const std::filesystem::path& file) {
     KeyValue node;
     while (cursor < text.size()) {
       const auto key = token();
-      if (key.empty() || key == "}") break;
+      if (key == "}") { if (!depth) throw std::runtime_error("Steam 清单括号不匹配。"); return node; }
+      if (key.empty()) break;
       const auto value = token();
       if (value == "{") node.children[key] = self(self, depth + 1);
       else node.children[key].value = value;
     }
+    if (depth) throw std::runtime_error("Steam 游戏清单不完整，请稍后重新扫描。");
     return node;
   };
   return parse(parse, 0);
 }
 
-std::filesystem::path SteamRoot() {
+std::vector<std::filesystem::path> SteamRoots() {
+  std::vector<std::filesystem::path> roots;
   wchar_t path[32768]{};
   DWORD bytes = sizeof(path);
-  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, path, &bytes) == ERROR_SUCCESS) return path;
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, path, &bytes) == ERROR_SUCCESS) roots.emplace_back(path);
   bytes = sizeof(path);
-  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, nullptr, path, &bytes) == ERROR_SUCCESS) return path;
-  return {};
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, nullptr, path, &bytes) == ERROR_SUCCESS) roots.emplace_back(path);
+  return roots;
 }
 
 GameEntry ReadEntry(Statement& query) {
-  return {query.Text(0), query.Text(1), query.Text(2), query.Text(3), query.Text(4), query.Text(5), true};
+  return {query.Text(0), query.Text(1), query.Text(2), query.Text(3), query.Text(4), query.Text(5), true,
+          query.Text(6), query.Number(7) != 0, query.Number(8), query.Text(9)};
+}
+std::filesystem::path CachedSteamCover(const std::map<std::string, std::filesystem::path>& caches, const std::string& app_id) {
+  for (const auto* language : {L"_schinese", L"_tchinese", L"", L"_english"}) {
+    for (const auto* extension : {L".jpg", L".png"}) {
+      const auto name = std::wstring(L"library_600x900") + language + extension;
+      for (const auto& cache : caches) for (const auto& image : {cache.second / app_id / name, cache.second / (Wide(app_id) + L"_" + name)}) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(image, error)) continue;
+        const auto size = std::filesystem::file_size(image, error);
+        if (!error && size > 0 && size <= 12 * 1024 * 1024) return image;
+      }
+    }
+  }
+  return {};
+}
+std::string Timestamp() { return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()); }
+void ValidateName(const std::string& name) {
+  const auto display = Wide(name);
+  if (name.size() > 480 || display.empty() || display.size() > 120 || std::all_of(display.begin(), display.end(), iswspace) ||
+      std::any_of(display.begin(), display.end(), [](wchar_t c) { return c < 32; })) throw std::runtime_error("请填写 1 至 120 字的游戏名称。");
 }
 void SaveProcessBinding(sqlite3* database, const std::string& id, const std::string& path) {
   Statement remove(database, "DELETE FROM entry_data WHERE key GLOB 'recognition.*' AND value=?");
@@ -143,6 +169,11 @@ void SaveProcessBinding(sqlite3* database, const std::string& id, const std::str
 }  // namespace
 
 std::string CanonicalProgramPath(const std::filesystem::path& path) { return Identity(path); }
+bool IsPlatformProgram(const std::filesystem::path& path) {
+  auto name = path.stem().wstring();
+  std::transform(name.begin(), name.end(), name.begin(), towlower);
+  return name == L"steam" || name == L"steamwebhelper" || name == L"epicgameslauncher" || name == L"galaxyclient";
+}
 
 std::filesystem::path ResolveLaunchProgram(const GameEntry& entry) {
   if (entry.source != "manual") return {};
@@ -164,7 +195,7 @@ GameLibrary::~GameLibrary() = default;
 
 std::vector<GameEntry> GameLibrary::List() {
   std::lock_guard lock(mutex_);
-  Statement query(database_, "SELECT id,name,source,launch,identity,cover FROM games ORDER BY rowid");
+  Statement query(database_, "SELECT id,name,source,launch,identity,cover,source_name,custom_name,pin_order,metadata_at FROM games ORDER BY pin_order DESC,rowid");
   std::vector<GameEntry> result;
   while (query.Row()) result.push_back(ReadEntry(query));
   return result;
@@ -174,66 +205,223 @@ GameEntry GameLibrary::Remember(GameEntry entry) {
   const auto manual_identity = entry.source == "manual" ? ManualIdentity(Wide(entry.launch)) : std::string{};
   for (const auto& existing : List()) {
     if (existing.identity == entry.identity || (entry.source == "manual" && existing.source == "manual" &&
-        ManualIdentity(Wide(existing.launch)) == manual_identity)) { entry.id = existing.id; entry.name = existing.name; entry.imported = true; break; }
+        ManualIdentity(Wide(existing.launch)) == manual_identity)) {
+      if (entry.source == "steam") {
+        // Legacy rows did not distinguish source titles from player aliases.
+        Statement update(database_, "UPDATE games SET source_name=?,custom_name=CASE WHEN source_name='' AND name<>? THEN 1 ELSE custom_name END WHERE id=?");
+        update.Bind(1, entry.name); update.Bind(2, entry.name); update.Bind(3, existing.id); update.Row();
+      }
+      entry = Find(existing.id); break;
+    }
   }
   if (entry.id.empty()) entry.id = NewId();
   candidates_[entry.id] = entry;
   return entry;
 }
 
-std::vector<GameEntry> GameLibrary::ScanSteam() { return ScanSteamAt(SteamRoot()); }
+std::vector<GameEntry> GameLibrary::ScanSteam() {
+  std::lock_guard lock(mutex_);
+  auto roots = SteamRoots();
+  std::istringstream saved(Preference("steamLibraries", ""));
+  for (std::string path; std::getline(saved, path);) if (!path.empty()) roots.emplace_back(Wide(path));
+  return ScanSteamRoots(roots);
+}
 
 std::vector<GameEntry> GameLibrary::ScanSteamAt(const std::filesystem::path& root) {
+  return ScanSteamRoots(root.empty() ? std::vector<std::filesystem::path>{} : std::vector<std::filesystem::path>{root});
+}
+
+std::vector<GameEntry> GameLibrary::ScanSteamRoots(const std::vector<std::filesystem::path>& roots) {
   std::lock_guard lock(mutex_);
   std::erase_if(candidates_, [](const auto& candidate) { return candidate.second.source == "steam"; });
+  scan_issues_.clear();
   std::vector<GameEntry> result;
-  if (root.empty()) return result;
-  std::set<std::filesystem::path> libraries{root};
-  const auto folders = ReadVdf(root / L"steamapps" / L"libraryfolders.vdf").At("libraryfolders");
-  for (const auto& [key, folder] : folders.children) {
-    if (key.empty() || key.find_first_not_of("0123456789") != key.npos) continue;
-    const auto& path = folder.At("path").value.empty() ? folder.value : folder.At("path").value;
-    if (!path.empty()) libraries.insert(Wide(path));
+  std::map<std::string, std::filesystem::path> libraries, caches;
+  for (auto root : roots) {
+    try {
+      if (_wcsicmp(root.filename().c_str(), L"steamapps") == 0) root = root.parent_path();
+      libraries.emplace(Identity(root), root);
+      caches.emplace(Identity(root), root / L"appcache/librarycache");
+      const auto index = root / L"steamapps/libraryfolders.vdf";
+      const auto folders = ReadVdf(index).At("libraryfolders");
+      std::error_code index_error;
+      if (std::filesystem::is_regular_file(index, index_error) && folders.children.empty()) throw std::runtime_error("Unreadable library index");
+      for (const auto& [key, folder] : folders.children) {
+        if (key.empty() || key.find_first_not_of("0123456789") != key.npos) continue;
+        const auto& path = folder.At("path").value.empty() ? folder.value : folder.At("path").value;
+        if (!path.empty()) { const std::filesystem::path location(Wide(path)); libraries.emplace(Identity(location), location); }
+      }
+    } catch (const std::exception&) { scan_issues_.push_back(Utf8(root.wstring()) + "：安装库清单无法读取，请重试或选择库目录补扫。"); Log("library.steam_index_failed"); }
   }
+  if (libraries.empty()) scan_issues_.push_back("未找到 Steam 安装位置，请选择 Steam 或安装库目录补扫。");
   std::set<std::string> found;
-  for (const auto& library : libraries) {
+  for (const auto& [key, library] : libraries) {
     std::error_code error;
     const auto apps = library / L"steamapps";
-    auto files = std::filesystem::directory_iterator(apps, std::filesystem::directory_options::skip_permission_denied, error);
-    if (error) { Log("library.steam_folder_unavailable", error.value()); continue; }
-    for (const auto& file : files) {
-      const auto filename = file.path().filename().string();
+    auto files = std::filesystem::directory_iterator(apps, error);
+    if (error) { scan_issues_.push_back(Utf8(library.wstring()) + "：安装库不可访问，请检查磁盘与权限。"); Log("library.steam_folder_unavailable", error.value()); continue; }
+    for (; files != std::filesystem::directory_iterator{}; files.increment(error)) {
+      if (error) break;
+      const auto& file = *files;
+      const auto filename = Utf8(file.path().filename().wstring());
       if (!filename.starts_with("appmanifest_") || file.path().extension() != L".acf") continue;
-      const auto app = ReadVdf(file.path()).At("AppState");
-      const auto app_id = app.At("appid").value;
-      const auto name = app.At("name").value;
-      const auto folder = std::filesystem::path(Wide(app.At("installdir").value));
-      if (app_id.empty() || app_id.size() > 10 || app_id.find_first_not_of("0123456789") != app_id.npos || name.empty() || folder.empty() || folder.is_absolute()) continue;
-      unsigned app_number = 0, state_number = 0;
-      const auto& state = app.At("StateFlags").value;
-      const auto parsed_app = std::from_chars(app_id.data(), app_id.data() + app_id.size(), app_number);
-      const auto parsed_state = std::from_chars(state.data(), state.data() + state.size(), state_number);
-      if (parsed_app.ec != std::errc{} || !app_number || parsed_state.ec != std::errc{} || parsed_state.ptr != state.data() + state.size() || !(state_number & 4)) continue;
-      const auto common = std::filesystem::weakly_canonical(apps / L"common", error);
-      const auto install = std::filesystem::weakly_canonical(common / folder, error);
-      const auto relative = install.lexically_relative(common);
-      if (error || relative.empty() || *relative.begin() == L".." || !std::filesystem::is_directory(install, error)) continue;
-      const auto identity = "steam:" + Identity(install);
-      if (!found.insert(identity).second) continue;
-      GameEntry entry{{}, name, "steam", "steam://run/" + app_id, identity};
-      entry = Remember(entry);
-      for (const auto& image : {root / L"appcache" / L"librarycache" / app_id / L"library_600x900.jpg",
-                               root / L"appcache" / L"librarycache" / (app_id + "_library_600x900.jpg")}) {
-        if (!std::filesystem::is_regular_file(image, error) || std::filesystem::file_size(image, error) > 12 * 1024 * 1024) continue;
-        const auto target = entry.id + ".jpg";
-        std::filesystem::copy_file(image, data_ / L"covers" / target, std::filesystem::copy_options::overwrite_existing, error);
-        if (!error) { entry.cover = target; candidates_[entry.id] = entry; break; }
-      }
-      result.push_back(entry);
+      try {
+        const auto app = ReadVdf(file.path()).At("AppState");
+        if (app.children.empty()) throw std::runtime_error("Unreadable manifest");
+        const auto app_id = app.At("appid").value;
+        const auto name = app.At("name").value;
+        const auto folder = std::filesystem::path(Wide(app.At("installdir").value));
+        if (app_id.empty() || app_id.size() > 10 || app_id.find_first_not_of("0123456789") != app_id.npos || name.empty() || folder.empty() || folder.is_absolute()) continue;
+        unsigned app_number = 0, state_number = 0;
+        const auto& state = app.At("StateFlags").value;
+        const auto parsed_app = std::from_chars(app_id.data(), app_id.data() + app_id.size(), app_number);
+        const auto parsed_state = std::from_chars(state.data(), state.data() + state.size(), state_number);
+        if (parsed_app.ec != std::errc{} || !app_number || parsed_state.ec != std::errc{} || parsed_state.ptr != state.data() + state.size() || !(state_number & 4)) continue;
+        const auto common = std::filesystem::weakly_canonical(apps / L"common", error);
+        const auto install = std::filesystem::weakly_canonical(common / folder, error);
+        const auto relative = install.lexically_relative(common);
+        if (error || relative.empty() || *relative.begin() == L".." || !std::filesystem::is_directory(install, error)) continue;
+        const auto identity = "steam:" + Identity(install);
+        if (!found.insert(identity).second) continue;
+        GameEntry entry{{}, name, "steam", "steam://run/" + app_id, identity};
+        entry.source_name = name;
+        entry = Remember(entry);
+        if (entry.cover.empty() || !std::filesystem::is_regular_file(data_ / L"covers" / entry.cover, error)) {
+          const auto image = CachedSteamCover(caches, app_id);
+          if (!image.empty()) {
+            const auto target = entry.id + image.extension().string();
+            std::filesystem::copy_file(image, data_ / L"covers" / target, std::filesystem::copy_options::overwrite_existing, error);
+            if (!error) {
+              entry.cover = target;
+              if (entry.imported) { Statement update(database_, "UPDATE games SET cover=? WHERE id=?"); update.Bind(1, target); update.Bind(2, entry.id); update.Row(); }
+            } else Log("library.cover_copy_failed", error.value());
+          }
+        }
+        candidates_[entry.id] = entry;
+        result.push_back(entry);
+        } catch (const std::exception&) { scan_issues_.push_back(Utf8(file.path().wstring()) + "：清单无法读取，已继续扫描其他游戏。"); Log("library.steam_manifest_failed"); }
     }
+    if (error) { scan_issues_.push_back(Utf8(library.wstring()) + "：扫描未完成，请重新扫描。"); Log("library.steam_enumeration_failed", error.value()); }
   }
   std::sort(result.begin(), result.end(), [](const auto& first, const auto& second) { return first.name < second.name; });
   return result;
+}
+
+bool GameLibrary::PickSteamLibrary(HWND owner) {
+  Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) throw std::runtime_error("无法打开目录选择器。");
+  dialog->SetTitle(L"选择 Steam 或安装库目录");
+  dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+  HRESULT result;
+  { const FramelessDialog chrome; result = dialog->Show(owner); }
+  if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return false;
+  if (FAILED(result)) throw std::runtime_error("目录选择失败，请重试。");
+  Microsoft::WRL::ComPtr<IShellItem> item;
+  PWSTR selected = nullptr;
+  if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &selected))) throw std::runtime_error("无法读取所选目录。");
+  std::filesystem::path root(selected); CoTaskMemFree(selected);
+  if (_wcsicmp(root.filename().c_str(), L"steamapps") == 0) root = root.parent_path();
+  std::error_code error;
+  if (!std::filesystem::is_directory(root / L"steamapps", error)) throw std::runtime_error("所选目录不包含 steamapps，请选择 Steam 或安装库目录。");
+  std::lock_guard lock(mutex_);
+  auto saved = Preference("steamLibraries", "");
+  const auto path = Identity(root);
+  std::istringstream lines(saved); bool present = false;
+  for (std::string line; std::getline(lines, line);) if (line == path) present = true;
+  if (!present) {
+    if (!saved.empty()) saved += '\n'; saved += path;
+    Statement save(database_, "INSERT INTO preferences(key,value) VALUES('steamLibraries',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"); save.Bind(1, saved); save.Row();
+  }
+  return true;
+}
+
+std::vector<std::string> GameLibrary::SteamScanIssues() { std::lock_guard lock(mutex_); return scan_issues_; }
+void GameLibrary::RefreshSteamLocal() {
+  std::lock_guard lock(mutex_);
+  auto candidates = std::move(candidates_);
+  try { ScanSteam(); }
+  catch (...) { candidates_ = std::move(candidates); throw; }
+  candidates_ = std::move(candidates);
+  for (auto& [id, entry] : candidates_) if (entry.imported) entry = Find(id);
+}
+std::vector<GameEntry> GameLibrary::SteamCandidates() {
+  std::lock_guard lock(mutex_); std::vector<GameEntry> result;
+  for (const auto& [id, entry] : candidates_) if (entry.source == "steam") result.push_back(entry);
+  std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+  return result;
+}
+
+std::vector<GameEntry> GameLibrary::MetadataTargets() {
+  std::lock_guard lock(mutex_);
+  std::map<std::string, GameEntry> entries = candidates_;
+  for (const auto& entry : List()) entries[entry.id] = entry;
+  std::vector<GameEntry> result; std::error_code error;
+  for (const auto& [id, entry] : entries) if (entry.source == "steam" && entry.identity.starts_with("steam:") &&
+      (entry.metadata_at == "0" || entry.cover.empty() || !std::filesystem::is_regular_file(data_ / L"covers" / entry.cover, error))) {
+    auto target = entry;
+    if (!target.cover.empty() && !std::filesystem::is_regular_file(data_ / L"covers" / target.cover, error)) target.cover.clear();
+    result.push_back(target);
+  }
+  return result;
+}
+
+bool GameLibrary::ApplySteamMetadata(const std::string& id, const std::string& name, const std::string& jpeg) {
+  const auto display = Wide(name);
+  if (display.empty() || std::all_of(display.begin(), display.end(), iswspace)) throw std::runtime_error("Steam 返回的游戏名称为空。");
+  std::lock_guard lock(mutex_);
+  Statement exists(database_, "SELECT 1 FROM games WHERE id=?"); exists.Bind(1, id);
+  const bool imported = exists.Row();
+  if (!imported && !candidates_.contains(id)) return false;
+  auto entry = imported ? Find(id) : candidates_.at(id);
+  if (entry.source != "steam") return false;
+  // If the legacy source title cannot be recovered, preserve its possible alias.
+  if (entry.source_name.empty() && imported) entry.custom_name = true;
+  if (!entry.custom_name) entry.name = name;
+  if (!jpeg.empty()) {
+    const auto target = data_ / L"covers" / (id + ".jpg");
+    auto temporary = target; temporary += L".pending";
+    { std::ofstream file(temporary, std::ios::binary); file.write(jpeg.data(), static_cast<std::streamsize>(jpeg.size())); if (!file) throw std::runtime_error("无法保存游戏封面，请检查磁盘与权限。"); }
+    if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { Log("library.cover_save_failed", GetLastError()); std::error_code error; std::filesystem::remove(temporary, error); throw std::runtime_error("无法保存游戏封面，请重试。"); }
+    entry.cover = id + ".jpg";
+  }
+  entry.metadata_at = Timestamp();
+  if (imported) {
+    Statement save(database_, "UPDATE games SET name=?,custom_name=?,cover=?,metadata_at=? WHERE id=?");
+    save.Bind(1, entry.name); save.Bind(2, entry.custom_name ? "1" : "0"); save.Bind(3, entry.cover); save.Bind(4, entry.metadata_at); save.Bind(5, id); save.Row();
+  }
+  if (candidates_.contains(id)) candidates_[id] = entry;
+  return true;
+}
+
+void GameLibrary::Rename(const std::string& id, const std::string& name) {
+  ValidateName(name); std::lock_guard lock(mutex_); Find(id);
+  Statement save(database_, "UPDATE games SET name=?,custom_name=1 WHERE id=?"); save.Bind(1, name); save.Bind(2, id); save.Row();
+  if (candidates_.contains(id)) candidates_[id] = Find(id);
+}
+void GameLibrary::Pin(const std::string& id, bool pinned) {
+  std::lock_guard lock(mutex_); Find(id);
+  Statement save(database_, pinned ? "UPDATE games SET pin_order=(SELECT COALESCE(MAX(pin_order),0)+1 FROM games) WHERE id=?" : "UPDATE games SET pin_order=0 WHERE id=?"); save.Bind(1, id); save.Row();
+}
+std::filesystem::path GameLibrary::GameDirectory(const std::string& id) {
+  const auto entry = Find(id);
+  std::filesystem::path directory;
+  if (entry.source == "steam" && entry.identity.starts_with("steam:")) directory = Wide(entry.identity.substr(6));
+  else if (entry.source == "manual") {
+    const auto program = ResolveLaunchProgram(entry);
+    std::error_code error;
+    if (program.empty() || !std::filesystem::is_regular_file(program, error)) throw std::runtime_error("游戏程序不存在或不可访问，暂时无法确定游戏目录。");
+    if (IsPlatformProgram(program)) throw std::runtime_error("该入口通过平台客户端启动游戏，暂时无法确定实际游戏目录。");
+    if (!program.empty()) directory = program.parent_path();
+  }
+  std::error_code error;
+  if (!directory.is_absolute() || !std::filesystem::is_directory(directory, error)) throw std::runtime_error("游戏目录不存在或不可访问，请检查磁盘、权限或安装位置。");
+  return directory;
+}
+void GameLibrary::OpenDirectory(HWND owner, const std::string& id) {
+  const auto directory = GameDirectory(id);
+  SHELLEXECUTEINFOW request{sizeof(request)};
+  request.fMask = SEE_MASK_FLAG_NO_UI; request.hwnd = owner; request.lpVerb = L"open"; request.lpFile = directory.c_str(); request.nShow = SW_SHOWNORMAL;
+  if (!ShellExecuteExW(&request)) { Log("library.directory_open_failed", GetLastError()); throw std::runtime_error("无法打开游戏目录，请检查目录权限后重试。"); }
 }
 
 std::optional<GameEntry> GameLibrary::PickManual(HWND owner) {
@@ -283,9 +471,10 @@ std::vector<GameEntry> GameLibrary::Import(const std::vector<std::string>& ids, 
   try {
     for (const auto& id : ids) {
       const auto& entry = candidates_.at(id);
-      Statement insert(database_, "INSERT OR IGNORE INTO games(id,name,source,launch,identity,cover) VALUES(?,?,?,?,?,?)");
+      Statement insert(database_, "INSERT OR IGNORE INTO games(id,name,source,launch,identity,cover,source_name,custom_name,metadata_at) VALUES(?,?,?,?,?,?,?,?,?)");
       insert.Bind(1, entry.id); insert.Bind(2, ids.size() == 1 && !name.empty() ? name : entry.name);
       insert.Bind(3, entry.source); insert.Bind(4, entry.launch); insert.Bind(5, entry.identity); insert.Bind(6, entry.cover);
+      insert.Bind(7, entry.source_name); insert.Bind(8, !name.empty() || entry.custom_name ? "1" : "0"); insert.Bind(9, entry.metadata_at);
       insert.Row();
       if (!matched_path.empty()) SaveProcessBinding(database_, entry.id, matched_path);
     }
@@ -296,7 +485,7 @@ std::vector<GameEntry> GameLibrary::Import(const std::vector<std::string>& ids, 
 
 GameEntry GameLibrary::Find(const std::string& id) {
   std::lock_guard lock(mutex_);
-  Statement query(database_, "SELECT id,name,source,launch,identity,cover FROM games WHERE id=?");
+  Statement query(database_, "SELECT id,name,source,launch,identity,cover,source_name,custom_name,pin_order,metadata_at FROM games WHERE id=?");
   query.Bind(1, id);
   if (!query.Row()) throw std::runtime_error("该游戏已不在游戏库中，请刷新后重试。");
   return ReadEntry(query);
@@ -314,8 +503,7 @@ void GameLibrary::Remove(const std::string& id) {
   candidates_.erase(id);
   if (!entry.cover.empty()) {
     std::error_code error;
-    std::filesystem::remove(data_ / L"covers" / (entry.id + ".jpg"), error);
-    if (error) Log("library.cover_cleanup_failed", error.value());
+    for (const auto* extension : {".jpg", ".png"}) { std::filesystem::remove(data_ / L"covers" / (entry.id + extension), error); if (error) Log("library.cover_cleanup_failed", error.value()); }
   }
 }
 

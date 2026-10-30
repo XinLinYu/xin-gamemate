@@ -84,7 +84,7 @@ try {
   companion = await connect('#entry');
   const db = new DatabaseSync(path.join(profile, 'library.sqlite3'));
   try {
-    check('version one profile upgrades through normal host startup', db.prepare('PRAGMA user_version').get().user_version === 2);
+    check('version one profile upgrades through normal host startup', db.prepare('PRAGMA user_version').get().user_version === 3);
     if (phase === 'final') {
       check('removed entry remains absent after another full restart', !(await main.call('library.list')).data.some(game => game.id === fixture.first));
       check('other same-name entry retains its memo after removal and restart', (await list(fixture.second))[0].body === '第二份安装的独立进度');
@@ -183,6 +183,22 @@ try {
         const result = spawnSync(firstProgram, ['--reveal', String(hostPid), String(firstPid)], { windowsHide: true, timeout: 7000 }); assert.equal(result.status, 0);
         await companion.wait(`!!document.querySelector('.companion-ai') && !document.querySelector('.floating-entry')`);
         check('later reveal restores the previous companion page', true);
+        await companion.click('.companion-nav button:nth-child(2)');
+        await companion.fill('input[aria-label="搜索攻略"]', '路线验收');
+        await companion.click('.companion-search [type="submit"]');
+        const webTargets = async () => (await (await fetch(`http://127.0.0.1:${portText}/json/list`)).json()).filter(target => target.url.startsWith('https://www.baidu.com/s?'));
+        await until(async () => (await webTargets()).some(target => decodeURIComponent(target.url).includes('同名游戏记录')), 'original game name search');
+        const oldPage = (await webTargets()).find(target => decodeURIComponent(target.url).includes('同名游戏记录'));
+        check('rename succeeds while a companion search is already open', (await main.call('library.rename', { id: fixture.first, name: '独立名称同步验收' })).ok);
+        await main.wait(`document.querySelector('.records-entry-heading strong').textContent==='独立名称同步验收'`);
+        check('rename preserves the active companion page and search draft', await companion.evaluate(`document.querySelector('.companion-nav [aria-current]').textContent==='搜索'&&document.querySelector('input[aria-label="搜索攻略"]').value==='路线验收'`));
+        check('rename preserves the current web target and URL', (await webTargets()).some(target => target.id===oldPage.id&&target.url===oldPage.url));
+        await companion.click('.companion-search [type="submit"]');
+        await until(async () => (await webTargets()).some(target => decodeURIComponent(target.url).includes('独立名称同步验收')), 'renamed game search prefix');
+        check('the next guide search uses the renamed game prefix', true);
+        await main.call('library.rename', { id: fixture.first, name: '同名游戏记录' });
+        await companion.call('browser.action', { action: 'close' });
+        await companion.click('.companion-nav button:nth-child(3)');
         for (const params of [{ id: '../private' }, { id: fixture.first, extra: true }]) check('invalid list parameters are rejected', !(await main.call('records.list', params)).ok);
         check('stale record removal is rejected by the host', (await main.call('records.remove', { id: fixture.first, recordId: fixture.memo, revision: 1 })).code === 409);
         const largeIds = [randomUUID(), randomUUID()];
@@ -200,10 +216,10 @@ try {
         check('software restart resets first reveal to records', await companion.evaluate(`document.querySelector('.companion-nav [aria-current]').textContent==='记录'`));
         await companion.screenshot('records-restored.png');
         await main.click('.game-records-modal .modal-header .icon-button'); await main.wait(`!document.querySelector('dialog')`);
-        await main.click('.game-more'); await main.wait(`!!document.querySelector('dialog .danger-button')`);
+        await main.click('.game-more'); await main.click('.game-menu:popover-open [data-action="remove"]'); await main.wait(`!!document.querySelector('dialog .danger-button')`);
         await main.click('dialog .secondary-button'); await main.wait(`!document.querySelector('dialog')`);
         check('cancel entry removal preserves all records', (await list(fixture.first)).length === records.length);
-        await main.click('.game-more'); await main.click('dialog .danger-button'); await main.wait(`!document.querySelector('dialog') && document.querySelectorAll('.game-card').length===1`);
+        await main.click('.game-more'); await main.click('.game-menu:popover-open [data-action="remove"]'); await main.click('dialog .danger-button'); await main.wait(`!document.querySelector('dialog') && document.querySelectorAll('.game-card').length===1`);
         check('entry removal clears typed records transactionally', db.prepare('SELECT count(*) AS n FROM game_records WHERE game_id=?').get(fixture.first).n === 0);
         check('deleted game rejects late saves', !(await main.call('records.save', { id: fixture.first, recordId: fixture.memo, kind: 'memo', title: 'late', body: 'late', completed: false, revision: 0 })).ok);
         check('removal leaves other entry records intact', (await list(fixture.second)).length === 1);

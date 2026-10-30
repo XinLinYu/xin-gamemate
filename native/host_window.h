@@ -50,6 +50,7 @@ class HostWindow {
   void SetSessionPage(const std::string& page);
   void SetAssociation(const std::string& token);
   void RecordsChanged(const std::string& id, bool removed = false);
+  void LibraryChanged(bool metadata_failed = false, bool metadata_complete = false);
   void ShowLoadFailure(int code);
   void UiLoading();
   void UiReady();

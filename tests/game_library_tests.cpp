@@ -62,6 +62,24 @@ int main() {
       library.Import({steam_id});
       check(library.List().size() == 1, "reimport does not duplicate game");
       check(library.data().ReadEntry(steam_id, "records") == "keep existing entry records", "Steam reimport preserves associated data");
+      Write(steam / L"appcache/librarycache/4242/library_600x900_schinese.png", "local Chinese portrait fixture");
+      check(!library.ScanSteamAt(steam)[0].cover.empty(), "Chinese-suffixed PNG cache is discovered");
+      check(library.Find(steam_id).cover == steam_id + ".png", "rescan fills the already imported row without reimport");
+      check(library.ApplySteamMetadata(steam_id, "测试游戏", ""), "Steam metadata updates an existing entry");
+      check(library.Find(steam_id).name == "测试游戏", "official Chinese name replaces the source title");
+      library.Rename(steam_id, "Test Game");
+      const auto original_launch = library.Find(steam_id).launch;
+      library.ApplySteamMetadata(steam_id, "不得覆盖玩家名称", "");
+      check(library.ApplySteamMetadata(steam_id, std::string(121, 'x'), ""), "official metadata does not inherit the manual rename length restriction");
+      check(library.Find(steam_id).name == "Test Game" && library.Find(steam_id).launch == original_launch, "metadata preserves a manual alias and launch entry");
+      rejects([&]() { library.Rename(steam_id, "   "); }, "blank rename rejected");
+      rejects([&]() { library.Rename(steam_id, std::string(121, 'x')); }, "overlong rename rejected");
+      check(library.data().ReadEntry(steam_id, "records") == "keep existing entry records", "metadata and rename preserve entry records");
+      Write(second / L"steamapps/appmanifest_broken.acf", "\"AppState\"{\"name\"\"broken\"");
+      check(library.ScanSteamAt(steam).size() == 1 && !library.SteamScanIssues().empty(), "one malformed manifest does not discard healthy installed games");
+      check(library.ScanSteamAt(root / L"unavailable-library").empty() && !library.SteamScanIssues().empty(), "unavailable library is reported rather than presented as a complete empty scan");
+      library.ScanSteamAt(steam);
+      check(library.GameDirectory(steam_id) == std::filesystem::path(library.Find(steam_id).identity.substr(6)), "Steam directory comes from the actual discovered installation");
       const auto manual = library.PrepareManual(program);
       manual_id = manual.id;
       library.Import({manual_id}, "Test Game");
@@ -75,6 +93,11 @@ int main() {
       check(library.Find(manual_id).launch == manual.launch, "duplicate manual import preserves the saved shortcut entry");
       check(library.data().ReadEntry(manual_id, "records") == "manual entry records", "duplicate manual import preserves its associated data");
       check(library.Find(manual_id).launch == manual.launch, "deduplication keeps the originally selected shortcut launch flow");
+      check(std::filesystem::equivalent(library.GameDirectory(manual_id), target.parent_path()), "directory resolves a plain shortcut target instead of the desktop folder");
+      library.Pin(steam_id, true); library.Pin(manual_id, true);
+      check(library.List()[0].id == manual_id && library.List()[1].id == steam_id, "newly pinned game comes before previously pinned games");
+      library.Pin(manual_id, false);
+      check(library.List()[0].id == steam_id && library.List()[1].id == manual_id, "unpin restores ordinary import order behind pinned entries");
       const auto variant = root / L"different-entry.lnk";
       if (FAILED(link->SetArguments(L"--another-game")) || FAILED(shortcut->Save(variant.c_str(), TRUE))) throw std::runtime_error("Cannot save argument shortcut fixture");
       check(library.PrepareManual(variant).id != manual_id, "shortcut arguments prevent speculative installation merging");
@@ -100,8 +123,10 @@ int main() {
       check(restored.Preference("view", "grid") == "list", "view preference restores");
       check(restored.Preference("closeAction", "ask") == "hide", "close preference restores");
       check(restored.Find(steam_id).name == "Test Game", "entry keeps its name and identity");
+      check(restored.Find(steam_id).pin_order > 0 && restored.List()[0].id == steam_id, "pin state and order survive a database reopen");
       check(restored.data().ReadEntry(steam_id, "records") == "keep existing entry records", "reimported Steam records survive reopen");
       restored.Remove(steam_id);
+      check(!restored.ApplySteamMetadata(steam_id, "迟到的资料", "late image"), "late metadata cannot resurrect a removed entry or its cover");
       check(restored.List().size() == 1 && restored.List()[0].id == manual_id, "removing one source leaves the other");
       const auto manual_candidate = restored.PrepareManual(program);
       check(manual_candidate.id == manual_id, "candidate refers to the existing entry before deletion");
@@ -113,6 +138,7 @@ int main() {
       check(restored.List().size() == 1 && restored.List()[0].id == new_candidate.id, "reimport creates a new independent entry");
       std::filesystem::remove(program);
       rejects([&]() { restored.Launch(nullptr, new_candidate.id); }, "missing program reports failure");
+      rejects([&]() { restored.GameDirectory(new_candidate.id); }, "missing shortcut cannot open an unrelated parent directory");
     }
     std::cout << checks << " game library checks passed" << std::endl;
   } catch (const std::exception& reason) {

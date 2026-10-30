@@ -12,6 +12,7 @@ export interface GameEntry {
   source: 'steam' | 'manual';
   cover: string;
   imported: boolean;
+  pinned: boolean;
   compatibility: 'unverified' | 'verified' | 'unsupported';
 }
 
@@ -20,6 +21,7 @@ export interface GameDetails extends GameEntry {
   compatibilityReason: string;
   compatibilityConditions: string;
 }
+export interface SteamStatus { entries: GameEntry[]; issues: string[]; }
 
 export interface PlaySession {
   id: string;
@@ -78,6 +80,7 @@ type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
   'window.opacity' | 'window.layout' |
   'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
+  'library.pickSteam' | 'library.steamStatus' | 'library.refreshSteam' | 'library.pin' | 'library.rename' | 'library.directory' |
   'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set' |
   'browser.open' | 'browser.bounds' | 'browser.action' | 'browser.status' | 'overlay.status' | 'overlay.mode' |
   'data.read' | 'data.write' | 'credentials.status' | 'credentials.save' | 'credentials.remove' |
@@ -118,7 +121,7 @@ export function callHost<T = void>(method: HostMethod, params?: Record<string, u
       return;
     }
     let id = 0;
-    const timer = method === 'library.pickManual' || method === 'library.open' ? undefined : window.setTimeout(() => {
+    const timer = method === 'library.pickManual' || method === 'library.pickSteam' || method === 'library.open' ? undefined : window.setTimeout(() => {
       window.gamemateQueryCancel?.(id);
       reject(new Error('桌面程序暂未响应，请重新连接。'));
     }, method === 'library.scanSteam' ? 60000 : 10000);

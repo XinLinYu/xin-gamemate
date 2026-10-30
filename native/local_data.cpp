@@ -80,8 +80,8 @@ LocalData::LocalData(const std::filesystem::path& root) : root_(root) {
     }
     int version = 0;
     { Statement query(database_, "PRAGMA user_version"); if (query.Row()) version = query.Number(0); }
-    if (version > 2) throw std::runtime_error("本机资料来自较新的软件版本，请使用新版本打开。");
-    if (version < 2) {
+    if (version > 3) throw std::runtime_error("本机资料来自较新的软件版本，请使用新版本打开。");
+    if (version < 3) {
       Execute(database_, "BEGIN IMMEDIATE");
       try {
         if (version == 0) {
@@ -90,10 +90,15 @@ LocalData::LocalData(const std::filesystem::path& root) : root_(root) {
           Execute(database_, "CREATE TABLE entry_data(game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(game_id,key))");
           Execute(database_, "CREATE TABLE credentials(id TEXT PRIMARY KEY, protected BLOB NOT NULL)");
         }
-        Execute(database_, "CREATE TABLE game_records(game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('todo','memo')),title TEXT NOT NULL,body TEXT NOT NULL,completed INTEGER NOT NULL CHECK(completed IN (0,1)),revision INTEGER NOT NULL,PRIMARY KEY(game_id,id))");
-        Execute(database_, "PRAGMA user_version=2");
+        if (version < 2) Execute(database_, "CREATE TABLE game_records(game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('todo','memo')),title TEXT NOT NULL,body TEXT NOT NULL,completed INTEGER NOT NULL CHECK(completed IN (0,1)),revision INTEGER NOT NULL,PRIMARY KEY(game_id,id))");
+        Execute(database_, "ALTER TABLE games ADD COLUMN source_name TEXT NOT NULL DEFAULT ''");
+        Execute(database_, "ALTER TABLE games ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0");
+        Execute(database_, "ALTER TABLE games ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0");
+        Execute(database_, "ALTER TABLE games ADD COLUMN metadata_at TEXT NOT NULL DEFAULT '0'");
+        Execute(database_, "UPDATE games SET custom_name=1 WHERE source='manual'");
+        Execute(database_, "PRAGMA user_version=3");
         Execute(database_, "COMMIT");
-        Log("data.schema_ready", 2);
+        Log("data.schema_ready", 3);
       } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
     }
   } catch (...) { sqlite3_close_v2(database_); database_ = nullptr; throw; }

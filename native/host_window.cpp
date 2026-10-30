@@ -75,8 +75,8 @@ bool HostWindow::Create(HINSTANCE instance) {
   GetCursorPos(&cursor);
   MONITORINFO monitor{sizeof(monitor)};
   GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
-  const int width = std::min(MulDiv(companion_ ? 640 : 1120, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
-  const int height = std::min(MulDiv(companion_ ? 480 : 760, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
+  const int width = std::min(MulDiv(companion_ ? 640 : 1280, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
+  const int height = std::min(MulDiv(companion_ ? 480 : 1000, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
   hwnd_ = CreateWindowExW(companion_ ? WS_EX_TOPMOST | WS_EX_LAYERED : 0, window_class.lpszClassName, L"Xin GameMate", (WS_OVERLAPPEDWINDOW & ~WS_CAPTION) | WS_POPUP | WS_CLIPCHILDREN,
                          monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2,
                          monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
@@ -223,6 +223,11 @@ void HostWindow::SetAssociation(const std::string& token) {
 void HostWindow::RecordsChanged(const std::string& id, bool removed) {
   if (!IsEntryId(id)) return;
   const auto script = "window.dispatchEvent(new CustomEvent('gamemate-records-changed',{detail:{id:'" + id + "',removed:" + (removed ? "true" : "false") + "}}));";
+  ExecuteUiScript(script.c_str());
+}
+void HostWindow::LibraryChanged(bool metadata_failed, bool metadata_complete) {
+  const auto script = std::string("window.dispatchEvent(new CustomEvent('gamemate-library-changed',{detail:{metadataFailed:") +
+      (metadata_failed ? "true" : "false") + ",metadataComplete:" + (metadata_complete ? "true" : "false") + "}}));";
   ExecuteUiScript(script.c_str());
 }
 

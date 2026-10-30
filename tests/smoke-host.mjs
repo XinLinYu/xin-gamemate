@@ -98,7 +98,9 @@ try {
   check('app brand logo loads through the protected asset handler', await evaluate(`document.querySelector('.brand-icon').decode().then(() => document.querySelector('.brand-icon').naturalWidth === 1254)`));
   check('favicon uses the same approved icon', await evaluate(`(async () => { const icon = new Image(); icon.src = document.querySelector('link[rel="icon"]').href; await icon.decode(); return icon.naturalWidth === 1254 && icon.src === document.querySelector('.brand-icon').src; })()`));
   const info = (await call('app.info')).data;
-  check('versioned bridge returns host information', info.version === '0.6.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
+  check('default native window fits four columns and at least two and a half rows when the work area permits', await evaluate(`(()=>{if(screen.availWidth<1280||screen.availHeight<1000)return innerWidth<=screen.availWidth&&innerHeight<=screen.availHeight;const grid=document.querySelector('.games-grid'),card=grid.querySelector('.game-card'),style=getComputedStyle(grid);return style.gridTemplateColumns.split(' ').length===4&&(innerHeight-grid.getBoundingClientRect().top+parseFloat(style.rowGap))/(card.getBoundingClientRect().height+parseFloat(style.rowGap))>=2.5})()`));
+  check('fixed-size grid distributes spare width between columns rather than leaving a right-side strip', await evaluate(`(()=>{const grid=document.querySelector('.games-grid'),count=getComputedStyle(grid).gridTemplateColumns.split(' ').length,cards=grid.querySelectorAll('.game-card');return count<2||Math.abs(cards[count-1].getBoundingClientRect().right-grid.getBoundingClientRect().right)<1})()`));
+  check('versioned bridge returns host information', info.version === '0.6.2-alpha' && info.cefVersion.startsWith('152.0.14+'));
   check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,maximized,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));
@@ -232,6 +234,42 @@ try {
   if (probeId) {
     const entries = (await call('library.list')).data;
     const probe = entries.find(entry => entry.id === probeId);
+    const more = 'button[aria-label=' + JSON.stringify('更多操作：' + probe.name) + ']';
+    await click(more);
+    check('three dots open four real game actions instead of removing immediately', await waitFor(`document.querySelectorAll('.game-menu:popover-open [role="menuitem"]').length===4 && !document.querySelector('dialog')`));
+    await writeFile(path.join(output, 'game-menu.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    await press('ArrowDown', 'ArrowDown', 40);
+    check('menu supports keyboard item navigation', await evaluate(`document.activeElement.dataset.action==='directory'`));
+    await press('Escape', 'Escape', 27);
+    check('Escape closes the menu and returns focus to its trigger', await waitFor(`!document.querySelector('.game-menu:popover-open') && document.activeElement.getAttribute('aria-label')===${JSON.stringify('更多操作：' + probe.name)}`));
+    await click(more); await click('.game-menu:popover-open [data-action="rename"]');
+    check('rename opens an accessible name editor', await waitFor(`!!document.querySelector('#rename-game-name') && document.activeElement.id==='rename-game-name'`));
+    await send('Input.insertText', { text: '取消的名称' }); await click('dialog .secondary-button');
+    check('cancelling rename preserves the saved name', await waitFor(`!document.querySelector('dialog')`) && (await query(JSON.stringify({version:1,method:'library.get',params:{id:probeId}}))).data.name===probe.name);
+    await click(more); await click('.game-menu:popover-open [data-action="rename"]');
+    await evaluate(`document.querySelector('#rename-game-name').select()`); await send('Input.insertText', { text: '重命名功能验收' });
+    await click('dialog .primary-button');
+    check('rename saves through the real host and updates the library', await waitFor(`!document.querySelector('dialog') && !!document.querySelector('button[aria-label="查看详情：重命名功能验收"]')`));
+    check('renamed game is searchable by its new display name', (await query(JSON.stringify({version:1,method:'library.get',params:{id:probeId}}))).data.name==='重命名功能验收');
+    await query(JSON.stringify({version:1,method:'library.rename',params:{id:probeId,name:probe.name}}));
+    await waitFor(`!!document.querySelector(${JSON.stringify(more)})`);
+    const pinned = entries.find(entry => entry.source === 'steam');
+    for (const id of [probeId,pinned.id]) check('pin persists through the bounded host method', (await query(JSON.stringify({version:1,method:'library.pin',params:{id,pinned:true}}))).ok);
+    check('latest pin precedes earlier pins', (await call('library.list')).data.slice(0,2).map(entry=>entry.id).join(',')===pinned.id+','+probeId);
+    await query(JSON.stringify({version:1,method:'library.pin',params:{id:probeId,pinned:false}}));
+    check('unpin preserves the other pinned game', (await call('library.list')).data[0].id===pinned.id);
+    if (await evaluate(`!!document.querySelector('.toast-success')`)) {
+      await click('.toast-success button');
+      await waitFor(`!document.querySelector('.toast-success')`);
+    }
+    const dimensions = [];
+    for (const width of [1280,1001,999,761,759,640,390]) {
+      await send('Emulation.setDeviceMetricsOverride', {width,height:844,deviceScaleFactor:1,mobile:false});
+      dimensions.push(await evaluate(`(()=>{const css=s=>getComputedStyle(document.querySelector(s));return [document.querySelector('.game-cover').getBoundingClientRect().width,css('.cover-fallback span').fontSize,css('.game-title').fontSize,css('.source-filters button').fontSize,css('.view-switch button').width,css('.game-more').width,document.querySelector('.cover-fallback svg').getBoundingClientRect().width]})()`));
+    }
+    check('cards, fallback text, titles, buttons and icons keep identical sizes across every window breakpoint', dimensions.every(value=>JSON.stringify(value)===JSON.stringify(dimensions[0])));
+    await send('Emulation.clearDeviceMetricsOverride');
+    for (const [method,params] of [['library.pin',{id:probeId,pinned:'yes'}],['library.rename',{id:'../private',name:'x'}],['library.directory',{id:probeId,path:'C:\\'}]]) check('new actions reject unchecked parameters', !(await query(JSON.stringify({version:1,method,params}))).ok);
     check('test fixture game comes from the real host database', !!probe);
     check('imported entries remain pending compatibility verification', entries.every(entry => entry.compatibility === 'unverified'));
     check('library listing does not expose launch paths', entries.every(entry => !('launchEntry' in entry)));
@@ -322,6 +360,7 @@ try {
     check('keyboard focus pauses the Toast countdown', await waitFor(`document.querySelector('.toast-error')?.dataset.paused === 'true' && document.querySelector('.toast-error .toast-countdown > div').getAnimations()[0]?.playState === 'paused'`));
     await writeFile(path.join(output, 'error-toast.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     await evaluate(`document.querySelector('input[aria-label="搜索游戏"]').focus()`);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 225, y: 40 });
     check('leaving the Toast resumes its remaining countdown', await waitFor(`document.querySelector('.toast-error')?.dataset.paused === 'false' && document.querySelector('.toast-error .toast-countdown > div').getAnimations()[0]?.playState === 'running'`));
     check('failed launch does not show an unrelated companion', await companionEvaluate(`new Promise(resolve => window.gamemateQuery({request:JSON.stringify({version:1,method:'app.info'}),persistent:false,onSuccess:r=>resolve(!JSON.parse(r).windowVisible),onFailure:()=>resolve(false)}))`));
     await click('button[aria-label="关闭错误提示"]');
@@ -339,7 +378,8 @@ try {
     await click('dialog .secondary-button');
     check('cancel removal finishes its exit transition', await waitFor(`!document.querySelector('dialog')`));
     check('cancel removal preserves the library', (await call('library.list')).data.length === entries.length);
-    await click('button[aria-label=' + JSON.stringify('移除游戏：' + probe.name) + ']');
+    await click('button[aria-label=' + JSON.stringify('更多操作：' + probe.name) + ']');
+    await click('.game-menu:popover-open [data-action="remove"]');
     await click('dialog .danger-button');
     check('confirmed removal updates actual library storage', await waitFor(`document.querySelectorAll('.game-card').length === ${entries.length - 1} && !document.querySelector('dialog')`));
     check('other source entries remain after one game is removed', (await call('library.list')).data.length === entries.length - 1);

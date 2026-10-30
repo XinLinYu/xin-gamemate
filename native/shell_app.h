@@ -26,6 +26,8 @@ class ShellApp final : public CefApp,
   bool OpenCompanion(const std::string& id, bool reveal = true);
   void ForgetCompanion(const std::string& id);
   void RecordsChanged(const std::string& id, bool removed = false);
+  void LibraryChanged(bool metadata_failed = false, bool metadata_complete = false);
+  void StartMetadata(bool scan = false);
   CefRefPtr<CefTaskRunner> LaunchRunner();
   std::string CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   std::string SessionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
@@ -70,6 +72,9 @@ class ShellApp final : public CefApp,
   bool web_closing_ = false;
   bool web_page_visible_ = true, web_companion_visible_ = false, web_effective_visible_ = false;
   CefRefPtr<CefThread> launch_thread_;
+  CefRefPtr<CefThread> metadata_thread_;
+  std::shared_ptr<std::atomic<bool>> metadata_cancelled_ = std::make_shared<std::atomic<bool>>(false);
+  bool metadata_running_ = false, metadata_pending_ = false;
   int browser_count_ = 0;
   bool quitting_ = false;
   bool test_mode_ = false;

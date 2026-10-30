@@ -35,9 +35,7 @@ bool Graphics(DWORD pid) {
   CloseHandle(snapshot); return result;
 }
 bool PlatformClient(const std::filesystem::path& path) {
-  auto name = path.stem().wstring();
-  std::transform(name.begin(), name.end(), name.begin(), towlower);
-  return name == L"steam" || name == L"steamwebhelper" || name == L"epicgameslauncher" || name == L"galaxyclient";
+  return IsPlatformProgram(path);
 }
 bool Launcher(const std::filesystem::path& path, HWND window) {
   auto name = path.stem().wstring();

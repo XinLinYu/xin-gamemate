@@ -72,7 +72,7 @@ int main() {
       auto& data = library.data();
       check(library.List().size() == 2, "legacy migration preserves both stable IDs");
       check(library.Preference("view", "grid") == "list", "legacy migration preserves preferences");
-      check(Count(data.database(), "PRAGMA user_version") == 2, "migration records schema version");
+      check(Count(data.database(), "PRAGMA user_version") == 3, "migration records schema version");
       check(Count(data.database(), "PRAGMA foreign_keys") == 1, "foreign key enforcement is enabled");
       check(!data.ReadEntry(first, "records"), "missing entry data is an explicit empty state");
       data.WriteEntry(first, "records", records);
@@ -202,17 +202,32 @@ int main() {
     rejects([&] { gamemate::GameLibrary corrupt(broken); }, "corrupt database is diagnosed without replacement");
     check(Read(broken / L"library.sqlite3") == "not a database", "corrupt file is preserved for recovery");
     const auto previous = root / L"version1";
+    const auto version2 = root / L"version2";
+    {
+      gamemate::LocalData data(version2);
+      gamemate::Execute(data.database(), "INSERT INTO games(id,name,source,launch,identity) VALUES('11111111-1111-4111-8111-111111111111','Player alias','steam','steam://run/42','steam:installation')");
+      data.WriteEntry(first, "legacy.memo", records);
+      for (const auto* column : {"source_name", "custom_name", "pin_order", "metadata_at"}) gamemate::Execute(data.database(), (std::string("ALTER TABLE games DROP COLUMN ") + column).c_str());
+      gamemate::Execute(data.database(), "PRAGMA user_version=2");
+    }
+    {
+      gamemate::GameLibrary upgraded(version2);
+      check(Count(upgraded.data().database(), "PRAGMA user_version") == 3 && upgraded.Find(first).name == "Player alias", "version two upgrades without changing existing display names or IDs");
+      upgraded.ApplySteamMetadata(first, "自动中文名", "");
+      check(upgraded.Find(first).name == "Player alias" && upgraded.data().ReadEntry(first, "legacy.memo") == records, "unknown legacy aliases and records are preserved during metadata enrichment");
+    }
     {
       gamemate::LocalData data(previous);
-      gamemate::Execute(data.database(), "INSERT INTO games VALUES('11111111-1111-4111-8111-111111111111','Old','manual','old','old','')");
+      gamemate::Execute(data.database(), "INSERT INTO games(id,name,source,launch,identity,cover) VALUES('11111111-1111-4111-8111-111111111111','Old','manual','old','old','')");
       data.WriteEntry(first, "legacy.memo", records);
       data.SaveCredential("existing", secret);
       gamemate::Execute(data.database(), "DROP TABLE game_records");
+      for (const auto* column : {"source_name", "custom_name", "pin_order", "metadata_at"}) gamemate::Execute(data.database(), (std::string("ALTER TABLE games DROP COLUMN ") + column).c_str());
       gamemate::Execute(data.database(), "PRAGMA user_version=1");
     }
     {
       gamemate::LocalData data(previous);
-      check(Count(data.database(), "PRAGMA user_version") == 2 && data.ReadRecords(first).empty(), "version one upgrades to typed records");
+      check(Count(data.database(), "PRAGMA user_version") == 3 && data.ReadRecords(first).empty(), "version one upgrades to typed records and library metadata");
       check(data.ReadEntry(first, "legacy.memo") == records && data.HasCredential("existing"), "version one upgrade preserves generic data and encrypted credentials");
       gamemate::Execute(data.database(), "PRAGMA user_version=1");
     }

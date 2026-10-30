@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 0.6.1 LANGUAGES C CXX)
+project(XinGameMate VERSION 0.6.2 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()
@@ -66,12 +66,12 @@ add_custom_target(gamemate_ui
 
 add_library(XinGameMate SHARED
   native/main.cpp native/runtime.cpp native/host_window.cpp native/shell_app.cpp native/game_library.cpp native/local_data.cpp
-  native/offscreen_view.cpp native/web_client.cpp native/overlay_session.cpp native/game_sessions.cpp)
+  native/offscreen_view.cpp native/web_client.cpp native/overlay_session.cpp native/game_sessions.cpp native/steam_metadata.cpp)
 SET_LIBRARY_TARGET_PROPERTIES(XinGameMate)
 target_compile_definitions(XinGameMate PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_compile_options(XinGameMate PRIVATE /EHsc /permissive- /utf-8)
 target_link_options(XinGameMate PRIVATE /IGNORE:4199)
-target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 dwmapi winsqlite3 imm32 crypt32)
+target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 dwmapi winsqlite3 imm32 crypt32 winhttp)
 set_target_properties(XinGameMate PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")

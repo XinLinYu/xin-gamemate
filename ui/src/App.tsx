@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, Ref } from 'react';
 import { flushSync } from 'react-dom';
-import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Download, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MoreHorizontal, MousePointer2, MousePointer2Off, NotebookPen, PanelLeftClose, PanelLeftOpen, Play, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Square, SquareStack, Trash2, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Download, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, PanelLeftClose, PanelLeftOpen, Pin, Play, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Square, SquareStack, Trash2, X } from 'lucide-react';
 import { callHost } from './host';
-import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, Preferences, OverlayStatus, PlaySession, SessionStatus } from './host';
+import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, Preferences, OverlayStatus, PlaySession, SessionStatus, SteamStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
 import { ShortcutSettings } from './ShortcutSettings';
 import { GameRecords } from './GameRecords';
+import { GameMenu } from './GameMenu';
+import type { GameAction } from './GameMenu';
 import appLogo from './assets/xingamemate-icon.png';
 import { Toast, useFeedback } from './Toast';
 
@@ -79,6 +81,7 @@ function CompatibilityBadge({ status }: { status: GameEntry['compatibility'] }) 
 
 function GameArtwork({ game }: { game: GameEntry }) {
   const [failedCover, setFailedCover] = useState(false);
+  useEffect(() => setFailedCover(false), [game.cover]);
   const tone = [...game.name].reduce((total, character) => total + character.codePointAt(0)!, 0) % 4;
   return game.cover && !failedCover ? <img src={game.cover} alt="" loading="lazy" decoding="async" onError={() => setFailedCover(true)} /> : <span className={'cover-fallback tone-' + tone}><Gamepad2 size={40} strokeWidth={1} /><span>{game.name}</span></span>;
 }
@@ -88,13 +91,13 @@ function GameViewSwitch({ view, disabled, onChange }: { view: Preferences['view'
   return <div ref={ref} className="view-switch" role="group" aria-label="游戏显示方式"><button aria-label="封面网格" title="封面网格" aria-pressed={view === 'grid'} disabled={disabled} onClick={() => onChange('grid')}><LayoutGrid size={18} /></button><button aria-label="紧凑列表" title="紧凑列表" aria-pressed={view === 'list'} disabled={disabled} onClick={() => onChange('list')}><List size={19} /></button></div>;
 }
 
-function GameCard({ game, running, opening, disabled, onOpen, onDetails, onRemove }: { game: GameEntry; running: boolean; opening: boolean; disabled: boolean; onOpen: () => void; onDetails: () => void; onRemove: () => void }) {
+function GameCard({ game, running, opening, disabled, onOpen, onDetails, onAction }: { game: GameEntry; running: boolean; opening: boolean; disabled: boolean; onOpen: () => void; onDetails: () => void; onAction: (action: GameAction) => void }) {
   return <article className="game-card" aria-label={game.name}>
     <button className="game-cover" aria-label={'打开游戏：' + game.name} disabled={disabled} aria-busy={opening} onClick={onOpen}>
       <GameArtwork game={game} />
       <span className="open-game">{opening ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}<span>{opening ? '正在打开' : '打开游戏'}</span></span>
     </button>
-    <div className="game-caption"><div className="game-label"><h2><button className="game-title" title={'查看详情：' + game.name} aria-label={'查看详情：' + game.name} disabled={disabled} onClick={onDetails}>{game.name}</button></h2><div className="game-metadata"><span className="game-source">{sourceName(game.source)}</span><CompatibilityBadge status={game.compatibility} />{running && <span className="running-badge"><Play size={10} aria-hidden="true" />运行中</span>}</div></div><button className="icon-button game-more" aria-label={'移除游戏：' + game.name} title="移除游戏" disabled={disabled} onClick={onRemove}><MoreHorizontal size={19} /></button></div>
+    <div className="game-caption"><div className="game-label"><h2>{game.pinned && <Pin size={11} className="pin-mark" aria-label="已置顶" />}<button className="game-title" title={'查看详情：' + game.name} aria-label={'查看详情：' + game.name} disabled={disabled} onClick={onDetails}>{game.name}</button></h2><div className="game-metadata"><span className="game-source">{sourceName(game.source)}</span><CompatibilityBadge status={game.compatibility} />{running && <span className="running-badge"><Play size={10} aria-hidden="true" />运行中</span>}</div></div><GameMenu game={game} disabled={disabled} onAction={onAction} /></div>
   </article>;
 }
 
@@ -152,14 +155,20 @@ function LibraryApp() {
   const [adding, setAdding] = useState(false);
   const [scanState, setScanState] = useState<'scanning' | 'results' | 'error'>('results');
   const [pickingFile, setPickingFile] = useState(false);
+  const [scanIssues, setScanIssues] = useState<string[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [metadataFailed, setMetadataFailed] = useState(false);
   const [dialogError, setDialogError] = useFeedback();
   const [removeGame, setRemoveGame] = useState<GameEntry | null>(null);
+  const [renameGame, setRenameGame] = useState<GameEntry | null>(null);
+  const [renameName, setRenameName] = useState('');
   const [maximized, setMaximized] = useState(false);
   const [closePrompt, setClosePrompt] = useState(false);
   const [rememberClose, setRememberClose] = useState(false);
   const [closeError, setCloseError] = useFeedback();
   const addModal = useRef<ModalHandle>(null);
   const removeModal = useRef<ModalHandle>(null);
+  const renameModal = useRef<ModalHandle>(null);
   const closeModal = useRef<ModalHandle>(null);
   const closeAction = useRef<'cancel' | 'hide' | 'quit'>('cancel');
   const sourceRef = useSelectionIndicator(page + filter);
@@ -171,10 +180,33 @@ function LibraryApp() {
     try {
       const [host, entries, settings] = await Promise.all([callHost<HostInfo>('app.info'), callHost<GameEntry[]>('library.list'), callHost<Preferences>('settings.get')]);
       setInfo(host); setMaximized(host.maximized); setGames(entries); setPreferences(settings);
+      setRefreshing(true);
+      void callHost('library.refreshSteam').catch(() => { setRefreshing(false); setMetadataFailed(true); });
     } catch (reason) { setInfo(null); setError(errorText(reason)); }
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    if (!renameGame) return;
+    const input = document.querySelector<HTMLInputElement>('#rename-game-name');
+    input?.focus(); input?.select();
+  }, [renameGame]);
+  useEffect(() => {
+    let current = true;
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<{ metadataComplete: boolean; metadataFailed: boolean }>).detail;
+      if (detail?.metadataComplete) { setRefreshing(false); setMetadataFailed(detail.metadataFailed); }
+      void Promise.all([callHost<GameEntry[]>('library.list'), callHost<SteamStatus>('library.steamStatus')]).then(([entries, status]) => {
+        if (!current) return;
+        setGames(entries); setScanIssues(status.issues);
+        setCandidates(previous => previous.map(entry => status.entries.find(item => item.id === entry.id) ?? entry));
+        setDetailGame(previous => previous ? entries.find(entry => entry.id === previous.id) ?? previous : null);
+        setRecordGame(previous => previous ? entries.find(entry => entry.id === previous.id) ?? previous : null);
+      }).catch(reason => { if (current) setError(errorText(reason)); });
+    };
+    window.addEventListener('gamemate-library-changed', changed);
+    return () => { current = false; window.removeEventListener('gamemate-library-changed', changed); };
+  }, [setError, setNotice]);
   useEffect(() => {
     if (!info || loading) return;
     let current = true;
@@ -232,9 +264,18 @@ function LibraryApp() {
   function startAdding() { if (busy) return; setDialogError(''); setCandidates([]); setSelected([]); setAddMode('choose'); }
   async function scanSteam() {
     if (busy) return;
-    setAddMode('steam'); setScanState('scanning'); setDialogError(''); setCandidates([]); setSelected([]);
-    try { setCandidates(await callHost<GameEntry[]>('library.scanSteam')); setScanState('results'); }
+    setAddMode('steam'); setScanState('scanning'); setDialogError(''); setCandidates([]); setSelected([]); setScanIssues([]);
+    try { setCandidates(await callHost<GameEntry[]>('library.scanSteam')); setScanIssues((await callHost<SteamStatus>('library.steamStatus')).issues); setScanState('results'); }
     catch (reason) { setDialogError(errorText(reason)); setScanState('error'); }
+  }
+  async function pickSteamLibrary() {
+    if (busy) return;
+    setPickingFile(true); setDialogError('');
+    try {
+      const entries = await callHost<GameEntry[] | null>('library.pickSteam');
+      if (entries) { setCandidates(entries); setSelected([]); setScanState('results'); setScanIssues((await callHost<SteamStatus>('library.steamStatus')).issues); }
+    } catch (reason) { setDialogError(errorText(reason)); }
+    finally { setPickingFile(false); }
   }
   async function pickManual() {
     if (busy) return;
@@ -257,6 +298,22 @@ function LibraryApp() {
     if (!removeGame) return;
     setAdding(true); setDialogError('');
     try { setGames(await callHost<GameEntry[]>('library.remove', { id: removeGame.id })); removeModal.current?.close(); setNotice('已移除“' + removeGame.name + '”及其伴侣资料'); }
+    catch (reason) { setDialogError(errorText(reason)); }
+    finally { setAdding(false); }
+  }
+  async function manageGame(game: GameEntry, action: GameAction) {
+    setDialogError('');
+    if (action === 'remove') { setRemoveGame(game); return; }
+    if (action === 'rename') { setRenameGame(game); setRenameName(game.name); return; }
+    try {
+      if (action === 'pin') { setGames(await callHost<GameEntry[]>('library.pin', { id: game.id, pinned: !game.pinned })); setNotice(game.pinned ? '已取消置顶' : '已置顶“' + game.name + '”'); }
+      else { await callHost('library.directory', { id: game.id }); setNotice('已打开游戏目录'); }
+    } catch (reason) { setError(errorText(reason)); }
+  }
+  async function renameSelected() {
+    if (!renameGame || adding) return;
+    setAdding(true); setDialogError('');
+    try { setGames(await callHost<GameEntry[]>('library.rename', { id: renameGame.id, name: renameName.trim() })); renameModal.current?.close(); setNotice('游戏名称已更新'); }
     catch (reason) { setDialogError(errorText(reason)); }
     finally { setAdding(false); }
   }
@@ -287,7 +344,7 @@ function LibraryApp() {
 
     <main id="main" className="main-content">
       {page === 'library' ? <>
-        <header className="library-header"><h1>游戏库</h1><div className="library-actions">
+        <header className="library-header"><div className="library-heading"><h1>游戏库</h1>{refreshing ? <span className="metadata-progress" role="status"><LoaderCircle size={13} className="spin" />正在补全游戏资料</span> : metadataFailed && <button className="metadata-progress metadata-retry" title="部分游戏资料暂未取得，点击重试；已有资料仍可使用" onClick={() => { setMetadataFailed(false); setRefreshing(true); void callHost('library.refreshSteam').catch(() => { setRefreshing(false); setMetadataFailed(true); }); }}><CircleAlert size={13} />补全未完成</button>}</div><div className="library-actions">
           <div className="library-search">
             <label className="search-field"><Search size={18} /><input type="search" role="combobox" aria-label="搜索游戏" placeholder="搜索游戏" autoComplete="off" value={search} disabled={!ready} aria-autocomplete="list" aria-expanded={showSuggestions && suggestions.length > 0} aria-controls={showSuggestions && suggestions.length > 0 ? 'game-suggestions' : undefined} aria-activedescendant={activeSuggestion ? 'suggestion-' + activeSuggestion.id : undefined}
               onChange={event => { setSearch(event.target.value); setSearchOpen(true); setSuggestionIndex(-1); }}
@@ -319,7 +376,7 @@ function LibraryApp() {
       {!error && notice && <Toast key={'notice-' + notice.id} message={notice.message} onDismiss={() => setNotice('')} />}
 
       {page === 'library' ? <div className="library-results">
-        {loading ? <div className="games-grid" aria-label="正在载入游戏库" aria-busy="true">{Array.from({ length: 8 }, (_, index) => <div className="game-skeleton" key={index} />)}</div> : !info ? <section className="empty-state"><CircleAlert size={31} strokeWidth={1.4} /><h2>游戏库暂时无法加载</h2><button className="secondary-button" onClick={() => { void load(); }}>重新连接</button></section> : games.length === 0 ? <section className="empty-state"><div className="empty-icon"><Gamepad2 size={35} strokeWidth={1.4} /></div><h2>添加你的第一款游戏</h2><p>从 Steam 导入，或添加本机游戏。</p><div className="empty-actions"><button className="primary-button" disabled={busy} onClick={() => { void scanSteam(); }}><Download size={17} />从 Steam 导入</button><button className="secondary-button" disabled={busy} onClick={() => { void pickManual(); }}><FolderOpen size={17} />手动添加</button></div></section> : visible.length === 0 ? <section className="empty-state"><Search size={31} strokeWidth={1.4} /><h2>没有找到游戏</h2><p>试试其他名称，或查看全部游戏。</p><button className="secondary-button" onClick={() => { setSearch(''); setFilter('all'); }}>显示全部</button></section> : <section className={preferences.view === 'grid' ? 'games-grid' : 'games-list'} aria-label="游戏列表">{visible.map(game => <GameCard key={game.id} game={game} running={sessions.entries.some(session => session.id === game.id && session.status === 'running')} opening={openingId === game.id} disabled={!!openingId} onOpen={() => { void openGame(game); }} onDetails={() => setDetailGame(game)} onRemove={() => { setDialogError(''); setRemoveGame(game); }} />)}</section>}
+        {loading ? <div className="games-grid" aria-label="正在载入游戏库" aria-busy="true">{Array.from({ length: 8 }, (_, index) => <div className="game-skeleton" key={index} />)}</div> : !info ? <section className="empty-state"><CircleAlert size={31} strokeWidth={1.4} /><h2>游戏库暂时无法加载</h2><button className="secondary-button" onClick={() => { void load(); }}>重新连接</button></section> : games.length === 0 ? <section className="empty-state"><div className="empty-icon"><Gamepad2 size={35} strokeWidth={1.4} /></div><h2>添加你的第一款游戏</h2><p>从 Steam 导入，或添加本机游戏。</p><div className="empty-actions"><button className="primary-button" disabled={busy} onClick={() => { void scanSteam(); }}><Download size={17} />从 Steam 导入</button><button className="secondary-button" disabled={busy} onClick={() => { void pickManual(); }}><FolderOpen size={17} />手动添加</button></div></section> : visible.length === 0 ? <section className="empty-state"><Search size={31} strokeWidth={1.4} /><h2>没有找到游戏</h2><p>试试其他名称，或查看全部游戏。</p><button className="secondary-button" onClick={() => { setSearch(''); setFilter('all'); }}>显示全部</button></section> : <section className={preferences.view === 'grid' ? 'games-grid' : 'games-list'} aria-label="游戏列表">{visible.map(game => <GameCard key={game.id} game={game} running={sessions.entries.some(session => session.id === game.id && session.status === 'running')} opening={openingId === game.id} disabled={!!openingId} onOpen={() => { void openGame(game); }} onDetails={() => setDetailGame(game)} onAction={action => { void manageGame(game, action); }} />)}</section>}
       </div> : <div className="settings-page">
         <section className="settings-group"><h2>游戏库</h2><div className="setting-row"><div><label htmlFor="library-view">显示方式</label><p>记住你选择的视图。</p></div><PreferenceSelect id="library-view" value={preferences.view} disabled={!ready || saving} onChange={value => { void savePreference('view', value as Preferences['view']); }}><option value="grid">封面网格</option><option value="list">紧凑列表</option></PreferenceSelect></div></section>
         <section className="settings-group"><h2>窗口</h2><div className="setting-row"><div><label htmlFor="close-action">关闭主界面时</label><p>可随时恢复为每次询问。</p></div><PreferenceSelect id="close-action" value={preferences.closeAction} disabled={!ready || saving} onChange={value => { void savePreference('closeAction', value as Preferences['closeAction']); }}><option value="ask">每次询问</option><option value="hide" disabled={!info?.trayAvailable}>隐藏到托盘</option><option value="quit">彻底退出</option></PreferenceSelect></div></section>
@@ -330,6 +387,7 @@ function LibraryApp() {
 
     {addMode && <Modal ref={addModal} title={addMode === 'steam' ? '从 Steam 导入' : addMode === 'manual' ? '添加本机游戏' : '添加游戏'} className={addMode === 'steam' ? 'steam-modal' : ''} busy={busy} onClose={() => setAddMode(null)}>
       <div className={addMode === 'steam' ? 'steam-body' : undefined}>
+      {addMode === 'steam' && !scanning && scanIssues.length > 0 && <details className="scan-issues"><summary><CircleAlert size={15} />{candidates.length ? '部分位置未完成扫描' : '扫描未完成'} · {scanIssues.length} 项</summary><ul>{scanIssues.map((issue, index) => <li key={index}>{issue}</li>)}</ul></details>}
       {dialogError && <Toast key={dialogError.id} tone="error" message={dialogError.message} onDismiss={() => setDialogError('')} />}
       {addMode === 'choose' ? <div className="import-choices"><button className="import-choice" disabled={busy} onClick={() => { void scanSteam(); }}><Download size={23} /><span><strong>从 Steam 导入</strong><small>选择本机已安装的游戏</small></span><ChevronRight size={18} /></button><button className="import-choice" disabled={busy} onClick={() => { void pickManual(); }}><FolderOpen size={23} /><span><strong>手动添加</strong><small>选择程序或快捷方式</small></span>{pickingFile ? <LoaderCircle size={18} className="spin" /> : <ChevronRight size={18} />}</button></div> : addMode === 'steam' ? <div className="steam-stage" key={scanning ? 'scanning' : candidates.length ? 'candidates' : 'empty'} aria-busy={scanning}>
         {scanning ? <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" /><p>正在扫描已安装的游戏</p></div> : candidates.length === 0 ? <div className="dialog-empty"><Gamepad2 size={32} strokeWidth={1.3} /><p>{scanState === 'error' ? '扫描未完成' : '未找到已安装的 Steam 游戏'}</p><button className="secondary-button" disabled={busy} onClick={() => { void pickManual(); }}><FolderOpen size={16} />手动添加</button></div> : <>
@@ -338,10 +396,11 @@ function LibraryApp() {
         </>}
       </div> : <div className="manual-form"><label htmlFor="game-name">游戏名称</label><input id="game-name" value={manualName} autoFocus maxLength={120} disabled={busy || candidates[0]?.imported} onChange={event => setManualName(event.target.value)} /><p>{candidates[0]?.imported ? '这款游戏已在游戏库中。' : '保留所选程序或快捷方式的启动方式。'}</p><button className="text-button" disabled={busy} onClick={() => { void pickManual(); }}>重新选择文件</button></div>}
       </div>
-      {addMode !== 'choose' && <div className="modal-footer">{addMode === 'steam' ? <button className="secondary-button" disabled={busy} onClick={() => { void scanSteam(); }}><RefreshCw size={16} />重新扫描</button> : <button className="secondary-button" disabled={busy} onClick={() => addModal.current?.close()}>返回</button>}<button className="primary-button" disabled={busy || selected.length === 0 || (addMode === 'manual' && !manualName.trim())} onClick={() => { void importSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{addMode === 'steam' ? '导入' + (selected.length ? ' ' + selected.length + ' 款游戏' : '') : '添加游戏'}</button></div>}
+      {addMode !== 'choose' && <div className="modal-footer">{addMode === 'steam' ? <div className="scan-actions"><button className="secondary-button" disabled={busy} onClick={() => { void scanSteam(); }}><RefreshCw size={16} />重新扫描</button><button className="secondary-button" disabled={busy} onClick={() => { void pickSteamLibrary(); }}>{pickingFile ? <LoaderCircle size={16} className="spin" /> : <FolderOpen size={16} />}选择库目录</button></div> : <button className="secondary-button" disabled={busy} onClick={() => addModal.current?.close()}>返回</button>}<button className="primary-button" disabled={busy || selected.length === 0 || (addMode === 'manual' && !manualName.trim())} onClick={() => { void importSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{addMode === 'steam' ? '导入' + (selected.length ? ' ' + selected.length + ' 款游戏' : '') : '添加游戏'}</button></div>}
     </Modal>}
 
     {detailGame && <GameDetailsDialog game={detailGame} opening={openingId === detailGame.id} launch={launches[detailGame.id]} runtime={sessions.entries.find(session => session.id === detailGame.id)} runtimeError={sessions.error} onOpen={() => { void openGame(detailGame); }} onClose={() => setDetailGame(null)} onRecords={() => { setRecordGame(detailGame); setDetailGame(null); }} onRemove={() => { setDetailGame(null); setDialogError(''); setRemoveGame(detailGame); }} />}
+    {renameGame && <Modal ref={renameModal} title="重命名游戏" busy={adding} onClose={() => setRenameGame(null)}><form onSubmit={event => { event.preventDefault(); void renameSelected(); }}><div className="manual-form"><label htmlFor="rename-game-name">游戏名称</label><input id="rename-game-name" value={renameName} autoFocus maxLength={120} required disabled={adding} onChange={event => setRenameName(event.target.value)} /><p>仅修改本软件中的名称，不修改 Steam 或游戏文件。</p></div>{dialogError && <Toast key={dialogError.id} tone="error" message={dialogError.message} onDismiss={() => setDialogError('')} />}<div className="modal-footer"><button type="button" className="secondary-button" disabled={adding} onClick={() => renameModal.current?.close()}>取消</button><button type="submit" className="primary-button" disabled={adding || !renameName.trim()}>{adding && <LoaderCircle size={16} className="spin" />}保存名称</button></div></form></Modal>}
     {recordGame && <Modal title="游戏记录" className="game-records-modal" onClose={() => setRecordGame(null)}><div className="records-entry-heading"><strong>{recordGame.name}</strong><span>{sourceName(recordGame.source)}</span></div><GameRecords key={recordGame.id} gameId={recordGame.id} /></Modal>}
     {removeGame && <Modal ref={removeModal} title="移除游戏" busy={adding} onClose={() => setRemoveGame(null)}><p className="remove-description">移除“{removeGame.name}”及它的全部伴侣资料？游戏安装文件会保留。</p><p className="remove-source">游戏来源：{sourceName(removeGame.source)}</p><p className="remove-scope">将清空此条目的待办、备忘录、攻略标签页、AI 对话与摘要、窗口设置。</p><p className="remove-preserved">游戏存档、其他游戏资料、共享网页登录状态及软件设置会保留。</p>{dialogError && <Toast key={dialogError.id} tone="error" message={dialogError.message} onDismiss={() => setDialogError('')} />}<div className="modal-footer"><button className="secondary-button" disabled={adding} onClick={() => removeModal.current?.close()}>取消</button><button className="danger-button" disabled={adding} onClick={() => { void removeSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Trash2 size={17} />}移除游戏</button></div></Modal>}
     {closePrompt && <Modal ref={closeModal} title="关闭 Xin GameMate" onClose={() => { void resolveClose(); }}><p className="remove-description">隐藏到托盘可保持伴侣运行，也可以彻底退出软件。</p>{!info?.trayAvailable && <p className="dialog-error">系统托盘暂不可用，无法隐藏窗口。</p>}{closeError && <Toast key={closeError.id} tone="error" message={closeError.message} onDismiss={() => setCloseError('')} />}<label className="remember-close"><input type="checkbox" checked={rememberClose} onChange={event => setRememberClose(event.target.checked)} />记住选择</label><div className="modal-footer close-footer"><button className="secondary-button" onClick={() => closeModal.current?.close()}>取消</button><div><button className="secondary-button" onClick={() => { closeAction.current = 'quit'; closeModal.current?.close(); }}>彻底退出</button><button className="primary-button" disabled={!info?.trayAvailable} onClick={() => { closeAction.current = 'hide'; closeModal.current?.close(); }}>隐藏到托盘</button></div></div></Modal>}
@@ -459,6 +518,12 @@ function Companion({ gameId }: { gameId: string }) {
     void Promise.all([callHost('app.info'), callHost<GameEntry>('library.get', { id: gameId }), callHost<{ id: string; page: 'records' | 'search' | 'ai' }>('session.current')]).then(([, entry, currentSession]) => { if (current) { setGame(entry); if (currentSession.id === gameId) setPage(currentSession.page); } }).catch(reason => { if (current) { setFailed(true); setError(errorText(reason)); } });
     return () => { current = false; };
   }, [gameId]);
+  useEffect(() => {
+    let current = true;
+    const changed = () => { if (gameId) void callHost<GameEntry>('library.get', { id: gameId }).then(entry => { if (current) setGame(entry); }).catch(reason => { if (current) setError(errorText(reason)); }); };
+    window.addEventListener('gamemate-library-changed', changed);
+    return () => { current = false; window.removeEventListener('gamemate-library-changed', changed); };
+  }, [gameId, setError]);
   useEffect(() => {
     let current = true;
     const read = () => { void Promise.all([callHost<OverlayStatus>('overlay.status'), callHost<SessionStatus>('session.status')]).then(([value, state]) => { if (current) { setOverlay(value); setCollapsed(value.collapsed); setSession(state); } }).catch(reason => { if (current) setError(errorText(reason)); }); };

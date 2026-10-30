@@ -74,7 +74,7 @@ try {
   check('React connects to the normal host entry', await waitFor(`document.querySelector('.app-shell')?.dataset.hostState === 'ready'`));
   const database = new DatabaseSync(path.join(profile, 'library.sqlite3'), { readOnly: true });
   try {
-    check('normal host migrates the legacy profile', database.prepare('PRAGMA user_version').get().user_version === 2);
+    check('normal host migrates the legacy profile', database.prepare('PRAGMA user_version').get().user_version === 3);
     if (phase === 'save') {
       check('new entry has no saved record', (await call('data.read', { id: first, key: 'records' })).data.value === null);
       check('first entry saves through the real bridge', (await call('data.write', { id: first, key: 'records', value: records })).ok);
@@ -107,13 +107,14 @@ try {
       check('same-name entry remains isolated after restart', (await call('data.read', { id: second, key: 'records' })).data.value === otherRecords);
       check('credential presence survives host restart', (await call('credentials.status', { id: 'model-main' })).data.saved);
       check('shared settings survive host restart', (await call('settings.get')).data.view === 'list');
-      const selector = 'button[aria-label="移除游戏：本机启动验证"]';
+      const selector = 'button[aria-label="更多操作：本机启动验证"]';
       await click(selector);
+      await click('.game-menu:popover-open [data-action="remove"]');
       check('removal requires a visible confirmation', await waitFor(`document.querySelector('dialog')?.textContent.includes('全部伴侣资料')`));
       await click('dialog .secondary-button');
       check('cancelling removal closes the prompt', await waitFor(`!document.querySelector('dialog')`));
       check('cancelling removal keeps saved data', (await call('data.read', { id: first, key: 'records' })).data.value === records);
-      await click(selector); await click('dialog .danger-button');
+      await click(selector); await click('.game-menu:popover-open [data-action="remove"]'); await click('dialog .danger-button');
       check('confirming removal updates the real library', await waitFor(`!document.querySelector('dialog') && document.querySelectorAll('.game-card').length === 7`));
       check('confirmed removal cascades to all entry records', database.prepare('SELECT count(*) AS n FROM entry_data WHERE game_id=?').get(first).n === 0);
       const late = await call('data.write', { id: first, key: 'records', value: 'late callback' });
