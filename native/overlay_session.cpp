@@ -88,11 +88,12 @@ void OverlaySession::Select(HostWindow& desktop, const GameEntry& entry) {
   if (surface_ != surface) {
     if (surface_) { surface_->SetFrameSink({}); surface_->SetImeSink({}); }
     surface_ = surface;
-    if (surface_) surface_->SetFrameSink([this](const void* pixels, int width, int height) { if (shared_) overlay::Publish(*shared_, pixels, width, height); });
+    if (surface_) surface_->SetFrameSink([this](const void* pixels, int width, int height) { PublishFrame(pixels, width, height); });
     if (surface_) surface_->SetImeSink([this](int x, int y) { if (shared_) { InterlockedExchange(&shared_->ime_x, x); InterlockedExchange(&shared_->ime_y, y); } });
   }
 }
 void OverlaySession::Stop() {
+  frame_pending_ = false; frame_retries_ = 0;
   if (shared_) InterlockedExchange(&shared_->alive, 0);
   if (worker_.joinable()) worker_.join();
   if (remote_thread_) {
@@ -241,7 +242,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   }
   shared_->entry_size = MulDiv(44, GetDpiForWindow(desktop_), 96);
   shared_->host_pid = GetCurrentProcessId(); shared_->target_window = reinterpret_cast<uint64_t>(foreground);
-  surface_->SetFrameSink([this](const void* pixels, int width, int height) { if (shared_) overlay::Publish(*shared_, pixels, width, height); });
+  surface_->SetFrameSink([this](const void* pixels, int width, int height) { PublishFrame(pixels, width, height); });
   attach_started_ = GetTickCount64();
   {
     std::lock_guard lock(mutex_); phase_ = "attaching"; error_.clear();
@@ -304,6 +305,10 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   }
   throw std::runtime_error("当前图形呈现路径未能接入，覆盖效果尚未验证。");
 }
+void OverlaySession::PublishFrame(const void* pixels, int width, int height) {
+  frame_pending_ = shared_ && !overlay::Publish(*shared_, pixels, width, height);
+  if (frame_pending_) ++frame_retries_;
+}
 void OverlaySession::Poll() {
   const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
   if (foreground != last_foreground_) {
@@ -311,6 +316,9 @@ void OverlaySession::Poll() {
     if (foreground_changed_) foreground_changed_(foreground);
   }
   if (!shared_ || !surface_) return;
+  // A contended shared buffer must not discard the final, static paint (for
+  // example the last resize frame). Republish the view's latest owned pixels.
+  if (frame_pending_) surface_->RepublishFrame();
   bool presenting = false, failed = false; std::string failure_message;
   { std::lock_guard lock(mutex_); presenting = phase_ == "attached"; failed = phase_ == "failed"; failure_message = error_; }
   if (failed) {
@@ -336,6 +344,10 @@ void OverlaySession::Poll() {
   }
   overlay::Input input;
   InterlockedExchange(&shared_->ime_requested, surface_->text_input_active() ? 1 : 0);
+  const LONG ime_state = overlay::Read(shared_->ime_state) | ((overlay::Read(shared_->ime_conversion) & IME_CMODE_NATIVE) ? 32 : 0);
+  const LONG ime_error = overlay::Read(shared_->ime_error);
+  if (ime_state != last_ime_state_) { last_ime_state_ = ime_state; Log("overlay.ime_state", ime_state); }
+  if (ime_error != last_ime_error_) { last_ime_error_ = ime_error; if (ime_error) Log("overlay.ime_failed", ime_error); }
   for (unsigned count = 0; count < overlay::kInputCapacity && overlay::Pop(*shared_, input); ++count) {
     if (input.message == overlay::kExpand) { if (collapsed_ && overlay::Read(shared_->visible)) RequestCollapse(false); }
     else if (host_ && host_->HandleOverlayInput(input)) {}
@@ -367,6 +379,32 @@ std::string OverlaySession::Status() {
   result->SetBool("imeRequested", shared_ && overlay::Read(shared_->ime_requested));
   result->SetBool("imeActive", shared_ && overlay::Read(shared_->ime_active));
   result->SetInt("imeError", shared_ ? overlay::Read(shared_->ime_error) : 0);
+  result->SetInt("imeState", shared_ ? overlay::Read(shared_->ime_state) : 0);
+  result->SetInt("imeConversion", shared_ ? overlay::Read(shared_->ime_conversion) : 0);
+  result->SetInt("imeLayout", shared_ ? overlay::Read(shared_->ime_layout) : 0);
+  result->SetInt("imeReassociations", shared_ ? overlay::Read(shared_->ime_reassociations) : 0);
+  result->SetInt("imePreviousSelf", shared_ ? overlay::Read(shared_->ime_previous_self) : 0);
+  result->SetInt("imeResetInUpdate", shared_ ? overlay::Read(shared_->ime_reset_in_update) : 0);
+  result->SetInt("imeGameAssociations", shared_ ? overlay::Read(shared_->ime_game_associations) : 0);
+  result->SetInt("imeDeferredAssociations", shared_ ? overlay::Read(shared_->ime_deferred_associations) : 0);
+  result->SetInt("imeAssociateFlags", shared_ ? overlay::Read(shared_->ime_associate_flags) : 0);
+  result->SetInt("imeTsfState", shared_ ? overlay::Read(shared_->ime_tsf_state) : 0);
+  result->SetInt("imeCandidateEvents", shared_ ? overlay::Read(shared_->ime_candidate_events) : 0);
+  result->SetInt("imeCandidateBytes", shared_ ? overlay::Read(shared_->ime_candidate_bytes) : 0);
+  overlay::Candidates candidates;
+  const bool candidate_available = shared_ && overlay::Read(shared_->ime_active) && overlay::ReadCandidates(*shared_, candidates);
+  result->SetInt("candidateCount", candidate_available ? candidates.count : 0);
+  if (candidate_available && candidates.count) {
+    RECT area{}; GetClientRect(reinterpret_cast<HWND>(shared_->target_window), &area);
+    const auto bounds = overlay::CandidateBounds(*shared_, candidates, GetDpiForWindow(reinterpret_cast<HWND>(shared_->target_window)), area);
+    result->SetInt("candidateLeft", bounds.left); result->SetInt("candidateTop", bounds.top);
+    result->SetInt("candidateWidth", bounds.right - bounds.left); result->SetInt("candidateHeight", bounds.bottom - bounds.top);
+    if (test_mode_) {
+      auto words = CefListValue::Create();
+      for (unsigned row = 0; row < candidates.count; ++row) words->SetString(row, std::wstring(candidates.text[row], wcsnlen_s(candidates.text[row], std::size(candidates.text[row]))));
+      result->SetList("candidateWords", words);
+    }
+  }
   result->SetInt("inputRead", shared_ ? overlay::Read(shared_->input_read) : 0);
   result->SetInt("inputWrite", shared_ ? overlay::Read(shared_->input_write) : 0);
   result->SetInt("frameWidth", shared_ ? shared_->width : 0);
@@ -378,6 +416,7 @@ std::string OverlaySession::Status() {
   result->SetInt("geometryWidth", geometry.right - geometry.left); result->SetInt("geometryHeight", geometry.bottom - geometry.top);
   result->SetBool("targetForeground", shared_ && GetForegroundWindow() == reinterpret_cast<HWND>(shared_->target_window));
   result->SetInt("frames", shared_ ? overlay::Read(shared_->frame_number) : 0);
+  result->SetInt("frameRetries", frame_retries_);
   result->SetInt("uiFrames", surface_ ? surface_->ui_frames() : 0);
   result->SetInt("webFrames", surface_ ? surface_->web_frames() : 0);
   wchar_t target_class[128]{};

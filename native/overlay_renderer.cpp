@@ -1,6 +1,8 @@
 #include "overlay_renderer.h"
 #include <d3dcompiler.h>
 #include <cmath>
+#include <string>
+#include "overlay_candidate_layout.h"
 
 namespace gamemate::overlay {
 using Microsoft::WRL::ComPtr;
@@ -26,6 +28,7 @@ void Renderer::Reset() {
   texture_.Reset(); view_.Reset(); vertex_.Reset(); pixel_.Reset(); cursor_.Reset(); blend_.Reset(); opacity_.Reset();
   sampler_.Reset(); raster_.Reset(); state_.Reset(); on12_.Reset(); context_.Reset(); device_.Reset();
   width_ = height_ = 0; frame_ = -1;
+  candidate_texture_.Reset(); candidate_view_.Reset(); candidates_ = {}; candidate_frame_ = -1;
   queue_.Reset();
 }
 HRESULT Renderer::Initialize(IDXGISwapChain* chain) {
@@ -70,6 +73,47 @@ HRESULT Renderer::Initialize(IDXGISwapChain* chain) {
   D3D11_RASTERIZER_DESC raster{}; raster.FillMode = D3D11_FILL_SOLID; raster.CullMode = D3D11_CULL_NONE; raster.DepthClipEnable = TRUE; raster.ScissorEnable = TRUE;
   return device_->CreateRasterizerState(&raster, &raster_);
 }
+HRESULT Renderer::UpdateCandidates(Shared& shared, const RECT& client, UINT dpi) {
+  Candidates snapshot; LONG frame = 0;
+  if (!ReadCandidates(shared, snapshot, &frame)) return S_OK;
+  const auto bounds = CandidateBounds(shared, snapshot, dpi, client);
+  const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+  if (candidate_frame_ == frame && candidate_dpi_ == dpi && candidate_width_ == width && candidate_height_ == height) return S_OK;
+  candidates_ = snapshot; candidate_frame_ = frame; candidate_dpi_ = dpi; candidate_width_ = width; candidate_height_ = height;
+  candidate_view_.Reset(); candidate_texture_.Reset();
+  if (!snapshot.count || width <= 0 || height <= 0) return S_OK;
+  BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width;
+  info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+  HDC dc = CreateCompatibleDC(nullptr); void* pixels = nullptr;
+  HBITMAP bitmap = dc ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0) : nullptr;
+  if (!bitmap) { if (dc) DeleteDC(dc); return E_OUTOFMEMORY; }
+  const auto previous_bitmap = SelectObject(dc, bitmap);
+  HFONT font = CandidateFont(dpi);
+  if (!font) { SelectObject(dc, previous_bitmap); DeleteObject(bitmap); DeleteDC(dc); return E_OUTOFMEMORY; }
+  const auto previous_font = SelectObject(dc, font);
+  RECT background{0, 0, width, height};
+  HBRUSH paper = CreateSolidBrush(RGB(249, 251, 255)), selected = CreateSolidBrush(RGB(225, 236, 255));
+  FillRect(dc, &background, paper); SetBkMode(dc, TRANSPARENT);
+  const int row_height = MulDiv(30, dpi, 96), inset = MulDiv(6, dpi, 96);
+  for (unsigned row = 0; row < snapshot.count; ++row) {
+    RECT rect{inset, inset + static_cast<LONG>(row) * row_height, width - inset, inset + static_cast<LONG>(row + 1) * row_height};
+    if (row == snapshot.selected) FillRect(dc, &rect, selected);
+    SetTextColor(dc, row == snapshot.selected ? RGB(32, 85, 190) : RGB(31, 45, 66));
+    rect.left += MulDiv(8, dpi, 96);
+    const auto text = CandidateLabel(snapshot, row);
+    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+  }
+  for (size_t pixel = 0; pixel < static_cast<size_t>(width) * height; ++pixel) static_cast<BYTE*>(pixels)[pixel * 4 + 3] = 255;
+  D3D11_TEXTURE2D_DESC desc{}; desc.Width = width; desc.Height = height; desc.MipLevels = desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_IMMUTABLE; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  const D3D11_SUBRESOURCE_DATA data{pixels, static_cast<UINT>(width * 4), 0};
+  HRESULT hr = device_->CreateTexture2D(&desc, &data, &candidate_texture_);
+  if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(candidate_texture_.Get(), nullptr, &candidate_view_);
+  DeleteObject(paper); DeleteObject(selected);
+  SelectObject(dc, previous_font); DeleteObject(font);
+  SelectObject(dc, previous_bitmap); DeleteObject(bitmap); DeleteDC(dc);
+  return hr;
+}
 HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   if (!Read(shared.visible)) return S_FALSE;
   HRESULT hr = S_OK;
@@ -104,6 +148,9 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   // a different size. Apply that same mapping to content, clipping and cursor.
   const float scale_x = static_cast<float>(description.BufferDesc.Width) / client.right;
   const float scale_y = static_cast<float>(description.BufferDesc.Height) / client.bottom;
+  const UINT dpi = GetDpiForWindow(reinterpret_cast<HWND>(shared.target_window));
+  const bool candidate_overlay = Read(shared.ime_active) && !Read(shared.collapsed) && Read(shared.interactive);
+  if (candidate_overlay && FAILED(hr = UpdateCandidates(shared, client, dpi))) return hr;
   ComPtr<ID3DDeviceContextState> previous;
   context_->SwapDeviceContextState(state_.Get(), &previous);
   ID3D11Resource* wrapped[]{buffer.Get()};
@@ -125,6 +172,15 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   context_->GSSetShader(nullptr, nullptr, 0); context_->HSSetShader(nullptr, nullptr, 0); context_->DSSetShader(nullptr, nullptr, 0);
   auto* view = view_.Get(); auto* sampler = sampler_.Get(); context_->PSSetShaderResources(0, 1, &view); context_->PSSetSamplers(0, 1, &sampler);
   context_->Draw(3, 0);
+  if (candidate_overlay && candidates_.count && candidate_view_) {
+    const auto bounds = CandidateBounds(shared, candidates_, dpi, client);
+    const D3D11_VIEWPORT candidate_viewport{bounds.left * scale_x, bounds.top * scale_y, candidate_width_ * scale_x, candidate_height_ * scale_y, 0, 1};
+    const D3D11_RECT candidate_clip{0, 0, static_cast<LONG>(description.BufferDesc.Width), static_cast<LONG>(description.BufferDesc.Height)};
+    context_->RSSetViewports(1, &candidate_viewport); context_->RSSetScissorRects(1, &candidate_clip);
+    auto* candidate_view = candidate_view_.Get(); context_->PSSetShaderResources(0, 1, &candidate_view);
+    const float solid[]{1, 0, 0, 0}; context_->UpdateSubresource(opacity_.Get(), 0, nullptr, solid, 0, 0);
+    context_->Draw(3, 0);
+  }
   const HWND window = reinterpret_cast<HWND>(shared.target_window);
   CURSORINFO cursor{sizeof(cursor)};
   if (!Read(shared.collapsed) && Read(shared.interactive) && GetForegroundWindow() == window && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) {

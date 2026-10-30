@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <MinHook.h>
 #include "overlay_renderer.h"
+#include "overlay_ime_candidates.h"
 
 using namespace gamemate::overlay;
 using Microsoft::WRL::ComPtr;
@@ -28,7 +29,11 @@ SHORT (WINAPI* original_key_state)(int) = nullptr;
 BOOL (WINAPI* original_keyboard_state)(PBYTE) = nullptr;
 BOOL (WINAPI* original_peek_w)(LPMSG, HWND, UINT, UINT, UINT) = nullptr;
 BOOL (WINAPI* original_peek_a)(LPMSG, HWND, UINT, UINT, UINT) = nullptr;
+BOOL (WINAPI* original_get_w)(LPMSG, HWND, UINT, UINT) = nullptr;
+BOOL (WINAPI* original_get_a)(LPMSG, HWND, UINT, UINT) = nullptr;
 BOOL (WINAPI* original_translate)(const MSG*) = nullptr;
+HIMC (WINAPI* original_associate_context)(HWND, HIMC) = nullptr;
+BOOL (WINAPI* original_associate_context_ex)(HWND, HIMC, DWORD) = nullptr;
 BOOL (WINAPI* original_cursor_pos)(int, int) = nullptr;
 BOOL (WINAPI* original_clip_cursor)(const RECT*) = nullptr;
 HCURSOR (WINAPI* original_set_cursor)(HCURSOR) = nullptr;
@@ -39,6 +44,8 @@ HWND target_window = nullptr;
 HIMC game_ime = nullptr, overlay_ime = nullptr;
 bool ime_borrowed = false, ime_changing = false, ime_caret_owned = false, ime_caret_saved = false;
 POINT game_caret{};
+ImeCandidates ime_candidates;
+bool candidate_pressed = false;
 thread_local bool system_keyboard_state = false;
 struct SystemKeyboardScope {
   bool previous;
@@ -89,6 +96,14 @@ bool Expanded(Shared* shared) {
 }
 bool Interacting(Shared* shared) { return Expanded(shared) && keyboard_owned.load(); }
 void PositionIme(HWND window, Shared& shared) {
+  // Overlay-rendered candidates use the CEF caret coordinates directly.
+  // Touch the game's system caret only for a provider's native-UI fallback.
+  if (!ime_candidates.NativeUiRequired()) return;
+  if (!ime_caret_owned && !ime_caret_saved) {
+    GUITHREADINFO info{sizeof(info)};
+    ime_caret_saved = GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret == window && GetCaretPos(&game_caret);
+    if (!info.hwndCaret) ime_caret_owned = CreateCaret(window, nullptr, 1, 1) != FALSE;
+  }
   RECT client{}; GetClientRect(window, &client);
   const POINT point{std::clamp(shared.left + Read(shared.ime_x), 0L, std::max(0L, client.right - 1)),
       std::clamp(shared.top + Read(shared.ime_y), 0L, std::max(0L, client.bottom - 1))};
@@ -103,44 +118,78 @@ void UpdateIme(HWND window, bool enabled) {
   ime_changing = true;
   SystemKeyboardScope system_keys(true);
   auto* shared = shared_state.load();
-  if (enabled && !ime_borrowed) {
+  auto context = ImmGetContext(window);
+  if (context) ImmReleaseContext(window, context);
+  if (enabled && (!ime_borrowed || context != overlay_ime)) {
     const bool created = !overlay_ime;
     if (created) overlay_ime = ImmCreateContext();
     if (overlay_ime) {
-      ime_borrowed = true;
-      game_ime = ImmAssociateContext(window, overlay_ime);
+      const bool first = !ime_borrowed;
+      const auto previous = ImmAssociateContext(window, overlay_ime);
+      if (previous != overlay_ime) game_ime = previous;
+      else if (shared) InterlockedIncrement(&shared->ime_previous_self);
+      context = ImmGetContext(window);
+      ime_borrowed = context == overlay_ime;
+      if (context) ImmReleaseContext(window, context);
+      if (shared && !first && ime_borrowed) InterlockedIncrement(&shared->ime_reassociations);
       if (created) {
-        DWORD conversion = 0, sentence = 0;
-        if (game_ime && ImmGetConversionStatus(game_ime, &conversion, &sentence)) {
-          ImmSetConversionStatus(overlay_ime, conversion, sentence);
-          ImmSetOpenStatus(overlay_ime, ImmGetOpenStatus(game_ime));
-        } else if (ImmIsIME(GetKeyboardLayout(0))) {
-          ImmSetConversionStatus(overlay_ime, IME_CMODE_NATIVE, 0); ImmSetOpenStatus(overlay_ime, TRUE);
-        }
+        DWORD conversion = IME_CMODE_ALPHANUMERIC, sentence = 0;
+        if (game_ime && ImmGetOpenStatus(game_ime)) ImmGetConversionStatus(game_ime, &conversion, &sentence);
+        // The private text endpoint must be open for the input service to
+        // receive its switching keys. A disabled game starts in English;
+        // opening the service does not force Chinese conversion mode.
+        ImmSetConversionStatus(overlay_ime, conversion, sentence);
+        ImmSetOpenStatus(overlay_ime, TRUE);
       }
-      GUITHREADINFO info{sizeof(info)};
-      ime_caret_saved = GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret == window && GetCaretPos(&game_caret);
-      if (!info.hwndCaret) ime_caret_owned = CreateCaret(window, nullptr, 1, 1) != FALSE;
-      DefWindowProcW(window, WM_IME_SETCONTEXT, TRUE, ISC_SHOWUIALL & ~ISC_SHOWUICOMPOSITIONWINDOW);
     }
-    if (shared) InterlockedExchange(&shared->ime_error, overlay_ime ? 0 : ERROR_NOT_SUPPORTED);
+    if (shared) InterlockedExchange(&shared->ime_error, ime_borrowed ? 0 : ERROR_NOT_SUPPORTED);
   } else if (!enabled && ime_borrowed) {
+    ime_candidates.Detach(); candidate_pressed = false;
     ImmNotifyIME(overlay_ime, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-    DefWindowProcW(window, WM_IME_SETCONTEXT, FALSE, 0);
     ime_borrowed = false;
-    ImmAssociateContext(window, game_ime); game_ime = nullptr;
+    // A game may replace its context while our lease is ending. Restore only
+    // our own association, never overwrite a newer game-owned context.
+    if (context == overlay_ime) ImmAssociateContext(window, game_ime);
+    game_ime = nullptr;
     if (ime_caret_owned) { DestroyCaret(); ime_caret_owned = false; }
     else if (ime_caret_saved) SetCaretPos(game_caret.x, game_caret.y);
     ime_caret_saved = false;
   }
   if (shared) {
-    InterlockedExchange(&shared->ime_active, ime_borrowed ? 1 : 0);
-    if (ime_borrowed) PositionIme(window, *shared);
+    const bool focused = GetFocus() == window;
+    const bool associated = enabled && ime_borrowed && context == overlay_ime;
+    DWORD conversion = 0, sentence = 0;
+    const bool converted = associated && ImmGetConversionStatus(overlay_ime, &conversion, &sentence);
+    const bool open = associated && ImmGetOpenStatus(overlay_ime);
+    InterlockedExchange(&shared->ime_active, associated && focused ? 1 : 0);
+    InterlockedExchange(&shared->ime_state, (enabled ? 1 : 0) | (focused ? 2 : 0) | (associated ? 4 : 0) | (open ? 8 : 0) | (converted ? 16 : 0));
+    InterlockedExchange(&shared->ime_conversion, conversion);
+    InterlockedExchange(&shared->ime_layout, static_cast<LONG>(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0))));
+    if (associated) {
+      PositionIme(window, *shared); ime_candidates.Attach(*shared, overlay_ime);
+      const auto after = ImmGetContext(window);
+      if (after) ImmReleaseContext(window, after);
+      if (after != overlay_ime) {
+        InterlockedIncrement(&shared->ime_reset_in_update);
+        InterlockedExchange(&shared->ime_active, 0);
+        InterlockedAnd(&shared->ime_state, ~4L);
+        InterlockedExchange(&shared->ime_error, ERROR_INVALID_STATE);
+      }
+    }
   }
   ime_changing = false;
 }
 bool InsideCompanion(Shared* shared, POINT point) {
   return shared && point.x >= shared->left && point.y >= shared->top && point.x < shared->left + shared->width && point.y < shared->top + shared->height;
+}
+int CandidateRow(Shared* shared, POINT point) {
+  if (!shared || !Read(shared->ime_active)) return -1;
+  Candidates candidates; RECT client{};
+  if (!ReadCandidates(*shared, candidates) || !candidates.count || !GetClientRect(target_window, &client)) return -1;
+  const UINT dpi = GetDpiForWindow(target_window);
+  const auto bounds = CandidateBounds(*shared, candidates, dpi, client);
+  const int row = (point.y - bounds.top - MulDiv(6, dpi, 96)) / std::max(1, MulDiv(30, dpi, 96));
+  return PtInRect(&bounds, point) && point.y >= bounds.top + MulDiv(6, dpi, 96) && row >= 0 && row < static_cast<int>(candidates.count) ? row : -1;
 }
 unsigned MouseButton(int key) {
   return key == VK_LBUTTON ? 1 : key == VK_RBUTTON ? 2 : key == VK_MBUTTON ? 4 : key == VK_XBUTTON1 ? 8 : key == VK_XBUTTON2 ? 16 : 0;
@@ -151,7 +200,7 @@ bool OwnMouse(Shared* shared) {
   if (companion_buttons.load()) return true;
   if (GameMouseHeld()) return false;
   POINT point{}; GetCursorPos(&point); ScreenToClient(target_window, &point);
-  return InsideCompanion(shared, point);
+  return InsideCompanion(shared, point) || CandidateRow(shared, point) >= 0;
 }
 bool Floating(Shared* shared) {
   return shared && Read(shared->alive) && Read(shared->visible) && Read(shared->collapsed) && Read(shared->presents) > 0 && !Read(shared->render_error) && GetForegroundWindow() == target_window;
@@ -221,6 +270,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       for (int key = 1; key < 256; ++key) held_keys[key] = original_async_key && (original_async_key(key) & 0x8000);
     }
     if (!wparam) {
+      ime_candidates.Detach();
       if (interaction_captured) EndInteractionCapture(true);
       UpdateIme(window, false);
       if (overlay_ime) { ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
@@ -228,7 +278,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     return 1;
   }
   auto* shared = shared_state.load();
-  UpdateIme(window, Interacting(shared) && Read(shared->ime_requested));
+  const bool destroying = message == WM_NCDESTROY;
+  if (destroying) keyboard_owned = false;
+  UpdateIme(window, !destroying && Interacting(shared) && Read(shared->ime_requested));
+  if (destroying && overlay_ime) { ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
   if (interaction_captured && (message == WM_KILLFOCUS || message == WM_CANCELMODE || message == WM_CAPTURECHANGED)) {
     companion_buttons = 0;
     EndInteractionCapture(false);
@@ -279,7 +332,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     if (Interacting(shared) && Read(shared->ime_requested) &&
         (message == WM_IME_SETCONTEXT || message == WM_IME_NOTIFY || message == WM_IME_REQUEST || message == WM_INPUTLANGCHANGEREQUEST || message == WM_INPUTLANGCHANGE)) {
       SystemKeyboardScope system_keys(true);
-      if (message == WM_IME_SETCONTEXT) lparam &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+      if (message == WM_IME_NOTIFY) ime_candidates.Notify(wparam, lparam);
+      if (message == WM_IME_SETCONTEXT) {
+        lparam &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+        if (ImmIsIME(GetKeyboardLayout(0))) lparam &= ~static_cast<LPARAM>(0xf);
+      }
       return DefWindowProcW(window, message, wparam, lparam);
     }
     if (message == WM_IME_STARTCOMPOSITION && Interacting(shared)) { if (ime_borrowed) PositionIme(window, *shared); return 0; }
@@ -310,6 +367,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) {
       POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
       if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) ScreenToClient(window, &point);
+      if (message == WM_LBUTTONUP && candidate_pressed) { candidate_pressed = false; companion_buttons.fetch_and(~1u); return 0; }
+      const int row = CandidateRow(shared, point);
+      if (row >= 0 && (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK)) {
+        candidate_pressed = true;
+        companion_buttons.fetch_or(1); suppressed_buttons.fetch_or(1);
+        SystemKeyboardScope system_keys(true);
+        if (!ime_candidates.Select(static_cast<unsigned>(row))) InterlockedExchange(&shared->ime_error, ERROR_NOT_SUPPORTED);
+        return 0;
+      }
+      if (row >= 0) return 0;
       const int key = message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP ? VK_LBUTTON :
           message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK || message == WM_RBUTTONUP ? VK_RBUTTON :
           message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK || message == WM_MBUTTONUP ? VK_MBUTTON :
@@ -374,12 +441,56 @@ BOOL WINAPI KeyboardState(PBYTE keys) {
 }
 template<class Function, class... Arguments> BOOL SystemMessage(Function original, Arguments... arguments) {
   Callback active;
-  SystemKeyboardScope system_keys(GetCurrentThreadId() == GetWindowThreadProcessId(target_window, nullptr));
+  const bool target_thread = GetCurrentThreadId() == GetWindowThreadProcessId(target_window, nullptr);
+  SystemKeyboardScope system_keys(target_thread);
+  // IME hotkeys are processed while removing messages, before WindowProc.
+  // Repair a game's reset before Windows gets a chance to process that key.
+  if (target_thread) { auto* shared = shared_state.load(); UpdateIme(target_window, Interacting(shared) && Read(shared->ime_requested)); }
   return original(arguments...);
 }
 BOOL WINAPI PeekW(LPMSG message, HWND window, UINT first, UINT last, UINT remove) { return SystemMessage(original_peek_w, message, window, first, last, remove); }
 BOOL WINAPI PeekA(LPMSG message, HWND window, UINT first, UINT last, UINT remove) { return SystemMessage(original_peek_a, message, window, first, last, remove); }
+BOOL WINAPI GetW(LPMSG message, HWND window, UINT first, UINT last) { return SystemMessage(original_get_w, message, window, first, last); }
+BOOL WINAPI GetA(LPMSG message, HWND window, UINT first, UINT last) { return SystemMessage(original_get_a, message, window, first, last); }
 BOOL WINAPI Translate(const MSG* message) { return SystemMessage(original_translate, message); }
+HIMC WINAPI AssociateContext(HWND window, HIMC context) {
+  Callback active;
+  auto* shared = shared_state.load();
+  if (shared && window == target_window && !ime_changing) {
+    InterlockedIncrement(&shared->ime_game_associations);
+    InterlockedExchange(&shared->ime_associate_flags, (system_keyboard_state ? 1 : 0) | (ime_borrowed ? 2 : 0) |
+        (Interacting(shared) ? 4 : 0) | (Read(shared->ime_requested) ? 8 : 0));
+  }
+  if (window == target_window && !ime_changing && !system_keyboard_state && ime_borrowed &&
+      GetCurrentThreadId() == GetWindowThreadProcessId(window, nullptr) && Interacting(shared) && Read(shared->ime_requested)) {
+    // Keep the game's requested association for handoff, but do not let its
+    // per-frame IME disable cancel an in-progress companion composition.
+    const auto previous = game_ime; game_ime = context;
+    InterlockedIncrement(&shared->ime_deferred_associations);
+    return previous;
+  }
+  return original_associate_context(window, context);
+}
+BOOL WINAPI AssociateContextEx(HWND window, HIMC context, DWORD flags) {
+  Callback active;
+  auto* shared = shared_state.load();
+  if (shared && window == target_window && !ime_changing && !system_keyboard_state) {
+    InterlockedIncrement(&shared->ime_game_associations);
+    InterlockedExchange(&shared->ime_associate_flags, static_cast<LONG>(flags << 8) | (ime_borrowed ? 2 : 0) |
+        (Interacting(shared) ? 4 : 0) | (Read(shared->ime_requested) ? 8 : 0) | 16);
+  }
+  if (window == target_window && !ime_changing && !system_keyboard_state && ime_borrowed &&
+      GetCurrentThreadId() == GetWindowThreadProcessId(window, nullptr) && Interacting(shared) && Read(shared->ime_requested) &&
+      (flags == 0 || flags == IACE_IGNORENOCONTEXT)) {
+    if (!(flags & IACE_IGNORENOCONTEXT) || game_ime) game_ime = context;
+    InterlockedIncrement(&shared->ime_deferred_associations);
+    return TRUE;
+  }
+  // CHILDREN does not include the parent; DEFAULT must retain Windows' own
+  // default-context semantics. Do not reinterpret either as an explicit HIMC.
+  SystemKeyboardScope system_keys(true);
+  return original_associate_context_ex(window, context, flags);
+}
 BOOL WINAPI CursorPos(int x, int y) { Callback active; return Interacting(shared_state.load()) || OwnMouse(shared_state.load()) ? TRUE : original_cursor_pos(x, y); }
 BOOL WINAPI Clip(const RECT* rect) {
   Callback active;
@@ -547,7 +658,12 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   ok = ok && Hook(reinterpret_cast<void*>(GetAsyncKeyState), AsyncKey, original_async_key) &&
       Hook(reinterpret_cast<void*>(GetKeyState), KeyState, original_key_state) && Hook(reinterpret_cast<void*>(GetKeyboardState), KeyboardState, original_keyboard_state) &&
       Hook(reinterpret_cast<void*>(PeekMessageW), PeekW, original_peek_w) && Hook(reinterpret_cast<void*>(PeekMessageA), PeekA, original_peek_a) &&
+      Hook(reinterpret_cast<void*>(GetMessageW), GetW, original_get_w) && Hook(reinterpret_cast<void*>(GetMessageA), GetA, original_get_a) &&
       Hook(reinterpret_cast<void*>(TranslateMessage), Translate, original_translate) &&
+      // imm.h does not declare this API dllimport. Taking its C++ address
+      // hooks only this DLL's import thunk, not calls from the game engine.
+      Hook(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"imm32.dll"), "ImmAssociateContext")), AssociateContext, original_associate_context) &&
+      Hook(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"imm32.dll"), "ImmAssociateContextEx")), AssociateContextEx, original_associate_context_ex) &&
       Hook(reinterpret_cast<void*>(SetCursorPos), CursorPos, original_cursor_pos) && Hook(reinterpret_cast<void*>(ClipCursor), Clip, original_clip_cursor) &&
       Hook(reinterpret_cast<void*>(SetCursor), SetCursorHook, original_set_cursor) &&
       Hook(reinterpret_cast<void*>(GetRawInputData), RawInput, original_raw_input) && Hook(reinterpret_cast<void*>(GetRawInputBuffer), RawBuffer, original_raw_buffer);

@@ -4,7 +4,9 @@ param(
     [string]$OutputDirectory = ('out/verification/module02-' + (Get-Date -Format 'yyyyMMdd-HHmmss')),
     [ValidateSet('all', 'host', 'browser')][string]$Suite = 'all',
     [string]$H264AacFixture,
-    [switch]$NativeIme
+    [switch]$NativeIme,
+    [switch]$NativeImeReset,
+    [switch]$NativeImeGetMessage
 )
 $ErrorActionPreference = 'Stop'
 if ($H264AacFixture) { $H264AacFixture = (Resolve-Path -LiteralPath $H264AacFixture -ErrorAction Stop).Path }
@@ -44,7 +46,9 @@ function Invoke-HostChecks([string]$Name, [int]$Port, [bool]$BrowserChecks) {
         if ($BrowserChecks) {
             $browserArguments = @((Join-Path $projectRoot 'tests/smoke-browser.mjs'), $Port, $fixture.probeId, $hostProcess.Id, $graphicsTest, $results, $mediaFile)
             if ($H264AacFixture) { $browserArguments += $H264AacFixture }
-            if ($NativeIme) { $browserArguments += '--native-ime' }
+            if ($NativeIme -or $NativeImeReset -or $NativeImeGetMessage) { $browserArguments += '--native-ime' }
+            if ($NativeImeReset) { $browserArguments += '--ime-reset' }
+            if ($NativeImeGetMessage) { $browserArguments += '--get-message' }
             & node @browserArguments *> (Join-Path $results 'test.log')
         } else {
             & node (Join-Path $projectRoot 'tests/smoke-host.mjs') $Port $results $fixture.probeId *> (Join-Path $results 'test.log')

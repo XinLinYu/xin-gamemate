@@ -17,6 +17,7 @@ class OffscreenView final : public CefRenderHandler {
   void SetWebBounds(CefRect rect);
   void SetWebVisible(bool visible);
   void SetFrameSink(std::function<void(const void*, int, int)> sink);
+  void RepublishFrame();
   void SetImeSink(std::function<void(int, int)> sink) { ime_sink_ = std::move(sink); }
   void SetInteraction(bool enabled);
   void SetCollapsed(bool collapsed);

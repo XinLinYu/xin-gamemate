@@ -15,6 +15,7 @@ class Renderer {
   void Reset();
  private:
   HRESULT Initialize(IDXGISwapChain* chain);
+  HRESULT UpdateCandidates(Shared& shared, const RECT& client, UINT dpi);
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
   Microsoft::WRL::ComPtr<ID3D11Device1> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context_;
@@ -31,5 +32,11 @@ class Renderer {
   Microsoft::WRL::ComPtr<ID3D11Buffer> opacity_;
   int width_ = 0, height_ = 0;
   LONG frame_ = -1;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> candidate_texture_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> candidate_view_;
+  Candidates candidates_;
+  LONG candidate_frame_ = -1;
+  UINT candidate_dpi_ = 0;
+  int candidate_width_ = 0, candidate_height_ = 0;
 };
 }

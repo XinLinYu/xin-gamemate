@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 0.6.0 LANGUAGES C CXX)
+project(XinGameMate VERSION 0.6.1 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()
@@ -77,10 +77,10 @@ set_target_properties(XinGameMate PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
 add_dependencies(XinGameMate gamemate_ui)
 
-add_library(gamemate_overlay SHARED native/overlay_hook.cpp native/overlay_renderer.cpp)
+add_library(gamemate_overlay SHARED native/overlay_hook.cpp native/overlay_renderer.cpp native/overlay_ime_candidates.cpp)
 target_compile_definitions(gamemate_overlay PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_compile_options(gamemate_overlay PRIVATE /EHsc /permissive- /utf-8)
-target_link_libraries(gamemate_overlay PRIVATE minhook d3d11 d3d12 dxgi d3dcompiler imm32)
+target_link_libraries(gamemate_overlay PRIVATE minhook d3d11 d3d12 dxgi d3dcompiler imm32 oleaut32)
 set_target_properties(gamemate_overlay PROPERTIES OUTPUT_NAME "XinGameMate.Overlay"
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
 
@@ -140,6 +140,8 @@ target_compile_definitions(overlay_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(overlay_tests PRIVATE /EHsc /utf-8)
 target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi imm32)
 add_dependencies(overlay_tests gamemate_overlay)
+add_test(NAME native_overlay_protocol COMMAND overlay_tests --protocol-only)
+set_tests_properties(native_overlay_protocol PROPERTIES TIMEOUT 15)
 add_test(NAME native_overlay COMMAND overlay_tests "$<TARGET_FILE:gamemate_overlay>")
 set_tests_properties(native_overlay PROPERTIES TIMEOUT 180)
 

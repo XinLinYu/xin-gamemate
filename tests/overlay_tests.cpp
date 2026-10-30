@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 #include "overlay_protocol.h"
+#include "overlay_candidate_layout.h"
 
 using namespace gamemate::overlay;
 using Microsoft::WRL::ComPtr;
@@ -51,8 +52,7 @@ LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     ImmGetConversionStatus(context, &ime_test_conversion, &ime_test_sentence);
     ime_test_prepared = true;
     ActivateKeyboardLayout(chinese, 0);
-    ImmSetOpenStatus(context, TRUE);
-    ImmSetConversionStatus(context, IME_CMODE_NATIVE, 0);
+    ImmSetConversionStatus(context, IME_CMODE_ALPHANUMERIC, 0);
     ImmReleaseContext(window, context); return 1;
   }
   if (message == WM_APP + 104 && ime_test_prepared) {
@@ -108,6 +108,54 @@ struct Mapping {
   Mapping() { if (!data) throw std::runtime_error("mapping failed"); new (data) Shared; data->host_pid = GetCurrentProcessId(); }
   ~Mapping() { UnmapViewOfFile(data); CloseHandle(handle); }
 };
+HWND VerifiedGameWindow(DWORD pid, const std::filesystem::path& expected) {
+  Check(expected.is_absolute(), "real-game probe requires an explicit absolute executable path");
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  wchar_t image[32768]{}; DWORD length = static_cast<DWORD>(std::size(image));
+  const bool queried = process && QueryFullProcessImageNameW(process, 0, image, &length);
+  if (process) CloseHandle(process);
+  Check(queried && _wcsicmp(std::filesystem::weakly_canonical(image).c_str(), std::filesystem::weakly_canonical(expected).c_str()) == 0,
+      "real-game probe process matches the explicitly authorized executable");
+  struct Search { DWORD pid; HWND window = nullptr; } search{pid};
+  EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+    auto& search = *reinterpret_cast<Search*>(parameter); DWORD owner = 0; GetWindowThreadProcessId(window, &owner);
+    if (owner == search.pid && IsWindowVisible(window) && !GetWindow(window, GW_OWNER)) { search.window = window; return FALSE; }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&search));
+  Check(search.window != nullptr, "real-game probe found that process's visible main window");
+  return search.window;
+}
+void PhysicalKey(HWND window, WORD code) {
+  Check(GetForegroundWindow() == window, "physical keystroke remains on the explicitly selected game");
+  const UINT scan = MapVirtualKeyW(code, MAPVK_VK_TO_VSC_EX);
+  INPUT input{}; input.type = INPUT_KEYBOARD; input.ki.wScan = static_cast<WORD>(scan & 0xff);
+  const bool navigation = code == VK_NEXT || code == VK_PRIOR || code == VK_UP || code == VK_DOWN;
+  input.ki.dwFlags = KEYEVENTF_SCANCODE | (navigation || (scan & 0xff00) == 0xe000 ? KEYEVENTF_EXTENDEDKEY : 0);
+  if (navigation) std::cout << "KEY_SCAN " << code << ' ' << scan << ' ' << input.ki.dwFlags << '\n';
+  const bool down = SendInput(1, &input, sizeof(input)) == 1;
+  Sleep(35); input.ki.dwFlags |= KEYEVENTF_KEYUP;
+  const bool up = SendInput(1, &input, sizeof(input)) == 1;
+  Check(down && up, "Windows accepted the physical key pair"); Sleep(90);
+}
+bool CaptureGame(HWND window, const std::filesystem::path& output) {
+  if (GetForegroundWindow() != window) return false;
+  RECT client{}; GetClientRect(window, &client); POINT origin{}; ClientToScreen(window, &origin);
+  const int width = client.right, height = client.bottom;
+  if (width <= 0 || height <= 0 || width > 7680 || height > 4320) return false;
+  BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height;
+  info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+  HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen); void* pixels = nullptr;
+  HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0); HGDIOBJ previous = SelectObject(dc, bitmap);
+  const bool captured = pixels && BitBlt(dc, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT);
+  std::ofstream file(output, std::ios::binary);
+  if (captured && file) {
+    for (size_t pixel = 0; pixel < static_cast<size_t>(width) * height; ++pixel) static_cast<BYTE*>(pixels)[pixel * 4 + 3] = 255;
+    BITMAPFILEHEADER header{}; header.bfType = 0x4d42; header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader); header.bfSize = header.bfOffBits + width * height * 4;
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header)); file.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader)); file.write(static_cast<const char*>(pixels), width * height * 4);
+  }
+  SelectObject(dc, previous); DeleteObject(bitmap); DeleteDC(dc); ReleaseDC(nullptr, screen);
+  return captured && file.good();
+}
 void ProtocolTests() {
   Mapping mapping; auto& shared = *mapping.data;
   Check(Valid(shared), "shared protocol identity");
@@ -124,6 +172,29 @@ void ProtocolTests() {
   for (unsigned i = 0; i < kInputCapacity - 1; ++i) { Input result; ordered = Pop(shared, result) && result.wparam == L'测' && ordered; }
   Check(ordered, "input ordering and Unicode");
   Check(!Pop(shared, input), "empty queue does not manufacture input");
+  Candidates candidates; candidates.count = 2; candidates.selected = 1;
+  wcscpy_s(candidates.text[0], L"中文"); wcscpy_s(candidates.text[1], L"输入法");
+  Check(MeasureCandidates(candidates, 96), "candidate width uses actual rendered font metrics");
+  const int short_width = candidates.measured_width;
+  wcscpy_s(candidates.text[1], L"这是需要完整显示的较长中文候选词");
+  Check(MeasureCandidates(candidates, 96) && candidates.measured_width > short_width, "long candidates expand the panel without a fixed minimum width");
+  wcscpy_s(candidates.text[1], L"输入法");
+  Check(MeasureCandidates(candidates, 96) && candidates.measured_width == short_width, "shorter candidate pages shrink back to their content width");
+  Check(WriteCandidates(shared, candidates), "candidate publication is bounded and independent of the browser frame");
+  Candidates received; LONG candidate_frame = 0;
+  Check(ReadCandidates(shared, received, &candidate_frame) && received.count == 2 && received.selected == 1 &&
+      std::wstring(received.text[1]) == L"输入法" && candidate_frame == 1, "candidate snapshot preserves Unicode, selection and generation");
+  candidates.count = kCandidateCapacity + 1;
+  Check(!WriteCandidates(shared, candidates), "oversized candidate pages are rejected instead of silently truncated");
+  shared.candidate_lock = 1;
+  Check(!ReadCandidates(shared, received), "rendering never waits for a candidate update");
+  shared.candidate_lock = 0;
+  shared.ime_x = 890; shared.ime_y = 690;
+  const RECT client{0, 0, 900, 700};
+  received.count = 9;
+  const auto bounds = CandidateBounds(shared, received, 144, client);
+  Check(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= client.right && bounds.bottom <= client.bottom,
+      "candidate placement stays in the game at high DPI and bottom-right carets");
 }
 struct Graphics {
   HWND window = nullptr;
@@ -271,6 +342,33 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     RECT requested_clip = restore_clip.bounds, applied_clip{}; InflateRect(&requested_clip, -1, -1);
     Check(ClipCursor(&requested_clip) != FALSE, "game updates its cursor restriction during companion interaction");
     const auto ime = RegisterWindowMessageW(L"XinGameMate.Overlay.IME.v1");
+    const HIMC initial_context = ImmAssociateContext(graphics.window, nullptr);
+    InterlockedExchange(&mapping.data->ime_requested, 1);
+    SendMessageW(graphics.window, ime, 7, 0);
+    auto context = ImmGetContext(graphics.window);
+    Check(context && Read(mapping.data->ime_active), "editable companion gets an actual input context when the game disabled IME");
+    if (context) ImmReleaseContext(graphics.window, context);
+    ImmAssociateContext(graphics.window, nullptr);
+    SendMessageW(graphics.window, ime, 7, 0);
+    context = ImmGetContext(graphics.window);
+    const bool repaired = context && Read(mapping.data->ime_active);
+    if (context) ImmReleaseContext(graphics.window, context);
+    InterlockedExchange(&mapping.data->ime_requested, 0);
+    SendMessageW(graphics.window, ime, 7, 0);
+    ImmAssociateContext(graphics.window, initial_context);
+    Check(repaired, "a game clearing its input context during editing cannot leave IME falsely active");
+    Candidates candidates; candidates.count = 2; candidates.selected = 0;
+    wcscpy_s(candidates.text[0], L"中文"); wcscpy_s(candidates.text[1], L"输入法");
+    Check(MeasureCandidates(candidates, GetDpiForWindow(graphics.window)), "native candidate fixture uses the same font sizing as the UI");
+    mapping.data->ime_x = 300; mapping.data->ime_y = 100;
+    Check(WriteCandidates(*mapping.data, candidates), "fullscreen candidate fixture is published");
+    mapping.data->fullscreen = 1; mapping.data->ime_active = 1;
+    const auto candidate_pixel = graphics.PresentPixel(330, 144, true);
+    Check((candidate_pixel & 255) > 180 && ((candidate_pixel >> 8) & 255) > 180 && ((candidate_pixel >> 16) & 255) > 180,
+        "candidate text surface is composited outside the browser rectangle through the real back buffer");
+    WriteCandidates(*mapping.data, {}); mapping.data->fullscreen = 1;
+    Check((graphics.PresentPixel(330, 144, true) & 0x00ffffff) == 0x0000ff00, "closing candidates removes their actual pixels");
+    mapping.data->ime_active = 0;
     SendMessageW(graphics.window, ime, 5, 0); SendMessageW(graphics.window, ime, 3, 0);
     GetClipCursor(&applied_clip);
     Check(EqualRect(&requested_clip, &applied_clip), "cursor handoff restores the latest game restriction instead of overwriting it with the released desktop rectangle");
@@ -333,6 +431,44 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
 }
 int wmain(int argc, wchar_t** argv) {
   try {
+    if (argc == 2 && std::wstring(argv[1]) == L"--protocol-only") {
+      ProtocolTests();
+      std::cout << "Verified " << checks << " protocol and candidate-layout checks without activating a window.\n";
+      return 0;
+    }
+    if (argc >= 4 && std::wstring(argv[1]).starts_with(L"--game-")) {
+      const std::wstring action(argv[1]);
+      const auto window = VerifiedGameWindow(std::stoul(argv[2]), argv[3]);
+      if (action == L"--game-focus" && argc == 4) { Check(FocusTarget(window), "the explicitly selected game owns foreground focus"); return 0; }
+      Check(GetForegroundWindow() == window, "real-game input never targets a background or different application");
+      if (action == L"--game-click" && argc == 6) {
+        const POINT point{std::stoi(argv[4]), std::stoi(argv[5])}; RECT client{}; GetClientRect(window, &client);
+        Check(PtInRect(&client, point), "real-game click stays inside the authorized client area");
+        SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(point.x, point.y)); SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(point.x, point.y)); return 0;
+      }
+      if (action == L"--game-capture" && argc == 5) { Check(CaptureGame(window, argv[4]), "real game and native candidate UI captured"); return 0; }
+      if (action == L"--game-type" && argc == 5) {
+        for (const wchar_t* text = argv[4]; *text; ++text) {
+          Check(*text == L' ' || (*text >= L'a' && *text <= L'z'), "IME probe types only lowercase letters and spaces, not gameplay shortcuts");
+          PhysicalKey(window, *text == L' ' ? VK_SPACE : static_cast<WORD>(*text - L'a' + L'A'));
+        }
+        return 0;
+      }
+      if (action == L"--game-key" && argc == 5) {
+        const std::wstring name(argv[4]);
+        const WORD code = name == L"PageDown" ? VK_NEXT : name == L"PageUp" ? VK_PRIOR : name == L"Down" ? VK_DOWN : name == L"Up" ? VK_UP : 0;
+        Check(code != 0, "candidate navigation uses only documented navigation keys");
+        PhysicalKey(window, code); return 0;
+      }
+      if (action == L"--game-toggle" && argc == 4) {
+        INPUT control{}; control.type = INPUT_KEYBOARD; control.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_CONTROL, MAPVK_VK_TO_VSC)); control.ki.dwFlags = KEYEVENTF_SCANCODE;
+        Check(SendInput(1, &control, sizeof(control)) == 1, "Ctrl press accepted");
+        try { Sleep(35); PhysicalKey(window, VK_SPACE); }
+        catch (...) { control.ki.dwFlags |= KEYEVENTF_KEYUP; SendInput(1, &control, sizeof(control)); throw; }
+        control.ki.dwFlags |= KEYEVENTF_KEYUP; Check(SendInput(1, &control, sizeof(control)) == 1, "Ctrl release accepted"); Sleep(300); return 0;
+      }
+      throw std::runtime_error("unknown real-game probe action or arguments");
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--focus") {
       const auto window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr);
       DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
@@ -434,6 +570,13 @@ int wmain(int argc, wchar_t** argv) {
       if (!window || pid != std::wcstoul(argv[2], nullptr, 10)) return 2;
       std::cout << SendMessageW(window, WM_APP + 105, 0, 0) << '\n'; return 0;
     }
+    if (argc == 3 && (std::wstring(argv[1]) == L"--prepare-ime" || std::wstring(argv[1]) == L"--restore-ime")) {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      const bool prepare = std::wstring(argv[1]) == L"--prepare-ime";
+      Check(window && pid == std::stoul(argv[2]) && (!prepare || GetForegroundWindow() == window), "IME setup or cleanup belongs only to the explicit synthetic fixture");
+      Check(SendMessageW(window, WM_APP + (prepare ? 103 : 104), 0, 0) != 0, "synthetic fixture saves or restores its original IME state");
+      std::cout << "IME_STATE " << SendMessageW(window, WM_APP + 106, 0, 0) << '\n'; return 0;
+    }
     if ((argc == 3 || argc == 4) && std::wstring(argv[1]) == L"--type-ime") {
       HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
       Check(window && pid == std::wcstoul(argv[2], nullptr, 10) && GetForegroundWindow() == window, "native IME input belongs to the foreground test target");
@@ -458,6 +601,10 @@ int wmain(int argc, wchar_t** argv) {
         if (::SendInput(1, &control, sizeof(INPUT)) != 1) throw std::runtime_error("Ctrl key release was not accepted");
         Sleep(250);
       };
+      const auto initial_mode = static_cast<uint64_t>(SendMessageW(window, WM_APP + 106, 0, 0));
+      Check((initial_mode & IME_CMODE_NATIVE) == 0, "native IME regression starts in English, not pre-enabled Chinese");
+      type("abc");
+      toggle();
       const auto native_mode = static_cast<uint64_t>(SendMessageW(window, WM_APP + 106, 0, 0));
       type("zhongwen"); Sleep(500);
       if (argc == 4) {
@@ -484,6 +631,7 @@ int wmain(int argc, wchar_t** argv) {
       toggle();
       const auto restored_mode = static_cast<uint64_t>(SendMessageW(window, WM_APP + 106, 0, 0));
       type("ceshi "); Sleep(700);
+      std::cout << "IME_INITIAL " << initial_mode << '\n';
       std::cout << "IME_MODES " << native_mode << ' ' << english_mode << ' ' << restored_mode << '\n';
       Check(GetForegroundWindow() == window, "native IME typing preserves the foreground game target");
       return 0;
@@ -505,18 +653,33 @@ int wmain(int argc, wchar_t** argv) {
       std::ofstream output(std::filesystem::path(argv[3]), std::ios::binary); output.write(reinterpret_cast<const char*>(&file), sizeof(file)); output.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader)); output.write(static_cast<const char*>(pixels), width * height * 4);
       SelectObject(dc, previous); DeleteObject(bitmap); DeleteDC(dc); return output ? 0 : 1;
     }
-    if ((argc == 3 || (argc == 4 && std::wstring(argv[3]) == L"--ime-disabled")) && std::wstring(argv[1]) == L"--serve") {
+    if (argc >= 3 && std::wstring(argv[1]) == L"--serve") {
       const DWORD host = std::wcstoul(argv[2], nullptr, 10);
+      bool reset_ime = false, blocking_pump = false;
+      disable_game_ime = false;
+      for (int index = 3; index < argc; ++index) {
+        const std::wstring option(argv[index]);
+        if (option == L"--ime-disabled") disable_game_ime = true;
+        else if (option == L"--ime-reset") { reset_ime = true; disable_game_ime = true; }
+        else if (option == L"--get-message") blocking_pump = true;
+        else throw std::runtime_error("unknown graphics fixture option");
+      }
       Graphics graphics(false); ShowWindow(graphics.window, SW_SHOWDEFAULT); ShowWindow(graphics.window, SW_SHOW); FocusTarget(graphics.window);
-      disable_game_ime = argc == 4;
       const HIMC original_ime = disable_game_ime ? ImmAssociateContext(graphics.window, nullptr) : nullptr;
+      if (blocking_pump && !SetTimer(graphics.window, 1, 16, nullptr)) throw std::runtime_error("blocking fixture timer failed");
       ComPtr<ID3D11Texture2D> background_buffer; ComPtr<ID3D11RenderTargetView> background_target;
       Require(graphics.chain->GetBuffer(0, IID_PPV_ARGS(&background_buffer)));
       Require(graphics.device11->CreateRenderTargetView(background_buffer.Get(), nullptr, &background_target));
       sample_presented_pixel = [&](int x, int y) { return graphics.PresentPixel(x, y); };
       const ULONGLONG started = GetTickCount64(); bool attached = false;
       while (GetTickCount64() - started < 120000 && IsWindow(graphics.window)) {
-        Pump();
+        if (blocking_pump) {
+          MSG message{}; const auto result = GetMessageW(&message, nullptr, 0, 0);
+          if (result == -1) throw std::runtime_error("blocking fixture message pump failed");
+          if (!result) break;
+          TranslateMessage(&message); DispatchMessageW(&message);
+        } else Pump();
+        if (reset_ime) { ImmAssociateContext(graphics.window, nullptr); ImmAssociateContextEx(graphics.window, nullptr, 0); }
         // Model a game that draws its scene each frame. Present alone retains
         // earlier overlay pixels and creates false trails during window moves.
         const float background[]{0, 0, 0, 1}; graphics.context11->ClearRenderTargetView(background_target.Get(), background);
@@ -528,6 +691,7 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(10);
       }
       sample_presented_pixel = {};
+      if (blocking_pump) KillTimer(graphics.window, 1);
       if (disable_game_ime && IsWindow(graphics.window)) ImmAssociateContext(graphics.window, original_ime);
       disable_game_ime = false;
       return 0;

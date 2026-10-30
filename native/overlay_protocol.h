@@ -7,7 +7,7 @@
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 4;
+constexpr uint32_t kProtocol = 5;
 constexpr int kMaxWidth = 2048;
 constexpr int kMaxHeight = 1536;
 constexpr unsigned kInputCapacity = 128;
@@ -17,6 +17,13 @@ constexpr UINT kImeCancel = WM_APP + 43;
 constexpr UINT kCaptureLost = WM_APP + 44;
 constexpr UINT kExpand = WM_APP + 45;
 constexpr UINT kMoveEntry = WM_APP + 46;
+constexpr unsigned kCandidateCapacity = 9;
+struct Candidates {
+  unsigned count = 0, selected = UINT_MAX;
+  int measured_width = 0;
+  UINT measured_dpi = 96;
+  wchar_t text[kCandidateCapacity][128]{};
+};
 
 struct Input {
   UINT message = 0;
@@ -64,11 +71,49 @@ struct Shared {
   volatile LONG ime_requested = 0;
   volatile LONG ime_active = 0;
   volatile LONG ime_error = 0;
+  volatile LONG ime_state = 0;
+  volatile LONG ime_conversion = 0;
+  volatile LONG ime_layout = 0;
+  volatile LONG ime_reassociations = 0;
+  volatile LONG ime_previous_self = 0;
+  volatile LONG ime_reset_in_update = 0;
+  volatile LONG ime_game_associations = 0;
+  volatile LONG ime_deferred_associations = 0;
+  volatile LONG ime_associate_flags = 0;
+  volatile LONG ime_tsf_state = 0;
+  volatile LONG ime_candidate_events = 0;
+  volatile LONG ime_candidate_bytes = 0;
+  volatile LONG candidate_lock = 0;
+  volatile LONG candidate_frame = 0;
+  Candidates candidates;
   Input inputs[kInputCapacity]{};
   unsigned char pixels[static_cast<size_t>(kMaxWidth) * kMaxHeight * 4]{};
 };
 
 inline LONG Read(volatile LONG& value) { return InterlockedCompareExchange(&value, 0, 0); }
+inline bool ReadCandidates(Shared& shared, Candidates& result, LONG* frame = nullptr) {
+  if (InterlockedCompareExchange(&shared.candidate_lock, 1, 0)) return false;
+  result = shared.candidates;
+  if (frame) *frame = Read(shared.candidate_frame);
+  InterlockedExchange(&shared.candidate_lock, 0);
+  return result.count <= kCandidateCapacity;
+}
+inline bool WriteCandidates(Shared& shared, const Candidates& value) {
+  if (value.count > kCandidateCapacity || InterlockedCompareExchange(&shared.candidate_lock, 1, 0)) return false;
+  shared.candidates = value;
+  InterlockedIncrement(&shared.candidate_frame);
+  InterlockedExchange(&shared.candidate_lock, 0);
+  return true;
+}
+inline RECT CandidateBounds(const Shared& shared, const Candidates& candidates, UINT dpi, const RECT& client) {
+  const LONG width = std::min<LONG>(client.right, MulDiv(candidates.measured_width, dpi, candidates.measured_dpi));
+  const LONG height = std::min<LONG>(client.bottom, MulDiv(30 * static_cast<int>(candidates.count) + 12, dpi, 96));
+  const LONG left = std::clamp(shared.left + shared.ime_x, 0L, std::max(0L, client.right - width));
+  LONG top = shared.top + shared.ime_y + MulDiv(4, dpi, 96);
+  if (top + height > client.bottom) top -= height + MulDiv(28, dpi, 96);
+  top = std::clamp(top, 0L, std::max(0L, client.bottom - height));
+  return {left, top, left + width, top + height};
+}
 inline bool ValidSize(int width, int height) {
   return width > 0 && height > 0 && width <= kMaxWidth && height <= kMaxHeight;
 }

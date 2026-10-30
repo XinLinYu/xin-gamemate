@@ -7,8 +7,8 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 
-const arguments_ = process.argv.slice(2), nativeIme = arguments_.includes('--native-ime');
-const [portArg, probeId, hostPid, targetArg, outputArg, mediaArg, h264AacArg] = arguments_.filter(argument => argument !== '--native-ime');
+const arguments_ = process.argv.slice(2), nativeIme = arguments_.includes('--native-ime'), nativeImeReset = arguments_.includes('--ime-reset'), nativeImeGetMessage = arguments_.includes('--get-message');
+const [portArg, probeId, hostPid, targetArg, outputArg, mediaArg, h264AacArg] = arguments_.filter(argument => !['--native-ime','--ime-reset','--get-message'].includes(argument));
 const port = Number(portArg), targetExe = path.resolve(targetArg), output = path.resolve(outputArg);
 if (!Number.isInteger(port) || !probeId || !/^\d+$/.test(hostPid)) throw Error('Usage: <debug-port> <probe-id> <host-pid> <graphics-test-exe> <output> <vp8-webm> [h264-aac-mp4]');
 await mkdir(output, { recursive: true });
@@ -66,7 +66,7 @@ try {
   await waitFor(() => main.evaluate(`typeof gamemateQuery === 'function' && !!document.querySelector('.app-shell')`), 'trusted host UI did not become ready');
   // Let the normal session recognizer associate the actual graphics process.
   // Host PID 0 disables the fixture's legacy explicit overlay-attach message.
-  graphics = spawn(targetExe, ['--serve', '0', ...(nativeIme ? ['--ime-disabled'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  graphics = spawn(targetExe, ['--serve', '0', ...(nativeImeReset ? ['--ime-reset'] : nativeIme ? ['--ime-disabled'] : []), ...(nativeImeGetMessage ? ['--get-message'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   graphics.stdout.on('data', data => { graphicsLog += data; }); graphics.stderr.on('data', data => { graphicsLog += data; }); graphics.on('error', error => { graphicsLog += error.message; });
   await waitFor(async () => (await main.call('session.status')).entries.some(entry=>entry.id===probeId && entry.status==='running'), 'actual graphics process was not recognized');
   await focusGraphics();
@@ -152,11 +152,66 @@ try {
     const query = await companion.evaluate(`(()=>{const r=document.querySelector('.companion-search input').getBoundingClientRect();return {x:r.x+12,y:r.y+r.height/2}})()`);
     await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + query.x * point.scale)), String(Math.round(gamePosition.top + query.y * point.scale)), ''], { windowsHide: true });
     await waitFor(async () => (await companion.call('overlay.status')).imeActive, 'the native input context did not activate for the trusted search field');
-    const nativeTyping = await run(targetExe, ['--type-ime', String(graphics.pid), path.join(output, 'native-ime-composition.bmp')], { windowsHide: true });
+    const prepare = await run(targetExe, ['--prepare-ime', String(graphics.pid)], { windowsHide: true });
+    const initialMode = Number(prepare.stdout.match(/IME_STATE (\d+)/)?.[1]);
+    const physical = (action,...values) => run(targetExe, ['--game-'+action,String(graphics.pid),targetExe,...values], { windowsHide:true });
+    let candidateProof, imeFailure;
+    try {
+      await physical('type','abc');
+      await physical('toggle');
+      await physical('type','zhongwen');
+      await waitFor(()=>companion.evaluate(`window.__nativeImeEvents.filter(event=>event.type==='compositionupdate').at(-1)?.data?.replaceAll("'",'')==='zhongwen'`),'the complete phonetic input was not processed before candidate selection');
+      let state;
+      await waitFor(async()=>{state=await companion.call('overlay.status');return state.candidateCount>=2 && state.candidateWords?.length===state.candidateCount;},'Chinese composition has no visible, selectable candidate list');
+      candidateProof = { words:state.candidateWords,bounds:{left:state.candidateLeft,top:state.candidateTop,width:state.candidateWidth,height:state.candidateHeight},tsf:state.imeTsfState,events:state.imeCandidateEvents,bytes:state.imeCandidateBytes };
+      nativeImeProof = {initialMode,candidates:candidateProof};
+      await physical('capture',path.join(output,'native-ime-composition.bmp'));
+      const expected = 'abc'+state.candidateWords[1];
+      await physical('click',String(state.candidateLeft+Math.round(24*point.scale)),String(state.candidateTop+Math.round((6+45)*point.scale)));
+      await waitFor(()=>companion.evaluate(`document.querySelector('.companion-search input').value===${JSON.stringify(expected)} && window.__nativeImeEvents.some(event=>event.type==='compositionend')`),'clicking the second visible candidate did not commit that word');
+      check('the rendered second candidate is clickable and commits its actual word',true);
+      await physical('toggle'); await physical('type','abc'); await physical('toggle'); await physical('type','ceshi');
+      await waitFor(async()=>(await companion.call('overlay.status')).candidateCount>0,'the candidate list did not reopen after switching back to Chinese');
+      await physical('type',' ');
+      await waitFor(()=>companion.evaluate(`window.__nativeImeEvents.filter(event=>event.type==='compositionend').length>=2`),'Space did not commit the second Chinese composition');
+      await waitFor(async()=>(await companion.call('overlay.status')).candidateCount===0,'candidate list did not close after commit');
+      const valueBeforeWidths = await companion.evaluate(`document.querySelector('.companion-search input').value`);
+      const compose = async (phonetic, file) => {
+        await physical('type',phonetic);
+        await waitFor(()=>companion.evaluate(`window.__nativeImeEvents.filter(event=>event.type==='compositionupdate').at(-1)?.data?.replaceAll("'",'')===${JSON.stringify(phonetic)}`),'complete width-test composition did not arrive');
+        let value;
+        await waitFor(async()=>{value=await companion.call('overlay.status');return value.candidateCount>0&&value.candidateWords?.length===value.candidateCount;},'width-test candidates missing');
+        await physical('capture',path.join(output,file));return value;
+      };
+      const chooseFirst = async value => physical('click',String(value.candidateLeft+Math.round(20*point.scale)),String(value.candidateTop+Math.round(21*point.scale)));
+      const long = await compose('zhonghuarenmingongheguo','native-ime-width-long.bmp');
+      check('long actual IME candidates expand to their measured word width',long.candidateWidth>candidateProof.bounds.width);
+      await chooseFirst(long);
+      const afterLong = valueBeforeWidths+long.candidateWords[0];
+      await waitFor(()=>companion.evaluate(`document.querySelector('.companion-search input').value===${JSON.stringify(afterLong)}`),'long candidate did not commit');
+      const short = await compose('ni','native-ime-width-short.bmp');
+      check('short actual IME candidates shrink again without a fixed blank panel',short.candidateWidth<long.candidateWidth);
+      candidateProof.widths = {short:short.candidateWidth,long:long.candidateWidth};
+      const pageDown = await physical('key','PageDown');
+      console.log(pageDown.stdout.match(/KEY_SCAN .*/)?.[0] ?? 'candidate navigation scan not reported');
+      let nextPage;
+      await waitFor(async()=>{nextPage=await companion.call('overlay.status');assert.ok(nextPage.targetForeground,'External foreground change interrupted candidate paging');return nextPage.candidateCount>0&&JSON.stringify(nextPage.candidateWords)!==JSON.stringify(short.candidateWords);},'PageDown did not change the visible candidates');
+      await physical('capture',path.join(output,'native-ime-page2.bmp'));
+      await physical('key','PageUp');
+      await waitFor(async()=>JSON.stringify((await companion.call('overlay.status')).candidateWords)===JSON.stringify(short.candidateWords),'PageUp did not restore the first candidate page');
+      check('candidate paging changes the actual visible list and restores its original page',true);
+      await chooseFirst(short);
+      await waitFor(()=>companion.evaluate(`document.querySelector('.companion-search input').value===${JSON.stringify(afterLong+short.candidateWords[0])}`),'short candidate did not commit after paging');
+      candidateProof.widths = {short:short.candidateWidth,long:long.candidateWidth,nextPage:nextPage.candidateWidth};
+    } catch (error) { imeFailure=error; throw error; }
+    finally { try { await run(targetExe,['--restore-ime',String(graphics.pid)],{windowsHide:true}); } catch(error) { if(!imeFailure) throw error; console.error('IME fixture restoration failed after the original error:',error.message); } }
     nativeImeProof = await companion.evaluate(`({value:document.querySelector('.companion-search input').value,events:window.__nativeImeEvents})`);
-    nativeImeProof.modes = nativeTyping.stdout.match(/IME_MODES (\d+) (\d+) (\d+)/)?.slice(1).map(Number);
+    nativeImeProof.candidates = candidateProof;
+    nativeImeProof.initialMode = initialMode;
     nativeImeProof.shortcut = 'Ctrl+Space';
     check('system Chinese IME composes and commits into the trusted search field', /[\u3400-\u9fff]/u.test(nativeImeProof.value) && nativeImeProof.events.some(event=>event.type==='compositionstart') && nativeImeProof.events.some(event=>event.type==='compositionend'));
+    const firstComposition = nativeImeProof.events.findIndex(event=>event.type==='compositionstart');
+    check('the first Ctrl+Space enables Chinese from an English starting state', !(nativeImeProof.initialMode & 1) && firstComposition >= 0 && nativeImeProof.events.slice(0,firstComposition).filter(event=>event.type==='input').map(event=>event.data??'').join('')==='abc');
     const englishInput = nativeImeProof.events.filter(event=>event.type==='input' && !event.isComposing && /^[a-z]$/i.test(event.data??'')).map(event=>event.data).join('');
     check('Ctrl+Space switches the native IME to English and back', /abc/i.test(englishInput) && nativeImeProof.events.filter(event=>event.type==='compositionend').length >= 2);
     check('real IME typing leaves the game in the foreground', (await companion.call('overlay.status')).targetForeground);
@@ -343,6 +398,10 @@ try {
 } catch (error) {
   const diagnostics = {};
   diagnostics.graphics = { pid: graphics?.pid, exitCode: graphics?.exitCode, signal: graphics?.signalCode };
+  if (graphics?.pid) {
+    try { diagnostics.foregroundPid = Number((await run(targetExe,['--foreground',String(graphics.pid)],{windowsHide:true})).stdout.trim()); }
+    catch(error) { if(error.code===3) diagnostics.foregroundPid=Number(error.stdout.trim()); else diagnostics.foregroundError=error.message; }
+  }
   try { diagnostics.sessions = await main?.call('session.status'); diagnostics.entry = await main?.call('library.get', { id: probeId }); } catch {}
   try { diagnostics.overlay = await companion?.call('overlay.status'); diagnostics.companion = await companion?.evaluate(`({active:document.activeElement?.tagName,search:document.querySelector('.companion-search input')?.value,scale:devicePixelRatio,header:(()=>{const h=document.querySelector('.companion-header');const r=h?.getBoundingClientRect();return h?{x:r.x,y:r.y,width:r.width,height:r.height,region:getComputedStyle(h).webkitAppRegion,point:document.elementFromPoint(320,35)?.outerHTML}:null})()})`); diagnostics.web = await web?.evaluate(`({active:document.activeElement?.tagName,value:document.querySelector('#text')?.value,scale:devicePixelRatio,visibility:document.visibilityState,video:(()=>{const p=document.querySelector('#video');if(!p)return null;const r=p.getBoundingClientRect();return {time:p.currentTime,paused:p.paused,decoded:p.getVideoPlaybackQuality().totalVideoFrames,rect:{x:r.x,y:r.y,width:r.width,height:r.height}}})()})`); } catch {}
   await writeFile(path.join(output, 'browser-failure.json'), JSON.stringify({ error: error.message, checks, nativeImeProof, diagnostics, graphicsLog, resizeTrace, foregroundInterruptions }, null, 2)); throw error;

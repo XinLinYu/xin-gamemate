@@ -44,6 +44,7 @@ class OverlaySession {
   void Attach(HWND target, const std::wstring& mapping_name, uint64_t created);
   void Connect(const GameProcess& target);
   void Poll();
+  void PublishFrame(const void* pixels, int width, int height);
   void RequestCollapse(bool collapsed);
   HWND window_ = nullptr, desktop_ = nullptr;
   HostWindow* host_ = nullptr;
@@ -69,6 +70,9 @@ class OverlaySession {
   bool interactive_ = true, visible_ = true;
   bool foreground_ = false;
   HWND last_foreground_ = nullptr;
+  LONG last_ime_state_ = -1, last_ime_error_ = -1;
+  bool frame_pending_ = false;
+  int frame_retries_ = 0;
   std::function<void(bool)> visibility_changed_;
   std::function<void(bool)> collapse_requested_;
   std::function<bool(HWND)> reveal_requested_;

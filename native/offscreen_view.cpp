@@ -49,6 +49,9 @@ void OffscreenView::SetWebVisible(bool visible) {
   Compose();
 }
 void OffscreenView::SetFrameSink(std::function<void(const void*, int, int)> sink) { sink_ = std::move(sink); Compose(); }
+void OffscreenView::RepublishFrame() {
+  if (sink_ && !composed_.pixels.empty()) sink_(composed_.pixels.data(), composed_.width, composed_.height);
+}
 void OffscreenView::SetCollapsed(bool collapsed) {
   if (collapsed_ == collapsed) return;
   if (collapsed) { GetViewRect(nullptr, expanded_view_); expanded_scale_ = Scale(); CancelInput(); web_focused_ = false; popup_ = {}; web_popup_ = {}; }
