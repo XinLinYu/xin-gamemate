@@ -12,6 +12,11 @@
 namespace gamemate {
 namespace {
 constexpr wchar_t kClass[] = L"XinGameMate.OverlayControl";
+struct AttachFailure : std::runtime_error {
+  const char* stage;
+  DWORD code;
+  AttachFailure(const char* stage, DWORD code, const char* message) : std::runtime_error(message), stage(stage), code(code) {}
+};
 std::filesystem::path HookPath() {
   wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
   return std::filesystem::path(path).parent_path() / L"XinGameMate.Overlay.dll";
@@ -23,7 +28,7 @@ uintptr_t RemoteModule(DWORD pid, const std::wstring& name, const std::filesyste
   if (Module32FirstW(snapshot, &entry)) do { if (_wcsicmp(entry.szModule, name.c_str()) == 0) {
     if (!expected.empty() && _wcsicmp(std::filesystem::path(entry.szExePath).lexically_normal().c_str(), expected.lexically_normal().c_str()) != 0) {
       CloseHandle(snapshot);
-      throw std::runtime_error("游戏仍加载着另一构建目录的覆盖组件，请退出游戏后重新启动再使用新版伴侣。");
+      throw AttachFailure("module_identity", ERROR_REVISION_MISMATCH, "游戏仍加载着另一构建目录的覆盖组件，请退出游戏后重新启动再使用新版伴侣。");
     }
     result = reinterpret_cast<uintptr_t>(entry.modBaseAddr); break;
   } } while (Module32NextW(snapshot, &entry));
@@ -77,6 +82,7 @@ void OverlaySession::SetShortcut(const std::string& key, const std::string& valu
   Log("companion.hotkey_changed");
 }
 void OverlaySession::Select(HostWindow& desktop, const GameEntry& entry) {
+  if (selected_id_ != entry.id) { selected_id_ = entry.id; diagnostics_ = {}; if (!shared_ || !overlay::Read(shared_->alive)) attempted_target_.reset(); }
   host_ = &desktop; desktop_ = desktop.handle();
   const auto surface = desktop.surface();
   allowed_target_.clear(); allow_directory_ = false;
@@ -94,7 +100,11 @@ void OverlaySession::Select(HostWindow& desktop, const GameEntry& entry) {
 }
 void OverlaySession::Stop() {
   frame_pending_ = false; frame_retries_ = 0;
-  if (shared_) InterlockedExchange(&shared_->alive, 0);
+  if (shared_) {
+    diagnostics_ = {overlay::Read(shared_->api), overlay::Read(shared_->present_calls), overlay::Read(shared_->presents),
+      overlay::Read(shared_->queue_source), overlay::Read(shared_->queue_pending), overlay::Read(shared_->render_error), overlay::Read(shared_->error)};
+    InterlockedExchange(&shared_->alive, 0);
+  }
   if (worker_.joinable()) worker_.join();
   if (remote_thread_) {
     const auto result = WaitForSingleObject(remote_thread_, 3000);
@@ -136,6 +146,7 @@ void OverlaySession::SetCollapsed(bool collapsed) {
 void OverlaySession::SetForeground(bool foreground) {
   if (foreground_ == foreground) return;
   foreground_ = foreground;
+  if (foreground && attempted_target_ && !Follows(*attempted_target_)) retry_on_foreground_ = true;
   if (shared_) InterlockedExchange(&shared_->visible, foreground && visible_ ? 1 : 0);
   if (surface_) surface_->SetInteraction(foreground && visible_ && !collapsed_ && interactive_);
   if (surface_ && foreground && visible_ && !collapsed_) surface_->Resize();
@@ -151,6 +162,9 @@ void OverlaySession::FollowTarget(const GameProcess& target) {
   reveal_target_ = target;
   if (host_) host_->SetDesktopFixture(DesktopFixture(target));
   if (DesktopFixture(target)) return;
+  if (Follows(target)) return;
+  const bool same_attempt = attempted_target_ && attempted_target_->pid == target.pid && attempted_target_->created == target.created && attempted_target_->window == target.window;
+  if (same_attempt && !retry_on_foreground_) return;
   if (GameSessions::IsCurrent(target) && MatchesProcess(target, false)) Connect(target);
 }
 void OverlaySession::RequestCollapse(bool collapsed) {
@@ -218,6 +232,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   const auto foreground = captured.window;
   const bool interactive = interactive_;
   Stop();
+  attempted_target_ = captured; retry_on_foreground_ = false; diagnostics_ = {};
   interactive_ = interactive;
   if (!GameSessions::IsCurrent(captured)) { std::lock_guard lock(mutex_); error_ = "原游戏进程已变化，请重新唤出。"; return; }
   // Preparing a different companion can activate its desktop window. Return focus
@@ -230,7 +245,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   const std::wstring name = L"Local\\XinGameMate.Overlay." + std::wstring(token);
   mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(overlay::Shared), name.c_str());
   shared_ = mapping_ ? static_cast<overlay::Shared*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlay::Shared))) : nullptr;
-  if (!shared_) { std::lock_guard lock(mutex_); phase_ = "failed"; error_ = "无法创建覆盖画面通道。"; return; }
+  if (!shared_) { const DWORD code = GetLastError(); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = "无法创建覆盖画面通道。"; failure_stage_ = "frame_channel"; failure_code_ = code; LogState("overlay.attach_failed", code); return; }
   new (shared_) overlay::Shared;
   shared_->collapsed = collapsed_ ? 1 : 0;
   shared_->visible = visible_ && foreground_ ? 1 : 0;
@@ -244,33 +259,37 @@ void OverlaySession::Connect(const GameProcess& captured) {
   shared_->host_pid = GetCurrentProcessId(); shared_->target_window = reinterpret_cast<uint64_t>(foreground);
   surface_->SetFrameSink([this](const void* pixels, int width, int height) { PublishFrame(pixels, width, height); });
   attach_started_ = GetTickCount64();
+  poll_tick_ = attach_started_; presentation_wait_ = 0;
   {
-    std::lock_guard lock(mutex_); phase_ = "attaching"; error_.clear();
+    std::lock_guard lock(mutex_); phase_ = "attaching"; error_.clear(); failure_stage_.clear(); failure_code_ = 0;
   }
+  LogState("overlay.attach_started");
   worker_ = std::thread([this, foreground, name, captured]() {
     try {
       if (!GameSessions::IsCurrent(captured)) throw std::runtime_error("原游戏进程已变化，请重新唤出。");
       Attach(foreground, name, captured.created);
     }
-    catch (const std::exception& reason) { InterlockedExchange(&shared_->alive, 0); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = reason.what(); Log("overlay.attach_failed", GetLastError()); }
+    catch (const AttachFailure& reason) { InterlockedExchange(&shared_->alive, 0); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = reason.what(); failure_stage_ = reason.stage; failure_code_ = reason.code; LogState("overlay.attach_failed", reason.code); }
+    catch (const std::exception& reason) { InterlockedExchange(&shared_->alive, 0); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = reason.what(); failure_stage_ = "prepare"; failure_code_ = ERROR_GEN_FAILURE; LogState("overlay.attach_failed", failure_code_); }
   });
 }
 void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint64_t created) {
   DWORD pid = 0; GetWindowThreadProcessId(target, &pid);
   process_ = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
-  if (!process_) throw std::runtime_error("无法接入当前程序。请保持正常游戏权限和保护设置；该环境的覆盖能力尚未验证。");
+  if (!process_) throw AttachFailure("open_process", GetLastError(), "无法取得游戏接入权限。请保持游戏原有保护设置；可在主界面查看接入诊断。");
   FILETIME started{}, ended{}, kernel_time{}, user_time{};
-  if (!GetProcessTimes(process_, &started, &ended, &kernel_time, &user_time) ||
-      ((static_cast<uint64_t>(started.dwHighDateTime) << 32) | started.dwLowDateTime) != created) throw std::runtime_error("原游戏进程已变化，请重新唤出。");
+  if (!GetProcessTimes(process_, &started, &ended, &kernel_time, &user_time)) throw AttachFailure("process_identity", GetLastError(), "无法确认游戏进程身份，请重新唤出。");
+  if (((static_cast<uint64_t>(started.dwHighDateTime) << 32) | started.dwLowDateTime) != created) throw AttachFailure("process_identity", ERROR_INVALID_HANDLE, "原游戏进程已变化，请重新唤出。");
   USHORT machine = 0, native = 0;
-  if (!IsWow64Process2(process_, &machine, &native) || machine != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_AMD64) throw std::runtime_error("当前覆盖组件仅支持 Windows x64 程序。");
+  if (!IsWow64Process2(process_, &machine, &native)) throw AttachFailure("architecture", GetLastError(), "无法读取游戏程序架构，接入未完成。");
+  if (machine != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_AMD64) throw AttachFailure("architecture", ERROR_EXE_MACHINE_TYPE_MISMATCH, "当前覆盖组件仅支持 Windows x64 程序。");
   const auto dll = HookPath();
-  if (!std::filesystem::is_regular_file(dll)) throw std::runtime_error("原生覆盖组件缺失，请重新构建或恢复程序文件。");
+  if (!std::filesystem::is_regular_file(dll)) throw AttachFailure("component_file", ERROR_FILE_NOT_FOUND, "原生覆盖组件缺失，请重新构建或恢复程序文件。");
   RemoteModule(pid, dll.filename().wstring(), dll);
   const std::wstring path = dll.wstring();
   const size_t bytes = (path.size() + 1) * sizeof(wchar_t);
   void* remote_path = VirtualAllocEx(process_, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-  if (!remote_path || !WriteProcessMemory(process_, remote_path, path.c_str(), bytes, nullptr)) { if (remote_path) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw std::runtime_error("无法准备原生覆盖组件。"); }
+  if (!remote_path || !WriteProcessMemory(process_, remote_path, path.c_str(), bytes, nullptr)) { const DWORD code = GetLastError(); if (remote_path) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw AttachFailure("load_parameter", code, "无法准备原生覆盖组件。"); }
   const auto kernel = GetModuleHandleW(L"kernel32.dll");
   const auto loader = GetProcAddress(kernel, "LoadLibraryW");
   HMODULE loader_module = nullptr;
@@ -279,31 +298,40 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   const uintptr_t remote_base = RemoteModule(pid, std::filesystem::path(loader_name).filename().wstring());
   const auto remote_loader = reinterpret_cast<LPTHREAD_START_ROUTINE>(remote_base + reinterpret_cast<uintptr_t>(loader) - reinterpret_cast<uintptr_t>(loader_module));
   HANDLE load = remote_base ? CreateRemoteThread(process_, nullptr, 0, remote_loader, remote_path, 0, nullptr) : nullptr;
-  if (!load) { VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw std::runtime_error("当前程序不允许加载覆盖组件，接入未完成。"); }
+  if (!load) { const DWORD code = remote_base ? GetLastError() : ERROR_MOD_NOT_FOUND; VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw AttachFailure("load_component", code, "当前程序不允许加载覆盖组件，接入未完成。"); }
   const auto wait = WaitForSingleObject(load, 3000); CloseHandle(load);
   if (wait == WAIT_OBJECT_0) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE);
-  else throw std::runtime_error("覆盖组件加载超时，接入未完成。");
+  else throw AttachFailure("load_component", wait == WAIT_TIMEOUT ? WAIT_TIMEOUT : GetLastError(), "覆盖组件加载超时，接入未完成。");
   const uintptr_t module = RemoteModule(pid, dll.filename().wstring(), dll);
-  if (!module) throw std::runtime_error("覆盖组件未能加载，当前环境尚未通过兼容验证。");
+  if (!module) throw AttachFailure("load_component", ERROR_DLL_INIT_FAILED, "覆盖组件未能加载，当前环境尚未通过兼容验证。");
   HMODULE local = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
   const auto entry = local ? GetProcAddress(local, "StartOverlay") : nullptr;
   const uintptr_t offset = entry ? reinterpret_cast<uintptr_t>(entry) - reinterpret_cast<uintptr_t>(local) : 0;
   if (local) FreeLibrary(local);
-  if (!offset) throw std::runtime_error("覆盖组件入口不完整，请重新构建。");
+  if (!offset) throw AttachFailure("component_export", ERROR_PROC_NOT_FOUND, "覆盖组件入口不完整，请重新构建。");
   // Derive the random mapping name from its creation, never from a predictable
   // PID. The worker receives an owned remote copy until it has exited.
   const size_t name_bytes = (mapping_name.size() + 1) * sizeof(wchar_t);
   remote_parameter_ = VirtualAllocEx(process_, nullptr, name_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-  if (!remote_parameter_ || !WriteProcessMemory(process_, remote_parameter_, mapping_name.c_str(), name_bytes, nullptr)) throw std::runtime_error("无法建立覆盖通道。");
+  if (!remote_parameter_ || !WriteProcessMemory(process_, remote_parameter_, mapping_name.c_str(), name_bytes, nullptr)) throw AttachFailure("worker_parameter", GetLastError(), "无法建立覆盖通道。");
   remote_thread_ = CreateRemoteThread(process_, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(module + offset), remote_parameter_, 0, nullptr);
-  if (!remote_thread_) throw std::runtime_error("无法启动覆盖组件，接入未完成。");
+  if (!remote_thread_) throw AttachFailure("start_worker", GetLastError(), "无法启动覆盖组件，接入未完成。");
   for (unsigned attempt = 0; attempt < 400 && overlay::Read(shared_->alive); ++attempt) {
     const auto ready = overlay::Read(shared_->ready);
     if (ready == 1) { PostMessageW(window_, WM_APP + 1, 0, 0); return; }
     if (ready == -1 || WaitForSingleObject(remote_thread_, 0) == WAIT_OBJECT_0) break;
     Sleep(10);
   }
-  throw std::runtime_error("当前图形呈现路径未能接入，覆盖效果尚未验证。");
+  const auto code = overlay::Read(shared_->error);
+  DWORD exit_code = STILL_ACTIVE; GetExitCodeThread(remote_thread_, &exit_code);
+  throw AttachFailure("install_hooks", code ? static_cast<DWORD>(code) : exit_code != STILL_ACTIVE && exit_code ? exit_code : WAIT_TIMEOUT, "当前图形呈现路径未能接入，请在主界面查看具体接入诊断。");
+}
+void OverlaySession::LogState(const char* event, int error) {
+  Log(std::string(event) + " entry=" + selected_id_ + " pid=" + std::to_string(attempted_target_ ? attempted_target_->pid : 0) +
+    " created=" + std::to_string(attempted_target_ ? attempted_target_->created : 0) + " stage=" + failure_stage_ +
+    " api=" + std::to_string(shared_ ? overlay::Read(shared_->api) : diagnostics_.api) +
+    " present_calls=" + std::to_string(shared_ ? overlay::Read(shared_->present_calls) : diagnostics_.calls) +
+    " queue_source=" + std::to_string(shared_ ? overlay::Read(shared_->queue_source) : diagnostics_.queue_source), error);
 }
 void OverlaySession::PublishFrame(const void* pixels, int width, int height) {
   frame_pending_ = shared_ && !overlay::Publish(*shared_, pixels, width, height);
@@ -316,6 +344,9 @@ void OverlaySession::Poll() {
     if (foreground_changed_) foreground_changed_(foreground);
   }
   if (!shared_ || !surface_) return;
+  const auto now = GetTickCount64();
+  if (foreground_ && visible_ && overlay::Read(shared_->ready) == 1 && overlay::ValidSize(shared_->width, shared_->height)) presentation_wait_ += now - poll_tick_;
+  poll_tick_ = now;
   // A contended shared buffer must not discard the final, static paint (for
   // example the last resize frame). Republish the view's latest owned pixels.
   if (frame_pending_) surface_->RepublishFrame();
@@ -331,15 +362,20 @@ void OverlaySession::Poll() {
   const auto failure = overlay::Read(shared_->render_error);
   if (failure) {
     std::lock_guard lock(mutex_);
-    if (phase_ != "failed") { phase_ = "failed"; error_ = "图形覆盖绘制失败，请重新唤出伴侣后重试。当前游戏兼容性仍待验证。"; Log("overlay.render_failed", failure); }
+    if (phase_ != "failed") { phase_ = "failed"; error_ = "游戏内覆盖绘制失败。"; failure_stage_ = "render"; failure_code_ = failure; LogState("overlay.render_failed", failure); }
   }
   {
     std::lock_guard lock(mutex_);
-    if (phase_ == "attaching" && overlay::Read(shared_->presents) > 0 && !failure) {
-      phase_ = "attached"; ShowWindow(desktop_, SW_HIDE); visibility_changed_(foreground_ && visible_ && !collapsed_); Log("overlay.presenting");
-    } else if (phase_ == "attaching" && GetTickCount64() - attach_started_ > 8000) {
-      phase_ = "failed"; error_ = "当前画面通道未能接入，请重新唤出伴侣后重试。该游戏的覆盖兼容性待验证。";
-      InterlockedExchange(&shared_->alive, 0); Log("overlay.no_presentation");
+    if ((phase_ == "attaching" || phase_ == "waiting") && overlay::Read(shared_->presents) > 0 && !failure) {
+      phase_ = "attached"; error_.clear(); failure_stage_.clear(); failure_code_ = 0;
+      ShowWindow(desktop_, SW_HIDE); visibility_changed_(foreground_ && visible_ && !collapsed_); LogState("overlay.presenting");
+    } else if (phase_ == "attaching" && presentation_wait_ > 8000) {
+      phase_ = "waiting"; failure_code_ = WAIT_TIMEOUT;
+      failure_stage_ = overlay::Read(shared_->queue_pending) ? "presentation_queue" : overlay::Read(shared_->present_calls) ? "first_frame" : "presentation_entry";
+      error_ = overlay::Read(shared_->queue_pending) ? "已收到游戏画面，正在等待可确认的呈现队列。" : "覆盖组件已加载，正在等待游戏呈现画面。";
+      if (!overlay::Read(shared_->present_calls) && overlay::Read(shared_->vulkan_runtime) && !overlay::Read(shared_->vulkan_layer))
+        error_ = "检测到 Vulkan 运行库，但本次游戏没有预加载伴侣 Layer。配置就绪后，请正常退出并重开这款游戏一次。";
+      LogState("overlay.presentation_waiting", WAIT_TIMEOUT);
     }
   }
   overlay::Input input;
@@ -362,7 +398,16 @@ void OverlaySession::Poll() {
 }
 std::string OverlaySession::Status() {
   auto result = CefDictionaryValue::Create();
-  { std::lock_guard lock(mutex_); result->SetString("phase", phase_); result->SetString("error", error_); }
+  {
+    std::lock_guard lock(mutex_); result->SetString("phase", phase_); result->SetString("error", error_);
+    result->SetString("failureStage", failure_stage_); result->SetInt("failureCode", failure_code_);
+  }
+  result->SetString("entryId", selected_id_);
+  result->SetInt("targetPid", attempted_target_ ? attempted_target_->pid : 0);
+  result->SetInt("presentCalls", shared_ ? overlay::Read(shared_->present_calls) : diagnostics_.calls);
+  result->SetInt("queueSource", shared_ ? overlay::Read(shared_->queue_source) : diagnostics_.queue_source);
+  result->SetBool("queuePending", shared_ ? overlay::Read(shared_->queue_pending) : diagnostics_.queue_pending);
+  result->SetBool("vulkanLayerActive", shared_ && overlay::Read(shared_->vulkan_layer));
   if (surface_ && surface_->resize_failed() && result->GetString("error").empty()) result->SetString("error", "伴侣画面更新失败，请收起后重新展开。");
   result->SetBool("hotkeys", hotkeys_);
   result->SetBool("collapsed", collapsed_);
@@ -371,11 +416,11 @@ std::string OverlaySession::Status() {
   result->SetInt("opacity", host_ ? host_->settings().opacity : 100);
   result->SetString("settingsError", host_ ? host_->settings_error() : "");
   WriteSettings(result);
-  result->SetInt("api", shared_ ? overlay::Read(shared_->api) : 0);
-  result->SetInt("presents", shared_ ? overlay::Read(shared_->presents) : 0);
+  result->SetInt("api", shared_ ? overlay::Read(shared_->api) : diagnostics_.api);
+  result->SetInt("presents", shared_ ? overlay::Read(shared_->presents) : diagnostics_.presents);
   result->SetBool("dxgiFullscreen", shared_ && overlay::Read(shared_->fullscreen));
-  result->SetInt("renderError", shared_ ? overlay::Read(shared_->render_error) : 0);
-  result->SetInt("initializationError", shared_ ? overlay::Read(shared_->error) : 0);
+  result->SetInt("renderError", shared_ ? overlay::Read(shared_->render_error) : diagnostics_.render_error);
+  result->SetInt("initializationError", shared_ ? overlay::Read(shared_->error) : diagnostics_.initialization_error);
   result->SetBool("imeRequested", shared_ && overlay::Read(shared_->ime_requested));
   result->SetBool("imeActive", shared_ && overlay::Read(shared_->ime_active));
   result->SetInt("imeError", shared_ ? overlay::Read(shared_->ime_error) : 0);
@@ -454,7 +499,7 @@ LRESULT CALLBACK OverlaySession::WindowProc(HWND window, UINT message, WPARAM wp
   }
   if (message == WM_TIMER) { self->Poll(); return 0; }
   if (message == WM_APP + 1) {
-    Log("overlay.component_ready"); return 0;
+    self->LogState("overlay.component_ready"); return 0;
   }
   return DefWindowProcW(window, message, wparam, lparam);
   } catch (const std::exception& reason) {

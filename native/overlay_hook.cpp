@@ -9,19 +9,26 @@
 #include <MinHook.h>
 #include "overlay_renderer.h"
 #include "overlay_ime_candidates.h"
+#include "overlay_vulkan.h"
 
 using namespace gamemate::overlay;
 using Microsoft::WRL::ComPtr;
 namespace {
 using Present = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using PresentOne = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using Resize = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using ResizeOne = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
+using Execute = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 using CreateChain = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 using CreateHwndChain = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 std::atomic<Shared*> shared_state{nullptr};
 std::atomic<unsigned> callbacks{0};
 std::atomic<bool> running{false};
 Present original_present11 = nullptr, original_present12 = nullptr;
+PresentOne original_present_one11 = nullptr, original_present_one12 = nullptr;
 Resize original_resize11 = nullptr, original_resize12 = nullptr;
+ResizeOne original_resize_one11 = nullptr, original_resize_one12 = nullptr;
+Execute original_execute = nullptr;
 CreateChain original_create_chain = nullptr;
 CreateHwndChain original_create_hwnd_chain = nullptr;
 SHORT (WINAPI* original_async_key)(int) = nullptr;
@@ -59,6 +66,40 @@ bool has_game_clip = false;
 bool cursor_borrowed = false;
 std::mutex graphics_mutex;
 Renderer renderer;
+thread_local unsigned vulkan_presentations = 0;
+// Only a queue submitted synchronously by THIS swap chain's real Present can
+// identify an existing DX12 chain. Unrelated/last-used queues are never candidates.
+struct Presentation;
+thread_local Presentation* presentation = nullptr;
+struct Presentation {
+  Presentation* previous = presentation;
+  IDXGISwapChain* chain;
+  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12CommandQueue> candidate;
+  bool ambiguous = false, target = false;
+  explicit Presentation(IDXGISwapChain* value, UINT flags) : chain(value) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    target = !vulkan_presentations && !(flags & DXGI_PRESENT_TEST) && SUCCEEDED(chain->GetDesc(&desc)) && desc.OutputWindow == target_window;
+    if (target) {
+      if (auto* shared = shared_state.load()) InterlockedIncrement(&shared->present_calls);
+      if (!PresentationQueue(chain)) chain->GetDevice(IID_PPV_ARGS(&device));
+    }
+    presentation = this;
+  }
+  ~Presentation() { presentation = previous; }
+  void Observe(ID3D12CommandQueue* queue) {
+    if (!device || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    ComPtr<ID3D12Device> owner;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device.Get()) return;
+    if (candidate && candidate.Get() != queue) ambiguous = true;
+    else candidate = queue;
+  }
+  void Complete(HRESULT result) {
+    if (SUCCEEDED(result) && candidate && !ambiguous && SUCCEEDED(chain->SetPrivateDataInterface(kPresentationQueue, candidate.Get()))) {
+      if (auto* shared = shared_state.load()) { InterlockedExchange(&shared->queue_source, 2); InterlockedExchange(&shared->queue_pending, 0); }
+    }
+  }
+};
 std::atomic<bool> held_keys[256]{};
 std::atomic<bool> companion_keys[256]{};
 std::atomic<bool> keyboard_owned{false};
@@ -279,7 +320,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   }
   auto* shared = shared_state.load();
   const bool destroying = message == WM_NCDESTROY;
-  if (destroying) keyboard_owned = false;
+  if (destroying) { keyboard_owned = false; if (shared) InterlockedExchange(&shared->alive, 0); }
   UpdateIme(window, !destroying && Interacting(shared) && Read(shared->ime_requested));
   if (destroying && overlay_ime) { ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
   if (interaction_captured && (message == WM_KILLFOCUS || message == WM_CANCELMODE || message == WM_CAPTURECHANGED)) {
@@ -554,33 +595,78 @@ UINT WINAPI RawBuffer(PRAWINPUT data, PUINT size, UINT header_size) {
   return result;
 }
 void Draw(IDXGISwapChain* chain) {
+  if (vulkan_presentations) return;
   auto* shared = shared_state.load();
   if (!shared || !Read(shared->alive) || !Read(shared->visible) || GetForegroundWindow() != target_window) return;
   DXGI_SWAP_CHAIN_DESC desc{};
   if (FAILED(chain->GetDesc(&desc)) || desc.OutputWindow != target_window) return;
   std::unique_lock lock(graphics_mutex, std::try_to_lock); if (!lock.owns_lock()) return;
   const HRESULT result = renderer.Draw(chain, *shared);
+  InterlockedExchange(&shared->queue_pending, result == E_PENDING ? 1 : 0);
+  if (result == E_PENDING) InterlockedExchange(&shared->api, 12);
   if (FAILED(result) && result != E_PENDING) { InterlockedExchange(&shared->render_error, result); InterlockedExchange(&shared->visible, 0); }
 }
-HRESULT STDMETHODCALLTYPE Present11(IDXGISwapChain* chain, UINT interval, UINT flags) { Callback active; if (!(flags & DXGI_PRESENT_TEST)) { try { Draw(chain); } catch (...) { Fail(E_FAIL); } } return original_present11(chain, interval, flags); }
-HRESULT STDMETHODCALLTYPE Present12(IDXGISwapChain* chain, UINT interval, UINT flags) { Callback active; if (!(flags & DXGI_PRESENT_TEST)) { try { Draw(chain); } catch (...) { Fail(E_FAIL); } } return original_present12(chain, interval, flags); }
+template<class F> HRESULT PresentChain(IDXGISwapChain* chain, UINT flags, F original) {
+  Callback active;
+  if (!presentation && !(flags & DXGI_PRESENT_TEST)) { try { Draw(chain); } catch (...) { Fail(E_FAIL); } }
+  Presentation scope(chain, flags);
+  const HRESULT result = original(); scope.Complete(result); return result;
+}
+HRESULT STDMETHODCALLTYPE Present11(IDXGISwapChain* chain, UINT interval, UINT flags) { return PresentChain(chain, flags, [&] { return original_present11(chain, interval, flags); }); }
+HRESULT STDMETHODCALLTYPE Present12(IDXGISwapChain* chain, UINT interval, UINT flags) { return PresentChain(chain, flags, [&] { return original_present12(chain, interval, flags); }); }
+HRESULT STDMETHODCALLTYPE PresentOne11(IDXGISwapChain1* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) { return PresentChain(chain, flags, [&] { return original_present_one11(chain, interval, flags, parameters); }); }
+HRESULT STDMETHODCALLTYPE PresentOne12(IDXGISwapChain1* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) { return PresentChain(chain, flags, [&] { return original_present_one12(chain, interval, flags, parameters); }); }
+void STDMETHODCALLTYPE ExecuteLists(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
+  Callback active;
+  if (presentation) presentation->Observe(queue);
+  original_execute(queue, count, lists);
+}
 HRESULT ResizeChain(Resize original, IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) {
   { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
-  return original(chain, count, width, height, format, flags);
+  const HRESULT result = original(chain, count, width, height, format, flags);
+  if (SUCCEEDED(result)) ClearPresentationQueues(chain);
+  return result;
 }
 HRESULT STDMETHODCALLTYPE Resize11(IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) { Callback active; return ResizeChain(original_resize11, chain, count, width, height, format, flags); }
 HRESULT STDMETHODCALLTYPE Resize12(IDXGISwapChain* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) { Callback active; return ResizeChain(original_resize12, chain, count, width, height, format, flags); }
 void RememberQueue(IUnknown* device, IDXGISwapChain* chain) {
   if (!chain || !device) return;
   ComPtr<ID3D12CommandQueue> queue;
-  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))) && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) chain->SetPrivateDataInterface(kPresentationQueue, queue.Get());
+  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))) && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    chain->SetPrivateDataInterface(kPresentationQueue, queue.Get());
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(chain->GetDesc(&desc)) && desc.OutputWindow == target_window)
+      if (auto* shared = shared_state.load()) InterlockedExchange(&shared->queue_source, 1);
+  }
 }
+HRESULT ResizeChainOne(ResizeOne original, IDXGISwapChain3* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT* masks, IUnknown* const* queues) {
+  { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
+  const HRESULT result = original(chain, count, width, height, format, flags, masks, queues);
+  if (SUCCEEDED(result) && queues) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(chain->GetDesc(&desc))) {
+      ClearPresentationQueues(chain);
+      chain->SetPrivateData(kPresentationQueueCount, sizeof(desc.BufferCount), &desc.BufferCount);
+      for (UINT i = 0; i < desc.BufferCount; ++i) {
+        ComPtr<ID3D12CommandQueue> queue;
+        if (queues[i] && SUCCEEDED(queues[i]->QueryInterface(IID_PPV_ARGS(&queue))) && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+          chain->SetPrivateDataInterface(PresentationQueueKey(i), queue.Get());
+      }
+      if (auto* shared = shared_state.load()) InterlockedExchange(&shared->queue_source, 1);
+    }
+  }
+  return result;
+}
+HRESULT STDMETHODCALLTYPE ResizeOne11(IDXGISwapChain3* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT* masks, IUnknown* const* queues) { Callback active; return ResizeChainOne(original_resize_one11, chain, count, width, height, format, flags, masks, queues); }
+HRESULT STDMETHODCALLTYPE ResizeOne12(IDXGISwapChain3* chain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT* masks, IUnknown* const* queues) { Callback active; return ResizeChainOne(original_resize_one12, chain, count, width, height, format, flags, masks, queues); }
 HRESULT STDMETHODCALLTYPE CreateSwapChain(IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** chain) {
+  if (desc && desc->OutputWindow == target_window) { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
   Callback active; const HRESULT result = original_create_chain(factory, device, desc, chain);
   if (SUCCEEDED(result) && chain) RememberQueue(device, *chain);
   return result;
 }
 HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IDXGIFactory2* factory, IUnknown* device, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** chain) {
+  if (window == target_window) { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
   Callback active; const HRESULT result = original_create_hwnd_chain(factory, device, window, desc, fullscreen, output, chain);
   if (SUCCEEDED(result) && chain) RememberQueue(device, *chain);
   return result;
@@ -602,10 +688,15 @@ bool InstallGraphics() {
   ComPtr<IDXGISwapChain> chain; ComPtr<ID3D11Device> device;
   HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, nullptr);
   if (FAILED(hr)) initialization_error = hr;
-  bool ok = false; void* present11 = nullptr; void* resize11 = nullptr;
+  bool ok = false; void* present11 = nullptr; void* resize11 = nullptr; void* present_one11 = nullptr; void* resize_one11 = nullptr;
   if (SUCCEEDED(hr)) {
     auto** table = *reinterpret_cast<void***>(chain.Get()); present11 = table[8]; resize11 = table[13];
     ok = Hook(table[8], Present11, original_present11) && Hook(table[13], Resize11, original_resize11);
+    ComPtr<IDXGISwapChain3> extended;
+    if (SUCCEEDED(chain.As(&extended))) {
+      auto** methods = *reinterpret_cast<void***>(extended.Get()); present_one11 = methods[22]; resize_one11 = methods[39];
+      ok = ok && Hook(methods[22], PresentOne11, original_present_one11) && Hook(methods[39], ResizeOne11, original_resize_one11);
+    }
   }
   chain.Reset(); device.Reset();
   ComPtr<ID3D12Device> device12; ComPtr<ID3D12CommandQueue> queue; ComPtr<IDXGIFactory> factory;
@@ -618,6 +709,14 @@ bool InstallGraphics() {
       auto** table = *reinterpret_cast<void***>(chain.Get());
       if (table[8] != present11) ok = ok && Hook(table[8], Present12, original_present12);
       if (table[13] != resize11) ok = ok && Hook(table[13], Resize12, original_resize12);
+      ComPtr<IDXGISwapChain3> extended;
+      if (SUCCEEDED(chain.As(&extended))) {
+        auto** methods = *reinterpret_cast<void***>(extended.Get());
+        if (methods[22] != present_one11) ok = ok && Hook(methods[22], PresentOne12, original_present_one12);
+        if (methods[39] != resize_one11) ok = ok && Hook(methods[39], ResizeOne12, original_resize_one12);
+      }
+      auto** methods = *reinterpret_cast<void***>(queue.Get());
+      ok = ok && Hook(methods[10], ExecuteLists, original_execute);
     } else { initialization_error = hr; ok = false; }
   }
   if (factory) {
@@ -630,6 +729,13 @@ bool InstallGraphics() {
   DestroyWindow(window); UnregisterClassW(wc.lpszClassName, instance);
   return ok;
 }
+}
+
+namespace gamemate::overlay {
+Shared* BeginVulkanFrame() { ++callbacks; return presentation && presentation->target ? nullptr : shared_state.load(); }
+void EndVulkanFrame() { --callbacks; }
+void BeginVulkanPresentation() { ++vulkan_presentations; }
+void EndVulkanPresentation() { --vulkan_presentations; }
 }
 
 // Initialization is an explicit exported worker, never DllMain: CEF, Direct3D,
@@ -646,6 +752,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
     UnmapViewOfFile(shared); CloseHandle(mapping); running = false; return ERROR_BUSY;
   }
   target_window = reinterpret_cast<HWND>(shared->target_window);
+  InterlockedExchange(&shared->vulkan_runtime, GetModuleHandleW(L"vulkan-1.dll") ? 1 : 0);
+  InterlockedExchange(&shared->vulkan_layer, VulkanLayerLoaded() ? 1 : 0);
   retained_subclass = false;
   DWORD pid = 0; GetWindowThreadProcessId(target_window, &pid);
   HANDLE host = OpenProcess(SYNCHRONIZE, FALSE, shared->host_pid);
@@ -721,6 +829,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   MH_DisableHook(MH_ALL_HOOKS);
   if (subclassed && IsWindow(target_window)) { SendMessageTimeoutW(target_window, ime_message, 4, 0, SMTO_ABORTIFHUNG, 1000, &response); if (subclass_installed.load()) retained_subclass = true; }
   while (callbacks.load()) Sleep(1);
+  VulkanHostDisconnected();
   { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
   InterlockedExchange(&shared->ready, 0);
   if (host) CloseHandle(host);

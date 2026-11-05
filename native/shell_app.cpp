@@ -24,6 +24,7 @@
 #include "local_data.h"
 #include "frameless_dialog.h"
 #include "overlay_session.h"
+#include "vulkan_integration.h"
 #include "web_client.h"
 
 namespace gamemate {
@@ -400,7 +401,7 @@ class ShellClient final : public CefClient,
           std::shared_ptr<std::atomic<bool>> cancelled) {
         std::string error;
         if (!cancelled->load()) {
-          try { library->Launch(owner, id); }
+          try { self->app_.PrepareGameLaunch(); library->Launch(owner, id); }
           catch (const std::exception& reason) { error = reason.what(); }
         }
         CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellClient> self, int64_t query_id, std::string error) {
@@ -599,7 +600,7 @@ void ShellApp::ReleaseWindow() {
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   if (launch_thread_) { launch_thread_->Stop(); launch_thread_ = nullptr; }
-  overlay_.reset(); companion_.reset(); window_.reset(); context_ = nullptr; web_context_ = nullptr; sessions_.reset(); library_.reset();
+  overlay_.reset(); companion_.reset(); window_.reset(); context_ = nullptr; web_context_ = nullptr; vulkan_.reset(); sessions_.reset(); library_.reset();
 }
 
 CefRefPtr<CefTaskRunner> ShellApp::LaunchRunner() {
@@ -608,6 +609,7 @@ CefRefPtr<CefTaskRunner> ShellApp::LaunchRunner() {
   if (!launch_thread_) throw std::runtime_error("无法创建游戏启动任务，请重试。");
   return launch_thread_->GetTaskRunner();
 }
+void ShellApp::PrepareGameLaunch() { if (vulkan_) vulkan_->Refresh(); }
 
 void ShellApp::OnContextInitialized() {
   CEF_REQUIRE_UI_THREAD();
@@ -641,6 +643,7 @@ void ShellApp::OnContextInitialized() {
     companion_hidden_ = false; CollapseCompanion(collapsed);
   });
   sessions_ = std::make_shared<GameSessions>(library_);
+  vulkan_ = std::make_shared<VulkanIntegration>(library_, sessions_, data_, test_mode_);
   session_poll_alive_ = std::make_shared<std::atomic<bool>>(true);
   overlay_->SetRevealHandler([this](HWND target) { return RevealForeground(target); });
   overlay_->SetForegroundHandler([this](HWND foreground) { UpdateForeground(foreground); });
@@ -754,11 +757,13 @@ void ShellApp::PollSessions() {
   if (quitting_ || !session_poll_alive_ || !session_poll_alive_->load()) return;
   CefRefPtr<ShellApp> self = this;
   const auto sessions = sessions_;
+  const auto integration = vulkan_;
   const auto alive = session_poll_alive_;
   if (!CefPostDelayedTask(TID_FILE_BACKGROUND, base::BindOnce([](CefRefPtr<ShellApp> self,
-      std::shared_ptr<GameSessions> sessions, std::shared_ptr<std::atomic<bool>> alive) {
+      std::shared_ptr<GameSessions> sessions, std::shared_ptr<std::atomic<bool>> alive, std::shared_ptr<VulkanIntegration> integration) {
     if (!alive->load()) return;
     sessions->Refresh();
+    if (integration) integration->Refresh();
     if (!alive->load()) return;
     CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellApp> self, std::shared_ptr<GameSessions> sessions,
                                         std::shared_ptr<std::atomic<bool>> alive) {
@@ -776,7 +781,7 @@ void ShellApp::PollSessions() {
       catch (const std::exception&) { if (!self->foreground_failed_) Log("session.foreground_failed", GetLastError()); self->foreground_failed_ = true; }
       self->PollSessions();
     }, self, sessions, alive));
-  }, self, sessions, alive), 750)) Log("session.poll_dispatch_failed");
+  }, self, sessions, alive, integration), 750)) Log("session.poll_dispatch_failed");
 }
 
 bool ShellApp::CompanionForeground() const {
@@ -813,6 +818,8 @@ void ShellApp::UpdateForeground(HWND foreground) {
     }
   }
   UpdateCompanionVisibility();
+  if (active_target_ && foreground == active_target_->window && !companion_hidden_ && GameSessions::IsCurrent(*active_target_))
+    overlay_->FollowTarget(*active_target_);
 }
 
 bool ShellApp::RevealForeground(HWND window) {
@@ -1020,8 +1027,12 @@ void ShellApp::SetWebVisible(bool visible) {
 }
 
 std::string ShellApp::CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params) {
+  if (method == "overlay.status" && (&owner == window_.get() || &owner == companion_.get())) {
+    auto status = CefParseJSON(overlay_->Status(), JSON_PARSER_RFC)->GetDictionary();
+    status->SetString("vulkanError", vulkan_ ? vulkan_->error() : "");
+    auto value = CefValue::Create(); value->SetDictionary(status); return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
   if (!owner.surface() || &owner != companion_.get()) throw std::runtime_error("请从游戏伴侣中操作网页和覆盖模式。");
-  if (method == "overlay.status") return overlay_->Status();
   if (method == "overlay.mode") { overlay_->SetMode(params->GetBool("interactive")); return "{}"; }
   if (method == "window.opacity") {
     if (companion_id_.empty() || params->GetString("id") != companion_id_) throw std::runtime_error("游戏条目已切换，窗口设置未写入。请重新打开窗口设置。");

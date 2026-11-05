@@ -7,7 +7,7 @@
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 5;
+constexpr uint32_t kProtocol = 6;
 constexpr int kMaxWidth = 2048;
 constexpr int kMaxHeight = 1536;
 constexpr unsigned kInputCapacity = 128;
@@ -58,6 +58,11 @@ struct Shared {
   volatile LONG input_write = 0;
   volatile LONG dropped_inputs = 0;
   volatile LONG presents = 0;
+  volatile LONG present_calls = 0;
+  volatile LONG queue_source = 0; // 1: creation/resize, 2: observed inside this chain's Present.
+  volatile LONG queue_pending = 0;
+  volatile LONG vulkan_runtime = 0;
+  volatile LONG vulkan_layer = 0;
   volatile LONG render_error = 0;
   volatile LONG api = 0;
   volatile LONG fullscreen = 0;

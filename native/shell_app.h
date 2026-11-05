@@ -13,6 +13,7 @@ namespace gamemate {
 class HostWindow;
 class GameLibrary;
 class OverlaySession;
+class VulkanIntegration;
 struct WebState;
 
 class ShellApp final : public CefApp,
@@ -29,6 +30,7 @@ class ShellApp final : public CefApp,
   void LibraryChanged(bool metadata_failed = false, bool metadata_complete = false);
   void StartMetadata(bool scan = false);
   CefRefPtr<CefTaskRunner> LaunchRunner();
+  void PrepareGameLaunch();
   std::string CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   std::string SessionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   std::string SoftwareSettings();
@@ -67,6 +69,7 @@ class ShellApp final : public CefApp,
   CefRefPtr<CefBrowser> web_browser_;
   std::shared_ptr<WebState> web_state_;
   std::unique_ptr<OverlaySession> overlay_;
+  std::shared_ptr<VulkanIntegration> vulkan_;
   std::string web_url_;
   bool web_pending_ = false;
   bool web_closing_ = false;

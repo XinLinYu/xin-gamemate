@@ -89,8 +89,15 @@ type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'session.candidate' | 'session.bind' | 'session.cancel';
 
 export interface OverlayStatus extends ShortcutPreferences {
-  phase: 'idle' | 'attaching' | 'attached' | 'failed';
+  entryId: string;
+  phase: 'idle' | 'attaching' | 'waiting' | 'attached' | 'failed';
   error: string;
+  failureStage: string;
+  failureCode: number;
+  presentCalls: number;
+  queueSource: number;
+  queuePending: boolean;
+  vulkanError: string;
   hotkeys: boolean;
   interactive: boolean;
   collapsed: boolean;

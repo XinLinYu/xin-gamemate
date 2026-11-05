@@ -100,7 +100,7 @@ try {
   const info = (await call('app.info')).data;
   check('default native window fits four columns and at least two and a half rows when the work area permits', await evaluate(`(()=>{if(screen.availWidth<1280||screen.availHeight<1000)return innerWidth<=screen.availWidth&&innerHeight<=screen.availHeight;const grid=document.querySelector('.games-grid'),card=grid.querySelector('.game-card'),style=getComputedStyle(grid);return style.gridTemplateColumns.split(' ').length===4&&(innerHeight-grid.getBoundingClientRect().top+parseFloat(style.rowGap))/(card.getBoundingClientRect().height+parseFloat(style.rowGap))>=2.5})()`));
   check('fixed-size grid distributes spare width between columns rather than leaving a right-side strip', await evaluate(`(()=>{const grid=document.querySelector('.games-grid'),count=getComputedStyle(grid).gridTemplateColumns.split(' ').length,cards=grid.querySelectorAll('.game-card');return count<2||Math.abs(cards[count-1].getBoundingClientRect().right-grid.getBoundingClientRect().right)<1})()`));
-  check('versioned bridge returns host information', info.version === '0.6.2-alpha' && info.cefVersion.startsWith('152.0.14+'));
+  check('versioned bridge returns host information', info.version === '0.7.0-alpha' && info.cefVersion.startsWith('152.0.14+'));
   check('no user paths or payloads returned by info', Object.keys(info).sort().join(',') === 'cefVersion,maximized,trayAvailable,version,windowVisible');
   check('startup JavaScript has no uncaught exceptions', exceptions.length === 0);
   check('startup opens the library without promotional sections', await evaluate(`document.querySelector('h1').textContent === '游戏库' && !document.querySelector('.welcome, .archive-note, .masthead')`));

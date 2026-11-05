@@ -26,10 +26,12 @@ WNDPROC third_party_previous = nullptr;
 ComPtr<ID3D12Device> diagnostic_device;
 std::function<unsigned(int, int)> sample_presented_pixel;
 bool disable_game_ime = false, ime_test_prepared = false;
+bool presentation_paused = false;
 HKL ime_test_layout = nullptr;
 BOOL ime_test_open = FALSE;
 DWORD ime_test_conversion = 0, ime_test_sentence = 0;
 LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_APP + 107) { presentation_paused = wparam != 0; return 1; }
   if (message == WM_APP + 100) return game_key_down ? 1 : 0;
   if (message == WM_APP + 101) return MAKELONG(game_left_down, game_left_up);
   if (message == WM_APP + 102 && sample_presented_pixel) return sample_presented_pixel(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
@@ -259,7 +261,7 @@ struct Graphics {
     unsigned result = 0; std::memcpy(&result, bytes + footprint.Offset + static_cast<size_t>(y) * footprint.Footprint.RowPitch + x * 4, 4);
     D3D12_RANGE written{0, 0}; readback->Unmap(0, &written); return result;
   }
-  unsigned PresentPixel(UINT x = 32, UINT y = 32, bool clear = false) {
+  unsigned PresentPixel(UINT x = 32, UINT y = 32, bool clear = false, bool present_one = false) {
     // Sample the client point seen by input, including DXGI buffer stretching.
     RECT client{}; GetClientRect(window, &client); DXGI_SWAP_CHAIN_DESC description{}; Require(chain->GetDesc(&description));
     x = MulDiv(x, description.BufferDesc.Width, std::max(1L, client.right));
@@ -272,7 +274,8 @@ struct Graphics {
       Require(device11->CreateTexture2D(&desc, nullptr, &readback));
       if (clear) { ComPtr<ID3D11RenderTargetView> target; Require(device11->CreateRenderTargetView(buffer.Get(), nullptr, &target)); const float background[]{0, 1, 0, 1}; context11->ClearRenderTargetView(target.Get(), background); }
       context11->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP);
-      Require(chain->Present(0, 0));
+      DXGI_PRESENT_PARAMETERS parameters{};
+      Require(present_one ? chain->Present1(0, 0, &parameters) : chain->Present(0, 0));
       D3D11_PRIMITIVE_TOPOLOGY topology; context11->IAGetPrimitiveTopology(&topology); Check(topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP, "DX11 graphics state restored after overlay");
       context11->CopyResource(readback.Get(), buffer.Get());
       D3D11_MAPPED_SUBRESOURCE mapped{}; Require(context11->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
@@ -299,7 +302,8 @@ struct Graphics {
     Require(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&second_allocator)));
     Require(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, second_allocator.Get(), nullptr, IID_PPV_ARGS(&second_list))); Require(second_list->Close());
     ID3D12CommandList* second_lists[]{second_list.Get()}; second_queue->ExecuteCommandLists(1, second_lists);
-    Require(chain->Present(0, 0)); Wait(); return Pixel(buffer.Get(), x, y);
+    DXGI_PRESENT_PARAMETERS parameters{};
+    Require(present_one ? chain->Present1(0, 0, &parameters) : chain->Present(0, 0)); Wait(); return Pixel(buffer.Get(), x, y);
   }
 };
 void RenderTests(const std::filesystem::path& dll, bool twelve) {
@@ -312,6 +316,7 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
   }
   Check(GetForegroundWindow() == graphics.window, "render target owns foreground focus");
   mapping.data->target_window = reinterpret_cast<uint64_t>(graphics.window);
+  mapping.data->interactive = 0;
   std::vector<unsigned char> pixels(256 * 128 * 4);
   for (size_t i = 0; i < pixels.size(); i += 4) { pixels[i + 2] = 255; pixels[i + 3] = 255; }
   Check(Publish(*mapping.data, pixels.data(), 256, 128), "test frame published");
@@ -323,20 +328,35 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     for (unsigned attempt = 0; attempt < 500 && Read(mapping.data->ready) == 0; ++attempt) { Pump(); Sleep(10); }
     if (Read(mapping.data->ready) != 1) std::cerr << "Native initialization code: " << std::hex << Read(mapping.data->error) << std::dec << '\n';
     Check(Read(mapping.data->ready) == 1, "native graphics hooks initialize outside loader lock");
+    SendMessageW(graphics.window, WM_KEYDOWN, 'W', 1);
+    Check(game_key_down, "synthetic target records a held game key in companion mode");
+    InterlockedExchange(&mapping.data->interactive, 1);
+    SendMessageW(graphics.window, RegisterWindowMessageW(L"XinGameMate.Overlay.IME.v1"), 2, 0);
+    Check(!game_key_down, "input handoff releases keys already held by the game");
     if (twelve) {
       graphics.PresentPixel();
       Check(Read(mapping.data->presents) == 0, "DX12 without a confirmed presentation queue is left untouched");
+      for (unsigned attempt = 0; attempt < 8 && !Read(mapping.data->presents); ++attempt) graphics.PresentPixel();
+      std::cout << "Late queue source=" << Read(mapping.data->queue_source) << " calls=" << Read(mapping.data->present_calls) << std::endl;
+      Check(Read(mapping.data->presents) > 0 && Read(mapping.data->queue_source) == 2, "DX12 existing swap chain recovers its real presentation queue without recreation");
       graphics.RecreateDx12Chain();
     }
-    SendMessageW(graphics.window, WM_KEYDOWN, 'W', 1);
-    Check(game_key_down, "synthetic target records a held game key");
-    SendMessageW(graphics.window, RegisterWindowMessageW(L"XinGameMate.Overlay.IME.v1"), 2, 0);
-    Check(!game_key_down, "input handoff releases keys already held by the game");
     unsigned color = 0;
     for (int attempt = 0; attempt < 5; ++attempt) { color = graphics.PresentPixel(); Pump(); if ((color & 0x00ffffff) == 0x000000ff) break; }
     Check(Read(mapping.data->api) == (twelve ? 12 : 11), "correct graphics backend selected");
     Check((color & 0x00ffffff) == 0x000000ff, "BGRA browser frame reaches the real swap-chain back buffer");
     Check(Read(mapping.data->presents) > 0, "overlay draw counted");
+    Check((graphics.PresentPixel(32, 32, true, true) & 0x00ffffff) == 0x000000ff, "Present1 renders the same real browser pixels");
+    const LONG test_presents = Read(mapping.data->presents), test_calls = Read(mapping.data->present_calls);
+    DXGI_PRESENT_PARAMETERS parameters{}; Require(graphics.chain->Present1(0, DXGI_PRESENT_TEST, &parameters));
+    Check(Read(mapping.data->presents) == test_presents && Read(mapping.data->present_calls) == test_calls, "Present1 TEST neither draws nor learns a queue");
+    if (twelve) {
+      graphics.Wait();
+      const UINT masks[]{1, 1}; IUnknown* queues[]{graphics.second_queue.Get(), graphics.second_queue.Get()};
+      Require(graphics.chain->ResizeBuffers1(2, 900, 700, DXGI_FORMAT_UNKNOWN, 0, masks, queues));
+      std::swap(graphics.queue, graphics.second_queue);
+      Check((graphics.PresentPixel(32, 32, true, true) & 0x00ffffff) == 0x000000ff, "ResizeBuffers1 updates the actual presentation queue and restores drawing");
+    }
     SendMessageW(graphics.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(32, 32));
     SendMessageW(graphics.window, WM_LBUTTONUP, 0, MAKELPARAM(32, 32));
     RECT requested_clip = restore_clip.bounds, applied_clip{}; InflateRect(&requested_clip, -1, -1);
@@ -411,7 +431,23 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     InterlockedExchange(&mapping.data->visible, 1);
     if (graphics.context11) graphics.context11->ClearState(); else graphics.Wait();
     Require(graphics.chain->ResizeBuffers(twelve ? 2 : 1, 800, 600, DXGI_FORMAT_UNKNOWN, 0));
-    Check((graphics.PresentPixel() & 0x00ffffff) == 0x000000ff, "resize releases back buffers and restores overlay");
+    color = graphics.PresentPixel();
+    for (unsigned attempt = 0; twelve && attempt < 4 && (color & 0x00ffffff) != 0x000000ff; ++attempt) color = graphics.PresentPixel();
+    Check((color & 0x00ffffff) == 0x000000ff, "resize releases back buffers and restores overlay");
+    if (twelve) {
+      graphics.Wait();
+      const auto first_queue = graphics.queue, second_queue = graphics.second_queue;
+      const UINT masks[]{1, 1}; IUnknown* queues[]{first_queue.Get(), second_queue.Get()};
+      Require(graphics.chain->ResizeBuffers1(2, 800, 600, DXGI_FORMAT_UNKNOWN, 0, masks, queues));
+      bool rotating_pixels = true;
+      for (unsigned frame = 0; frame < 4; ++frame) {
+        const bool second = graphics.chain->GetCurrentBackBufferIndex() != 0;
+        graphics.queue = second ? second_queue : first_queue;
+        graphics.second_queue = second ? first_queue : second_queue;
+        rotating_pixels = (graphics.PresentPixel(32, 32, true, true) & 0x00ffffff) == 0x000000ff && rotating_pixels;
+      }
+      Check(rotating_pixels, "ResizeBuffers1 rotating queues stay bound to their own back buffers");
+    }
     if (twelve) third_party_previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(graphics.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ThirdPartyProc)));
     InterlockedExchange(&mapping.data->alive, 0);
     while (Read(mapping.data->ready) != 0) { Pump(); Sleep(10); }
@@ -480,6 +516,11 @@ int wmain(int argc, wchar_t** argv) {
       const auto window = GetForegroundWindow(); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
       std::cout << pid << '\n';
       return window && pid == std::wcstoul(argv[2], nullptr, 10) ? 0 : 3;
+    }
+    if (argc == 4 && std::wstring(argv[1]) == L"--presentation") {
+      HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+      Check(window && pid == std::stoul(argv[2]), "presentation control belongs to the explicit graphics fixture");
+      SendMessageW(window, WM_APP + 107, std::wstring(argv[3]) == L"pause", 0); return 0;
     }
     if (argc == 5 && std::wstring(argv[1]) == L"--floating") {
       HWND window = FindWindowW(L"XinGameMate.OverlayTestTarget", nullptr); DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
@@ -662,6 +703,7 @@ int wmain(int argc, wchar_t** argv) {
         if (option == L"--ime-disabled") disable_game_ime = true;
         else if (option == L"--ime-reset") { reset_ime = true; disable_game_ime = true; }
         else if (option == L"--get-message") blocking_pump = true;
+        else if (option == L"--no-present") presentation_paused = true;
         else throw std::runtime_error("unknown graphics fixture option");
       }
       Graphics graphics(false); ShowWindow(graphics.window, SW_SHOWDEFAULT); ShowWindow(graphics.window, SW_SHOW); FocusTarget(graphics.window);
@@ -683,7 +725,7 @@ int wmain(int argc, wchar_t** argv) {
         // Model a game that draws its scene each frame. Present alone retains
         // earlier overlay pixels and creates false trails during window moves.
         const float background[]{0, 0, 0, 1}; graphics.context11->ClearRenderTargetView(background_target.Get(), background);
-        graphics.chain->Present(1, 0);
+        if (!presentation_paused) graphics.chain->Present(1, 0);
         if (!attached && GetTickCount64() - started > 1000) {
           HWND controller = FindWindowExW(HWND_MESSAGE, nullptr, L"XinGameMate.OverlayControl", nullptr); DWORD owner = 0; GetWindowThreadProcessId(controller, &owner);
           if (owner == host && FocusTarget(graphics.window)) { PostMessageW(controller, WM_APP + 66, 0, reinterpret_cast<LPARAM>(graphics.window)); attached = true; }

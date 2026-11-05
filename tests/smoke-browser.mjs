@@ -1,4 +1,4 @@
-// Real CEF + the native DX11 target. Local fixture checks are explicitly
+// Real CEF + a native DX11 or Vulkan target. Local fixture checks are explicitly
 // separate from real website results and never stand in for a real game.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -8,8 +8,10 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 
 const arguments_ = process.argv.slice(2), nativeIme = arguments_.includes('--native-ime'), nativeImeReset = arguments_.includes('--ime-reset'), nativeImeGetMessage = arguments_.includes('--get-message');
-const [portArg, probeId, hostPid, targetArg, outputArg, mediaArg, h264AacArg] = arguments_.filter(argument => !['--native-ime','--ime-reset','--get-message'].includes(argument));
+const [portArg, probeId, hostPid, targetArg, outputArg, mediaArg, h264AacArg] = arguments_.filter(argument => !['--native-ime','--ime-reset','--get-message','--compatibility','--vulkan'].includes(argument) && !argument.startsWith('--graphics-helper='));
 const port = Number(portArg), targetExe = path.resolve(targetArg), output = path.resolve(outputArg);
+const helperExe = path.resolve(arguments_.find(argument => argument.startsWith('--graphics-helper='))?.slice('--graphics-helper='.length) ?? targetExe);
+const vulkan = arguments_.includes('--vulkan');
 if (!Number.isInteger(port) || !probeId || !/^\d+$/.test(hostPid)) throw Error('Usage: <debug-port> <probe-id> <host-pid> <graphics-test-exe> <output> <vp8-webm> [h264-aac-mp4]');
 await mkdir(output, { recursive: true });
 const videoBytes = await readFile(path.resolve(mediaArg));
@@ -52,12 +54,12 @@ async function connect(target) {
 }
 let main, companion, web;
 async function focusGraphics() {
-  try { await run(targetExe, ['--focus', String(graphics.pid)], { windowsHide: true }); }
+  try { await run(helperExe, ['--focus', String(graphics.pid)], { windowsHide: true }); }
   catch (error) {
     if (error.code !== 3) throw error;
     await writeFile(path.join(output, 'focus-required.json'), JSON.stringify({ pid: graphics.pid, error: error.stderr }));
     console.log('Waiting for the graphics verification window to be focused; no input checks will be skipped.');
-    await waitFor(async () => { try { await run(targetExe, ['--foreground', String(graphics.pid)], { windowsHide: true }); return true; } catch { return false; } }, 'Focus the explicit graphics verification window to run the native input checks', 1800);
+    await waitFor(async () => { try { await run(helperExe, ['--foreground', String(graphics.pid)], { windowsHide: true }); return true; } catch { return false; } }, 'Focus the explicit graphics verification window to run the native input checks', 1800);
   }
 }
 try {
@@ -66,7 +68,8 @@ try {
   await waitFor(() => main.evaluate(`typeof gamemateQuery === 'function' && !!document.querySelector('.app-shell')`), 'trusted host UI did not become ready');
   // Let the normal session recognizer associate the actual graphics process.
   // Host PID 0 disables the fixture's legacy explicit overlay-attach message.
-  graphics = spawn(targetExe, ['--serve', '0', ...(nativeImeReset ? ['--ime-reset'] : nativeIme ? ['--ime-disabled'] : []), ...(nativeImeGetMessage ? ['--get-message'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const compatibility = process.argv.includes('--compatibility');
+  graphics = spawn(targetExe, ['--serve', '0', ...(nativeImeReset ? ['--ime-reset'] : nativeIme ? ['--ime-disabled'] : []), ...(nativeImeGetMessage ? ['--get-message'] : []), ...(compatibility ? ['--no-present'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   graphics.stdout.on('data', data => { graphicsLog += data; }); graphics.stderr.on('data', data => { graphicsLog += data; }); graphics.on('error', error => { graphicsLog += error.message; });
   await waitFor(async () => (await main.call('session.status')).entries.some(entry=>entry.id===probeId && entry.status==='running'), 'actual graphics process was not recognized');
   await focusGraphics();
@@ -74,6 +77,27 @@ try {
   await waitFor(async () => { target = (await pages()).find(page => page.url.endsWith('#companion/' + probeId)); return !!target; }, 'companion not created');
   companion = await connect(target);
   await waitFor(() => companion.evaluate(`!!document.querySelector('.companion-nav') && !!document.querySelector('.floating-entry')`), 'companion entry not ready');
+  if (compatibility) {
+    const initial = await main.call('overlay.status');
+    await waitFor(async () => (await main.call('overlay.status')).phase === 'waiting', 'missing presentation did not produce a diagnosable waiting state', 200);
+    const failure = await main.call('overlay.status');
+    check('component readiness without actual presentation is not reported as usable', failure.failureStage === 'presentation_entry' && failure.failureCode === 258 && failure.presentCalls === 0 && failure.entryId === probeId);
+    const entries = await main.call('library.list'), entry = entries.find(item => item.id === probeId);
+    await main.evaluate(`[...document.querySelectorAll('.game-title')].find(button=>button.textContent===${JSON.stringify(entry.name)})?.click()`);
+    await waitFor(() => main.evaluate(`document.querySelector('[aria-label="伴侣接入状态"]')?.textContent.includes('等待游戏画面')`), 'main window does not expose the waiting in-game connection');
+    const screenshot = await main.send('Page.captureScreenshot', { format: 'png' }); await writeFile(path.join(output, 'overlay-waiting-details.png'), Buffer.from(screenshot.data, 'base64'));
+    check('connection diagnostics remain available outside the invisible companion', await main.evaluate(`document.querySelector('[aria-label="伴侣接入状态"]').textContent.includes('0x102')`));
+    await delay(1200);
+    check('waiting for the same target does not trigger a polling injection loop', (await main.call('overlay.status')).phase === 'waiting');
+    await run(helperExe, ['--presentation', String(graphics.pid), 'resume'], { windowsHide: true });
+    await waitFor(async () => (await main.call('overlay.status')).phase === 'attached', 'late game presentation did not recover the same process and window', 160);
+    check('late game presentation displays the entry without restarting or changing focus', (await main.call('overlay.status')).targetPid === graphics.pid);
+    const recovered = await main.call('overlay.status');
+    await writeFile(path.join(output, 'recovery-geometry.json'), JSON.stringify({ initial, recovered }, null, 2));
+    check('waiting and automatic recovery preserve the game window geometry', recovered.geometryWidth === initial.geometryWidth && recovered.geometryHeight === initial.geometryHeight);
+    await main.evaluate(`document.querySelector('.game-details-modal [aria-label="关闭对话框"]')?.click()`);
+    await focusGraphics();
+  }
   await waitFor(async () => (await companion.call('overlay.status')).presents > 0, 'automatic game entry did not reach the native frame channel', 160);
   check('actual game detection displays an entry without expanding content', (await companion.call('overlay.status')).collapsed);
   await companion.evaluate(`document.querySelector('.floating-entry').click()`);
@@ -116,6 +140,7 @@ try {
   await companion.evaluate(`document.querySelectorAll('.companion-nav button')[1].click()`);
   await waitFor(() => companion.evaluate(`!document.querySelector('.companion-browser').hidden`), 'search page did not return');
   check('returning to search retains the draft and current webpage without navigation', await companion.evaluate(`document.querySelector('.companion-search input').value==='保留搜索草稿'`) && await web.evaluate(`location.href === ${JSON.stringify(savedUrl)}`));
+  await waitFor(() => companion.evaluate(`document.querySelector('button[aria-label="纠正游戏识别"]')?.disabled === false`), 'recognized game correction control did not become ready');
   await companion.evaluate(`document.querySelector('button[aria-label="纠正游戏识别"]').click()`);
   await waitFor(() => companion.evaluate(`!!document.querySelector('.association-modal[open]')`), 'in-game correction layer did not open');
   check('correction stays on the same companion document with the native overlay attached', (await companion.call('overlay.status')).phase === 'attached' && (await companion.call('overlay.status')).targetForeground && !(await companion.call('app.info')).windowVisible && (await pages()).some(page => page.id === webTarget.id));
@@ -136,9 +161,9 @@ try {
   await web.send('Input.insertText', { text: '中文输入' });
   check('real CEF commits Chinese text', await web.evaluate(`document.querySelector('#text').value.includes('中文输入')`));
   await web.evaluate(`document.querySelector('#text').value=''`);
-  await run(targetExe, ['--capture', hostPid, path.join(output, 'desktop-web.bmp')], { windowsHide: true });
+  await run(helperExe, ['--capture', hostPid, path.join(output, 'desktop-web.bmp')], { windowsHide: true });
   await waitFor(async () => (await companion.call('overlay.status')).presents > 0, 'native target did not receive the browser frame', 160);
-  check('normal host controller loads the native component into the explicit DX11 test target', (await companion.call('overlay.status')).api === 11);
+  check('normal host controller uses the actual ' + (vulkan ? 'Vulkan' : 'DX11') + ' test backend', (await companion.call('overlay.status')).api === (vulkan ? 100 : 11));
   await web.evaluate(`document.querySelector('#text').scrollIntoView({block:'center'});new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
   const point = await companion.evaluate(`(()=>{const r=document.querySelector('.web-viewport').getBoundingClientRect();return {x:r.x,y:r.y,scale:devicePixelRatio}})()`);
   const field = await web.evaluate(`(()=>{const r=document.querySelector('#text').getBoundingClientRect();return {x:r.x+12,y:r.y+r.height/2}})()`);
@@ -146,15 +171,15 @@ try {
   const webZoom = (await web.evaluate('devicePixelRatio')) / point.scale;
   const gamePosition = await companion.call('overlay.status');
   if (nativeIme) {
-    const contextBefore = Number((await run(targetExe, ['--ime-context', String(graphics.pid)], { windowsHide: true })).stdout.trim());
+    const contextBefore = Number((await run(helperExe, ['--ime-context', String(graphics.pid)], { windowsHide: true })).stdout.trim());
     const draft = await companion.evaluate(`document.querySelector('.companion-search input').value`);
     await companion.evaluate(`(()=>{window.__nativeImeEvents=[];const input=document.querySelector('.companion-search input');for(const type of ['compositionstart','compositionupdate','compositionend','input'])input.addEventListener(type,event=>window.__nativeImeEvents.push({type:event.type,data:event.data,isComposing:event.isComposing}));Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'');input.dispatchEvent(new Event('input',{bubbles:true}))})()`);
     const query = await companion.evaluate(`(()=>{const r=document.querySelector('.companion-search input').getBoundingClientRect();return {x:r.x+12,y:r.y+r.height/2}})()`);
-    await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + query.x * point.scale)), String(Math.round(gamePosition.top + query.y * point.scale)), ''], { windowsHide: true });
+    await run(helperExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + query.x * point.scale)), String(Math.round(gamePosition.top + query.y * point.scale)), ''], { windowsHide: true });
     await waitFor(async () => (await companion.call('overlay.status')).imeActive, 'the native input context did not activate for the trusted search field');
-    const prepare = await run(targetExe, ['--prepare-ime', String(graphics.pid)], { windowsHide: true });
+    const prepare = await run(helperExe, ['--prepare-ime', String(graphics.pid)], { windowsHide: true });
     const initialMode = Number(prepare.stdout.match(/IME_STATE (\d+)/)?.[1]);
-    const physical = (action,...values) => run(targetExe, ['--game-'+action,String(graphics.pid),targetExe,...values], { windowsHide:true });
+    const physical = (action,...values) => run(helperExe, ['--game-'+action,String(graphics.pid),targetExe,...values], { windowsHide:true });
     let candidateProof, imeFailure;
     try {
       await physical('type','abc');
@@ -204,7 +229,7 @@ try {
       await waitFor(()=>companion.evaluate(`document.querySelector('.companion-search input').value===${JSON.stringify(afterLong+short.candidateWords[0])}`),'short candidate did not commit after paging');
       candidateProof.widths = {short:short.candidateWidth,long:long.candidateWidth,nextPage:nextPage.candidateWidth};
     } catch (error) { imeFailure=error; throw error; }
-    finally { try { await run(targetExe,['--restore-ime',String(graphics.pid)],{windowsHide:true}); } catch(error) { if(!imeFailure) throw error; console.error('IME fixture restoration failed after the original error:',error.message); } }
+    finally { try { await run(helperExe,['--restore-ime',String(graphics.pid)],{windowsHide:true}); } catch(error) { if(!imeFailure) throw error; console.error('IME fixture restoration failed after the original error:',error.message); } }
     nativeImeProof = await companion.evaluate(`({value:document.querySelector('.companion-search input').value,events:window.__nativeImeEvents})`);
     nativeImeProof.candidates = candidateProof;
     nativeImeProof.initialMode = initialMode;
@@ -216,15 +241,15 @@ try {
     check('Ctrl+Space switches the native IME to English and back', /abc/i.test(englishInput) && nativeImeProof.events.filter(event=>event.type==='compositionend').length >= 2);
     check('real IME typing leaves the game in the foreground', (await companion.call('overlay.status')).targetForeground);
     await companion.evaluate(`(()=>{const input=document.querySelector('.companion-search input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(draft)});input.dispatchEvent(new Event('input',{bubbles:true}))})()`);
-    await run(targetExe, ['--input', String(graphics.pid), '1', '1', ''], { windowsHide: true });
+    await run(helperExe, ['--input', String(graphics.pid), '1', '1', ''], { windowsHide: true });
     await waitFor(async () => !(await companion.call('overlay.status')).imeActive, 'the game input context was not released after clicking the game area');
-    const contextAfter = Number((await run(targetExe, ['--ime-context', String(graphics.pid)], { windowsHide: true })).stdout.trim());
+    const contextAfter = Number((await run(helperExe, ['--ime-context', String(graphics.pid)], { windowsHide: true })).stdout.trim());
     nativeImeProof.contextBefore = contextBefore; nativeImeProof.contextAfter = contextAfter;
     check('leaving the search field restores the game input context even when the game disabled IME', contextBefore === 0 && contextAfter === 0);
-    await run(targetExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
+    await run(helperExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
     check('clicking the game after IME typing restores game keyboard input', true);
   }
-  try { await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + (point.x + field.x * webZoom) * point.scale)), String(Math.round(gamePosition.top + (point.y + field.y * webZoom) * point.scale)), '游戏内中文'], { windowsHide: true }); }
+  try { await run(helperExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + (point.x + field.x * webZoom) * point.scale)), String(Math.round(gamePosition.top + (point.y + field.y * webZoom) * point.scale)), '游戏内中文'], { windowsHide: true }); }
   catch (error) {
     if (!error.stderr?.includes('foreground focus')) throw error;
     nativeFocus = false; skipped.push('Windows denied foreground focus: native input/keyboard lease checks require manual verification');
@@ -232,26 +257,26 @@ try {
   if (nativeFocus) {
     await waitFor(() => web.evaluate(`document.querySelector('#text').value === '游戏内中文'`), 'native input did not reach the offscreen webpage');
     check('native target forwards mouse focus and Unicode keyboard input to the correct webpage', true);
-    await run(targetExe, ['--lease', String(graphics.pid), 'block'], { windowsHide: true });
+    await run(helperExe, ['--lease', String(graphics.pid), 'block'], { windowsHide: true });
     check('interaction mode blocks game keyboard messages', true);
-    await run(targetExe, ['--routing', String(graphics.pid), String(gamePosition.left + Math.round((point.x + 8) * point.scale)), String(gamePosition.top + Math.round((point.y + 8) * point.scale))], { windowsHide: true });
+    await run(helperExe, ['--routing', String(graphics.pid), String(gamePosition.left + Math.round((point.x + 8) * point.scale)), String(gamePosition.top + Math.round((point.y + 8) * point.scale))], { windowsHide: true });
     check('expanded input routing preserves game-area input and keeps cross-boundary gestures paired', true);
     await web.evaluate(`document.body.style.background='#d34242'`);
     const sourcePoint = await companion.evaluate(`(()=>{const r=document.querySelector('.companion-search select').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-    await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + sourcePoint.x * point.scale)), String(Math.round(gamePosition.top + sourcePoint.y * point.scale)), ''], { windowsHide: true });
+    await run(helperExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + sourcePoint.x * point.scale)), String(Math.round(gamePosition.top + sourcePoint.y * point.scale)), ''], { windowsHide: true });
     await waitFor(() => companion.evaluate(`document.querySelector('.companion-search select').matches(':open')`), 'source picker did not open through native input');
     await companion.evaluate(`Promise.all(document.querySelector('.companion-search select').getAnimations({subtree:true}).map(animation=>animation.finished))`);
-    await run(targetExe, ['--capture', hostPid, path.join(output, 'source-picker.bmp')], { windowsHide: true });
+    await run(helperExe, ['--capture', hostPid, path.join(output, 'source-picker.bmp')], { windowsHide: true });
     const option = await companion.evaluate(`(()=>{const r=document.querySelector('.companion-search option[value="google"]').getBoundingClientRect();return {x:r.right-12,y:r.y+r.height/2}})()`);
     let pickerColor;
     await waitFor(async () => {
-      const pixel = await run(targetExe, ['--pixel', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale))], { windowsHide: true });
+      const pixel = await run(helperExe, ['--pixel', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale))], { windowsHide: true });
       pickerColor = Number(pixel.stdout.trim());
       return [pickerColor & 255, (pickerColor >>> 8) & 255, (pickerColor >>> 16) & 255].every(channel => channel >= 220);
     }, 'source picker paints above the contrasting external webpage in the real game buffer', 20);
     check('source picker paints above the contrasting external webpage in the real game buffer', true);
     await writeFile(path.join(output, 'source-picker-pixel.json'), JSON.stringify({ color: pickerColor, option, scale: point.scale, left: gamePosition.left, top: gamePosition.top }, null, 2));
-    await run(targetExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale)), ''], { windowsHide: true });
+    await run(helperExe, ['--input', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale)), ''], { windowsHide: true });
     await waitFor(() => companion.evaluate(`document.querySelector('.companion-search select').value==='google' && !document.querySelector('.companion-search select').matches(':open')`), 'source picker click went through to the external webpage');
     check('source picker native hit testing targets the trusted UI instead of the webpage underneath', true);
     await web.evaluate(`document.body.style.background='#fff'`);
@@ -259,7 +284,7 @@ try {
   await companion.call('overlay.mode', { interactive: false });
   check('companion mode gives up the input lease', !(await companion.call('overlay.status')).interactive);
   if (nativeFocus) {
-    await run(targetExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
+    await run(helperExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
     check('companion mode returns keyboard input to the native target', true);
   }
   await companion.call('overlay.mode', { interactive: true });
@@ -305,10 +330,10 @@ try {
   check('game minimization keeps the entry visible and gives input back to the game', collapsedState.collapsed && collapsedState.visible && !collapsedState.interactive);
   check('collapse preserves the full browser canvas', collapsedState.frameWidth === frameBeforeCollapse.frameWidth && collapsedState.frameHeight === frameBeforeCollapse.frameHeight);
   if (nativeFocus) {
-    await run(targetExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
-    await run(targetExe, ['--floating', String(graphics.pid), String(collapsedState.left + 22), String(collapsedState.top + 22)], { windowsHide: true });
+    await run(helperExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
+    await run(helperExe, ['--floating', String(graphics.pid), String(collapsedState.left + 22), String(collapsedState.top + 22)], { windowsHide: true });
     check('cross-boundary floating gestures stay paired without expanding the window', (await companion.call('overlay.status')).collapsed);
-    await run(targetExe, ['--drag', String(graphics.pid), String(collapsedState.left + 22), String(collapsedState.top + 22), String(collapsedState.left + 22), String(collapsedState.top + 22)], { windowsHide: true });
+    await run(helperExe, ['--drag', String(graphics.pid), String(collapsedState.left + 22), String(collapsedState.top + 22), String(collapsedState.left + 22), String(collapsedState.top + 22)], { windowsHide: true });
   } else await companion.evaluate(`document.querySelector('.floating-entry').click()`);
   await waitFor(() => companion.evaluate(`!document.querySelector('.floating-entry')`), 'floating entry did not expand the companion');
   await waitFor(async () => (await companion.call('overlay.status')).uiFrames > collapsedState.uiFrames, 'expanded content did not repaint');
@@ -316,7 +341,7 @@ try {
   check('restoring the companion keeps video paused for manual playback', await web.evaluate(`document.querySelector('#video').paused`));
   await companion.call('window.show');
   check('restoring an attached companion keeps its desktop host hidden', !(await companion.call('app.info')).windowVisible);
-  await run(targetExe, ['--capture', hostPid, path.join(output, 'companion-expanded.bmp')], { windowsHide: true });
+  await run(helperExe, ['--capture', hostPid, path.join(output, 'companion-expanded.bmp')], { windowsHide: true });
   await companion.call('window.hide');
   await waitFor(() => web.evaluate(`document.querySelector('#video').paused`), 'hidden companion did not pause the video');
   check('hiding pauses the video through the normal host lifecycle', true);
@@ -352,14 +377,14 @@ try {
   if (nativeFocus) {
     const before = await companion.call('overlay.status');
     const x = before.left + Math.floor(before.frameWidth / 2), y = before.top + 35;
-    await run(targetExe, ['--drag', String(graphics.pid), String(x), String(y), String(x + 34), String(y + 22)], { windowsHide: true });
+    await run(helperExe, ['--drag', String(graphics.pid), String(x), String(y), String(x + 34), String(y + 22)], { windowsHide: true });
     await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === before.left + 34 && state.top === before.top + 22; }, 'native header drag did not move the overlay');
     check('game header dragging updates the presented position through normal input', true);
-    const previousPixel = await run(targetExe, ['--pixel', String(graphics.pid), String(before.left + 2), String(before.top + 2)], { windowsHide: true });
+    const previousPixel = await run(helperExe, ['--pixel', String(graphics.pid), String(before.left + 2), String(before.top + 2)], { windowsHide: true });
     check('moving the companion clears its old pixels from the real verification back buffer', Number(previousPixel.stdout.trim()) === 0);
     const moved = await companion.call('overlay.status');
     const right = moved.left + moved.frameWidth - 2, bottom = moved.top + moved.frameHeight - 2;
-    await run(targetExe, ['--drag', String(graphics.pid), String(right), String(bottom), String(right + 36), String(bottom + 24)], { windowsHide: true });
+    await run(helperExe, ['--drag', String(graphics.pid), String(right), String(bottom), String(right + 36), String(bottom + 24)], { windowsHide: true });
     // Native geometry uses physical pixels; CEF rounds through integral DIPs.
     const scale = await companion.evaluate('devicePixelRatio');
     const framePixels = value => Math.ceil(Math.floor(value / scale) * scale);
@@ -368,7 +393,7 @@ try {
       const sample = { geometryWidth: state.geometryWidth, geometryHeight: state.geometryHeight, frameWidth: state.frameWidth, frameHeight: state.frameHeight, targetForeground: state.targetForeground };
       if (JSON.stringify(sample) !== JSON.stringify(resizeTrace.at(-1))) resizeTrace.push(sample);
       if (!state.targetForeground) {
-        const foreground = await run(targetExe, ['--foreground', hostPid], { windowsHide: true }).then(result => Number(result.stdout.trim()), error => { if (error.code !== 3) throw error; return Number(error.stdout.trim()); });
+        const foreground = await run(helperExe, ['--foreground', hostPid], { windowsHide: true }).then(result => Number(result.stdout.trim()), error => { if (error.code !== 3) throw error; return Number(error.stdout.trim()); });
         assert.notEqual(foreground, Number(hostPid), 'edge resizing must not activate the desktop host');
         if (foreground !== graphics.pid) {
           assert.equal(foregroundInterruptions.length, 0, 'repeated external focus changes interrupted resize verification');
@@ -384,22 +409,22 @@ try {
     await companion.call('window.minimize');
     await waitFor(async () => (await companion.call('overlay.status')).collapsed, 'entry did not collapse for dragging');
     const resized = await companion.call('overlay.status');
-    await run(targetExe, ['--drag', String(graphics.pid), String(resized.left + 20), String(resized.top + 20), String(resized.left - 20), String(resized.top + 55)], { windowsHide: true });
+    await run(helperExe, ['--drag', String(graphics.pid), String(resized.left + 20), String(resized.top + 20), String(resized.left - 20), String(resized.top + 55)], { windowsHide: true });
     await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === resized.left - 40 && state.top === resized.top + 35; }, 'floating entry did not move');
     check('dragging the game floating entry preserves its collapsed state', (await companion.call('overlay.status')).collapsed);
     const dragged = await companion.call('overlay.status');
-    await run(targetExe, ['--cancel-drag', String(graphics.pid), String(dragged.left + 20), String(dragged.top + 20)], { windowsHide: true });
+    await run(helperExe, ['--cancel-drag', String(graphics.pid), String(dragged.left + 20), String(dragged.top + 20)], { windowsHide: true });
     await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === dragged.left + 10 && state.top === dragged.top + 5; }, 'floating drag cancellation did not release the gesture');
     check('a cancelled floating drag does not follow later button-free mouse movement', (await companion.call('overlay.status')).collapsed);
     await companion.call('window.show');
   }
-  await writeFile(path.join(output, 'browser-smoke.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, video, h264Aac, nativeImeProof, resizeTrace, foregroundInterruptions, evidence: 'Real CEF, local Chromium media fixtures, native DX11 target through normal host controller', unverified: ['real games', 'exclusive fullscreen', 'protected environments', nativeIme ? 'other input methods' : 'native Chinese IME candidate UI', 'real video websites', 'performance targets'] }, null, 2));
+  await writeFile(path.join(output, 'browser-smoke.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, video, h264Aac, nativeImeProof, resizeTrace, foregroundInterruptions, evidence: 'Real CEF, local Chromium media fixtures, native ' + (vulkan ? 'Vulkan' : 'DX11') + ' target through normal host controller', unverified: ['real games', 'exclusive fullscreen', 'protected environments', nativeIme ? 'other input methods' : 'native Chinese IME candidate UI', 'real video websites', 'performance targets'] }, null, 2));
   console.log(`Verified ${checks.length} browser/native integration checks; ${skipped.length} explicit skips.`);
 } catch (error) {
   const diagnostics = {};
   diagnostics.graphics = { pid: graphics?.pid, exitCode: graphics?.exitCode, signal: graphics?.signalCode };
   if (graphics?.pid) {
-    try { diagnostics.foregroundPid = Number((await run(targetExe,['--foreground',String(graphics.pid)],{windowsHide:true})).stdout.trim()); }
+    try { diagnostics.foregroundPid = Number((await run(helperExe,['--foreground',String(graphics.pid)],{windowsHide:true})).stdout.trim()); }
     catch(error) { if(error.code===3) diagnostics.foregroundPid=Number(error.stdout.trim()); else diagnostics.foregroundError=error.message; }
   }
   try { diagnostics.sessions = await main?.call('session.status'); diagnostics.entry = await main?.call('library.get', { id: probeId }); } catch {}

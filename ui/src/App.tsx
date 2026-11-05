@@ -14,6 +14,7 @@ import { Toast, useFeedback } from './Toast';
 
 const sourceName = (source: GameEntry['source']) => source === 'steam' ? 'Steam' : '手动添加';
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : '操作未能完成，请重试。';
+const overlayStages: Record<string, string> = { presentation_entry: '等待呈现入口', presentation_queue: '等待呈现队列', first_frame: '等待首帧', render: '画面绘制', open_process: '游戏接入权限', process_identity: '进程身份', architecture: '程序架构', component_file: '组件文件', component_export: '组件入口', load_component: '组件加载', load_parameter: '加载参数', worker_parameter: '画面通道', start_worker: '启动组件', install_hooks: '图形与输入接入', frame_channel: '画面通道', module_identity: '组件版本', prepare: '准备接入' };
 
 function useSelectionIndicator(selection: string) {
   const ref = useRef<HTMLDivElement>(null);
@@ -103,13 +104,14 @@ function GameCard({ game, running, opening, disabled, onOpen, onDetails, onActio
 
 type LaunchState = { status: 'requested' | 'failed'; message: string };
 
-function GameDetailsDialog({ game, opening, launch, runtime, runtimeError, onOpen, onRemove, onRecords, onClose }: { game: GameEntry; opening: boolean; launch?: LaunchState; runtime?: PlaySession; runtimeError: string; onOpen: () => void; onRemove: () => void; onRecords: () => void; onClose: () => void }) {
+function GameDetailsDialog({ game, opening, launch, runtime, runtimeError, overlay, onOpen, onRemove, onRecords, onClose }: { game: GameEntry; opening: boolean; launch?: LaunchState; runtime?: PlaySession; runtimeError: string; overlay: OverlayStatus | null; onOpen: () => void; onRemove: () => void; onRecords: () => void; onClose: () => void }) {
   const modal = useRef<ModalHandle>(null);
   const afterClose = useRef<'remove' | 'records' | null>(null);
   const [details, setDetails] = useState<GameDetails | null>(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [failedCover, setFailedCover] = useState(false);
+  const connection = overlay?.entryId === game.id ? overlay : null;
   useEffect(() => {
     let current = true;
     setError(''); setDetails(null);
@@ -123,6 +125,15 @@ function GameDetailsDialog({ game, opening, launch, runtime, runtimeError, onOpe
       <section className={'compatibility-details ' + details.compatibility} aria-label="伴侣兼容状态"><CompatibilityBadge status={details.compatibility} /><p>{details.compatibilityReason}</p><small>{details.compatibilityConditions}</small></section>
     </>}
     <section className="launch-status" aria-label="游戏启动状态" aria-live="polite"><dl className="game-details-facts"><div><dt>启动请求</dt><dd className={launch?.status === 'failed' ? 'launch-failed' : ''}>{opening ? '正在发送' : launch?.status === 'requested' ? '已发出' : launch?.status === 'failed' ? '发送失败' : '本次尚未发送'}</dd></div><div><dt>实际运行</dt><dd>{runtime?.status === 'running' ? '运行中' : runtime?.status === 'exited' ? '已退出' : '尚未确认'}</dd></div></dl><p>{runtimeError || launch?.message || '启动请求可能先打开平台或启动器，不能据此确认游戏已运行。'}</p></section>
+    {connection && <section className="launch-status" aria-label="伴侣接入状态">
+      <dl className="game-details-facts"><div><dt>伴侣接入</dt><dd>{connection.phase === 'attached' ? '已绘制游戏内画面' : connection.phase === 'attaching' ? '正在接入' : connection.phase === 'waiting' ? '等待游戏画面' : connection.phase === 'failed' ? '接入失败' : '未接入'}</dd></div>{connection.api > 0 && <div><dt>图形接口</dt><dd>{connection.api === 100 ? 'Vulkan' : 'DirectX ' + connection.api}</dd></div>}</dl>
+      {(connection.phase === 'failed' || connection.phase === 'waiting') && <>
+        <p className={connection.phase === 'failed' ? 'dialog-error' : undefined} role={connection.phase === 'failed' ? 'alert' : 'status'}>{connection.phase === 'failed' && <CircleAlert size={16} />}{connection.error}</p>
+        <p>{connection.phase === 'waiting' ? '收到可覆盖的游戏画面后会自动继续；如已进入游戏仍无入口，切回游戏按 ' + connection.toggleShortcut + ' 重试。' : '切回游戏，按 ' + connection.toggleShortcut + ' 重新接入；也可切出后再返回游戏重试。'}</p>
+        <small>阶段：{overlayStages[connection.failureStage] ?? connection.failureStage} · 代码：0x{(connection.failureCode >>> 0).toString(16).toUpperCase()} · 呈现调用：{connection.presentCalls}</small>
+      </>}
+    </section>}
+    {overlay?.vulkanError && <p className="dialog-error" role="alert"><CircleAlert size={16} />{overlay.vulkanError}</p>}
     <div className="modal-footer"><button className="text-button details-remove" disabled={opening} onClick={() => { afterClose.current = 'remove'; modal.current?.close(); }}><Trash2 size={15} />移除游戏</button><div className="details-actions"><button className="secondary-button" disabled={opening || !details} onClick={() => { afterClose.current = 'records'; modal.current?.close(); }}><NotebookPen size={16} />记录</button><button className="primary-button" disabled={opening || !details} onClick={onOpen}>{opening ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}{opening ? '正在打开' : '打开游戏'}</button></div></div>
   </Modal>;
 }
@@ -148,6 +159,7 @@ function LibraryApp() {
   const [recordGame, setRecordGame] = useState<GameEntry | null>(null);
   const [launches, setLaunches] = useState<Record<string, LaunchState>>({});
   const [sessions, setSessions] = useState<SessionStatus>({ entries: [], currentId: '', error: '', canCorrect: false });
+  const [overlay, setOverlay] = useState<OverlayStatus | null>(null);
   const [addMode, setAddMode] = useState<'choose' | 'steam' | 'manual' | null>(null);
   const [candidates, setCandidates] = useState<GameEntry[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -210,7 +222,7 @@ function LibraryApp() {
   useEffect(() => {
     if (!info || loading) return;
     let current = true;
-    const read = () => { void callHost<SessionStatus>('session.status').then(value => { if (current) setSessions(value); }).catch(reason => { if (current) setSessions(previous => ({ ...previous, entries: [], error: errorText(reason) })); }); };
+    const read = () => { void Promise.all([callHost<SessionStatus>('session.status'), callHost<OverlayStatus>('overlay.status')]).then(([value, connection]) => { if (current) { setSessions(value); setOverlay(connection); } }).catch(reason => { if (current) setSessions(previous => ({ ...previous, entries: [], error: errorText(reason) })); }); };
     read(); const timer = window.setInterval(read, 1000);
     return () => { current = false; clearInterval(timer); };
   }, [info !== null, loading]);
@@ -399,7 +411,7 @@ function LibraryApp() {
       {addMode !== 'choose' && <div className="modal-footer">{addMode === 'steam' ? <div className="scan-actions"><button className="secondary-button" disabled={busy} onClick={() => { void scanSteam(); }}><RefreshCw size={16} />重新扫描</button><button className="secondary-button" disabled={busy} onClick={() => { void pickSteamLibrary(); }}>{pickingFile ? <LoaderCircle size={16} className="spin" /> : <FolderOpen size={16} />}选择库目录</button></div> : <button className="secondary-button" disabled={busy} onClick={() => addModal.current?.close()}>返回</button>}<button className="primary-button" disabled={busy || selected.length === 0 || (addMode === 'manual' && !manualName.trim())} onClick={() => { void importSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{addMode === 'steam' ? '导入' + (selected.length ? ' ' + selected.length + ' 款游戏' : '') : '添加游戏'}</button></div>}
     </Modal>}
 
-    {detailGame && <GameDetailsDialog game={detailGame} opening={openingId === detailGame.id} launch={launches[detailGame.id]} runtime={sessions.entries.find(session => session.id === detailGame.id)} runtimeError={sessions.error} onOpen={() => { void openGame(detailGame); }} onClose={() => setDetailGame(null)} onRecords={() => { setRecordGame(detailGame); setDetailGame(null); }} onRemove={() => { setDetailGame(null); setDialogError(''); setRemoveGame(detailGame); }} />}
+    {detailGame && <GameDetailsDialog game={detailGame} opening={openingId === detailGame.id} launch={launches[detailGame.id]} runtime={sessions.entries.find(session => session.id === detailGame.id)} runtimeError={sessions.error} overlay={overlay} onOpen={() => { void openGame(detailGame); }} onClose={() => setDetailGame(null)} onRecords={() => { setRecordGame(detailGame); setDetailGame(null); }} onRemove={() => { setDetailGame(null); setDialogError(''); setRemoveGame(detailGame); }} />}
     {renameGame && <Modal ref={renameModal} title="重命名游戏" busy={adding} onClose={() => setRenameGame(null)}><form onSubmit={event => { event.preventDefault(); void renameSelected(); }}><div className="manual-form"><label htmlFor="rename-game-name">游戏名称</label><input id="rename-game-name" value={renameName} autoFocus maxLength={120} required disabled={adding} onChange={event => setRenameName(event.target.value)} /><p>仅修改本软件中的名称，不修改 Steam 或游戏文件。</p></div>{dialogError && <Toast key={dialogError.id} tone="error" message={dialogError.message} onDismiss={() => setDialogError('')} />}<div className="modal-footer"><button type="button" className="secondary-button" disabled={adding} onClick={() => renameModal.current?.close()}>取消</button><button type="submit" className="primary-button" disabled={adding || !renameName.trim()}>{adding && <LoaderCircle size={16} className="spin" />}保存名称</button></div></form></Modal>}
     {recordGame && <Modal title="游戏记录" className="game-records-modal" onClose={() => setRecordGame(null)}><div className="records-entry-heading"><strong>{recordGame.name}</strong><span>{sourceName(recordGame.source)}</span></div><GameRecords key={recordGame.id} gameId={recordGame.id} /></Modal>}
     {removeGame && <Modal ref={removeModal} title="移除游戏" busy={adding} onClose={() => setRemoveGame(null)}><p className="remove-description">移除“{removeGame.name}”及它的全部伴侣资料？游戏安装文件会保留。</p><p className="remove-source">游戏来源：{sourceName(removeGame.source)}</p><p className="remove-scope">将清空此条目的待办、备忘录、攻略标签页、AI 对话与摘要、窗口设置。</p><p className="remove-preserved">游戏存档、其他游戏资料、共享网页登录状态及软件设置会保留。</p>{dialogError && <Toast key={dialogError.id} tone="error" message={dialogError.message} onDismiss={() => setDialogError('')} />}<div className="modal-footer"><button className="secondary-button" disabled={adding} onClick={() => removeModal.current?.close()}>取消</button><button className="danger-button" disabled={adding} onClick={() => { void removeSelected(); }}>{adding ? <LoaderCircle size={17} className="spin" /> : <Trash2 size={17} />}移除游戏</button></div></Modal>}
@@ -530,7 +542,7 @@ function Companion({ gameId }: { gameId: string }) {
     read(); const timer = window.setInterval(read, 600);
     return () => { current = false; clearInterval(timer); };
   }, []);
-  useEffect(() => { if (overlay?.error) setError(overlay.error); }, [overlay?.error, setError]);
+  useEffect(() => { if (overlay?.error) setError(overlay.error); else if (overlay?.phase === 'attached') setError(''); }, [overlay?.error, overlay?.phase, setError]);
   useEffect(() => { if (overlay?.settingsError) setError(overlay.settingsError); }, [overlay?.settingsError, setError]);
   useEffect(() => {
     const update = (event: Event) => setCollapsed((event as CustomEvent<{ collapsed: boolean }>).detail.collapsed);

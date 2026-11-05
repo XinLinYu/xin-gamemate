@@ -1,0 +1,3 @@
+LIBRARY XinGameMate.Overlay.dll
+EXPORTS
+  vkNegotiateLoaderLayerInterfaceVersion

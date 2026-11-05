@@ -23,7 +23,7 @@ class OverlaySession {
   void SetMode(bool interactive);
   void SetCollapsed(bool collapsed);
   bool attached() const;
-  bool Follows(const GameProcess& target) const { return shared_ && reinterpret_cast<HWND>(shared_->target_window) == target.window && overlay::Read(shared_->alive); }
+  bool Follows(const GameProcess& target) const { return attempted_target_ && attempted_target_->pid == target.pid && attempted_target_->created == target.created && shared_ && reinterpret_cast<HWND>(shared_->target_window) == target.window && overlay::Read(shared_->alive); }
   bool UsesDesktopFixture(const GameProcess& target) const { return DesktopFixture(target); }
   void Hide();
   void FollowTarget(const GameProcess& target);
@@ -44,6 +44,7 @@ class OverlaySession {
   void Attach(HWND target, const std::wstring& mapping_name, uint64_t created);
   void Connect(const GameProcess& target);
   void Poll();
+  void LogState(const char* event, int error = 0);
   void PublishFrame(const void* pixels, int width, int height);
   void RequestCollapse(bool collapsed);
   HWND window_ = nullptr, desktop_ = nullptr;
@@ -60,8 +61,14 @@ class OverlaySession {
   std::thread worker_;
   std::mutex mutex_;
   std::string phase_ = "idle", error_;
+  std::string selected_id_, failure_stage_;
+  int failure_code_ = 0;
+  struct Diagnostics { LONG api = 0, calls = 0, presents = 0, queue_source = 0, queue_pending = 0, render_error = 0, initialization_error = 0; } diagnostics_;
+  std::optional<GameProcess> attempted_target_;
+  bool retry_on_foreground_ = false;
   bool hotkeys_ = false;
   ULONGLONG attach_started_ = 0;
+  ULONGLONG presentation_wait_ = 0, poll_tick_ = 0;
   std::filesystem::path allowed_target_;
   bool allow_directory_ = false;
   std::vector<std::filesystem::path> confirmed_targets_;

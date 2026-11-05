@@ -9,6 +9,24 @@
 
 namespace gamemate::overlay {
 inline constexpr GUID kPresentationQueue{0x67d3504a, 0x25df, 0x4e90, {0x9c, 0x4b, 0xc7, 0x26, 0x80, 0xac, 0x7b, 0x2f}};
+inline constexpr GUID kPresentationQueueCount{0x67d3504b, 0x25df, 0x4e90, {0x9c, 0x4b, 0xc7, 0x26, 0x80, 0xac, 0x7b, 0x2f}};
+inline GUID PresentationQueueKey(UINT index) { GUID key = kPresentationQueue; key.Data1 += 2 + index; return key; }
+inline Microsoft::WRL::ComPtr<ID3D12CommandQueue> PresentationQueue(IDXGISwapChain* chain) {
+  UINT count = 0, size = sizeof(count); chain->GetPrivateData(kPresentationQueueCount, &size, &count);
+  GUID key = kPresentationQueue;
+  if (count) {
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&chain3)))) return {};
+    key = PresentationQueueKey(chain3->GetCurrentBackBufferIndex());
+  }
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue; size = sizeof(ID3D12CommandQueue*);
+  chain->GetPrivateData(key, &size, queue.GetAddressOf()); return queue;
+}
+inline void ClearPresentationQueues(IDXGISwapChain* chain) {
+  UINT count = 0, size = sizeof(count); chain->GetPrivateData(kPresentationQueueCount, &size, &count);
+  for (UINT i = 0; i < std::min(count, static_cast<UINT>(DXGI_MAX_SWAP_CHAIN_BUFFERS)); ++i) chain->SetPrivateDataInterface(PresentationQueueKey(i), nullptr);
+  chain->SetPrivateData(kPresentationQueueCount, 0, nullptr); chain->SetPrivateDataInterface(kPresentationQueue, nullptr);
+}
 class Renderer {
  public:
   HRESULT Draw(IDXGISwapChain* chain, Shared& shared);
