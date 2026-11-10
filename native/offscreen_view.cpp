@@ -34,12 +34,31 @@ void OffscreenView::Image::Set(const void* data, int w, int h) {
 }
 void OffscreenView::SetBrowser(CefRefPtr<CefBrowser> browser) { browser_ = browser; if (!browser) { main_editable_ = false; input_focused_ = false; } }
 void OffscreenView::SetWebBrowser(CefRefPtr<CefBrowser> browser) {
-  if (!browser) { web_focused_ = false; web_editable_ = false; web_ = {}; web_popup_ = {}; }
+  if (!browser) { web_focused_ = false; web_editable_ = false; web_fullscreen_ = false; web_ = {}; web_popup_ = {}; }
   web_browser_ = browser; Compose();
 }
+CefRect OffscreenView::web_bounds() const { return web_fullscreen() ? ViewBounds() : web_bounds_; }
 void OffscreenView::SetWebBounds(CefRect rect) {
-  web_bounds_ = rect; web_popup_ = {};
+  web_bounds_ = rect;
+  if (web_fullscreen()) return;
+  web_popup_ = {};
   if (web_browser_) web_browser_->GetHost()->WasResized();
+  Compose();
+}
+void OffscreenView::SetWebFullscreen(bool fullscreen) {
+  if (web_fullscreen_ == fullscreen) return;
+  web_fullscreen_ = fullscreen;
+  web_ = {}; web_popup_ = {};
+  if (web_browser_) {
+    auto host = web_browser_->GetHost();
+    if (fullscreen && interactive_) {
+      if (browser_) browser_->GetHost()->SetFocus(false);
+      web_focused_ = true;
+      host->SetFocus(true);
+    }
+    host->WasResized();
+    host->Invalidate(PET_VIEW);
+  }
   Compose();
 }
 void OffscreenView::SetWebVisible(bool visible) {
@@ -58,12 +77,13 @@ void OffscreenView::SetCollapsed(bool collapsed) {
   collapsed_ = collapsed;
   Compose();
 }
-void OffscreenView::GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) {
-  if (collapsed_) { rect = expanded_view_; return; }
+CefRect OffscreenView::ViewBounds() const {
+  if (collapsed_) return expanded_view_;
   RECT client{}; GetClientRect(window_, &client);
   const float scale = Scale();
-  rect = {0, 0, std::max(1, static_cast<int>(client.right / scale)), std::max(1, static_cast<int>(client.bottom / scale))};
+  return {0, 0, std::max(1, static_cast<int>(client.right / scale)), std::max(1, static_cast<int>(client.bottom / scale))};
 }
+void OffscreenView::GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) { rect = ViewBounds(); }
 bool OffscreenView::GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) {
   info.device_scale_factor = Scale(); info.depth = 32; info.depth_per_component = 8;
   MONITORINFO monitor{sizeof(monitor)};
@@ -81,20 +101,32 @@ void OffscreenView::OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const 
   ++ui_frames_;
   (type == PET_VIEW ? main_ : popup_).Set(pixels, width, height); Compose();
   if (type == PET_VIEW && !collapsed_ && browser_) {
-    CefRect view; GetViewRect(nullptr, view);
-    const bool current = width == static_cast<int>(std::ceil(view.width * Scale())) && height == static_cast<int>(std::ceil(view.height * Scale()));
-    if (current) { resize_retries_ = 0; resize_failed_ = false; }
-    else if (!resize_pending_ && resize_retries_ < 3) {
-      resize_pending_ = true; ++resize_retries_;
-      CefRefPtr<OffscreenView> self = this;
-      // CEF can acknowledge an intermediate size while a native resize is in
-      // flight. Re-notify after this paint callback has released its frame.
-      if (!CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<OffscreenView> self) {
-        self->resize_pending_ = false;
-        if (self->browser_ && !self->collapsed_) { self->browser_->GetHost()->WasResized(); self->browser_->GetHost()->Invalidate(PET_VIEW); }
-      }, self))) { resize_pending_ = false; Log("view.resize_dispatch_failed"); }
-    } else if (!resize_pending_ && !resize_failed_) { resize_failed_ = true; Log("view.resize_not_presented"); }
+    if (FrameMatchesView()) { resize_retries_ = 0; resize_failed_ = false; }
+    else ScheduleResizeCheck();
   }
+}
+bool OffscreenView::FrameMatchesView() {
+  CefRect view; GetViewRect(nullptr, view);
+  const auto scale = Scale();
+  return main_.width == static_cast<int>(std::ceil(view.width * scale)) &&
+      main_.height == static_cast<int>(std::ceil(view.height * scale));
+}
+void OffscreenView::ScheduleResizeCheck() {
+  if (resize_pending_ || resize_failed_) return;
+  resize_pending_ = true;
+  CefRefPtr<OffscreenView> self = this;
+  // A resize can leave a static page on an intermediate paint, with no new
+  // OnPaint callback to notice that the final size has not been presented.
+  if (!CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<OffscreenView> self) {
+    self->resize_pending_ = false;
+    if (!self->browser_ || self->collapsed_ || self->FrameMatchesView()) return;
+    if (self->resize_retries_ == 3) { self->resize_failed_ = true; Log("view.resize_not_presented"); return; }
+    ++self->resize_retries_;
+    auto host = self->browser_->GetHost();
+    host->WasResized();
+    host->Invalidate(PET_VIEW);
+    self->ScheduleResizeCheck();
+  }, self), 100)) { resize_pending_ = false; Log("view.resize_dispatch_failed"); }
 }
 void OffscreenView::OnPopupShow(CefRefPtr<CefBrowser>, bool show) { if (!show) popup_ = {}; Compose(); }
 void OffscreenView::OnPopupSize(CefRefPtr<CefBrowser>, const CefRect& rect) { popup_rect_ = rect; }
@@ -107,6 +139,8 @@ void OffscreenView::Compose() {
   if (main_.pixels.empty()) return;
   composed_.width = main_.width; composed_.height = main_.height;
   composed_.pixels.assign(main_.pixels.size(), 0);
+  const bool fullscreen = web_fullscreen();
+  if (fullscreen) for (size_t i = 3; i < composed_.pixels.size(); i += 4) composed_.pixels[i] = 255;
   const float scale = Scale();
   const auto draw = [&](const Image& image, int x, int y, int limit_width, int limit_height) {
     const int width = std::min(image.width, limit_width), height = std::min(image.height, limit_height);
@@ -119,13 +153,17 @@ void OffscreenView::Compose() {
       }
     }
   };
-  const int x = static_cast<int>(web_bounds_.x * scale), y = static_cast<int>(web_bounds_.y * scale);
-  if (!collapsed_ && web_visible_ && web_browser_ && web_bounds_.width > 0 && web_bounds_.height > 0) {
-    draw(web_, x, y, static_cast<int>(web_bounds_.width * scale), static_cast<int>(web_bounds_.height * scale));
+  const auto bounds = web_bounds();
+  const int x = static_cast<int>(bounds.x * scale), y = static_cast<int>(bounds.y * scale);
+  if (!collapsed_ && web_visible_ && web_browser_ && bounds.width > 0 && bounds.height > 0) {
+    draw(web_, x, y, fullscreen ? composed_.width : static_cast<int>(bounds.width * scale),
+        fullscreen ? composed_.height : static_cast<int>(bounds.height * scale));
     draw(web_popup_, x + static_cast<int>(web_popup_rect_.x * scale), y + static_cast<int>(web_popup_rect_.y * scale), web_popup_.width, web_popup_.height);
   }
-  draw(main_, 0, 0, main_.width, main_.height);
-  draw(popup_, static_cast<int>(popup_rect_.x * scale), static_cast<int>(popup_rect_.y * scale), popup_.width, popup_.height);
+  if (!fullscreen) {
+    draw(main_, 0, 0, main_.width, main_.height);
+    draw(popup_, static_cast<int>(popup_rect_.x * scale), static_cast<int>(popup_rect_.y * scale), popup_.width, popup_.height);
+  }
   InvalidateRect(window_, nullptr, FALSE);
   if (sink_) sink_(composed_.pixels.data(), composed_.width, composed_.height);
 }
@@ -138,8 +176,16 @@ void OffscreenView::Paint(HDC dc) {
 }
 void OffscreenView::Resize() {
   resize_retries_ = 0; resize_failed_ = false;
-  if (browser_) { browser_->GetHost()->NotifyScreenInfoChanged(); browser_->GetHost()->WasResized(); browser_->GetHost()->Invalidate(PET_VIEW); }
-  if (web_browser_) { web_browser_->GetHost()->NotifyScreenInfoChanged(); web_browser_->GetHost()->WasResized(); }
+  if (browser_) {
+    auto host = browser_->GetHost();
+    host->NotifyScreenInfoChanged(); host->WasResized(); host->Invalidate(PET_VIEW);
+    ScheduleResizeCheck();
+  }
+  if (web_browser_) {
+    auto host = web_browser_->GetHost();
+    host->NotifyScreenInfoChanged(); host->WasResized();
+    if (web_fullscreen()) host->Invalidate(PET_VIEW);
+  }
 }
 void OffscreenView::CancelInput() {
   input_focused_ = false;
@@ -152,7 +198,8 @@ void OffscreenView::CancelInput() {
 void OffscreenView::SetInteraction(bool enabled) { interactive_ = enabled; if (!enabled) CancelInput(); }
 void OffscreenView::PositionIme(const CefRect& bounds) {
   COMPOSITIONFORM form{}; form.dwStyle = CFS_POINT;
-  form.ptCurrentPos = {static_cast<LONG>((bounds.x + (web_focused_ ? web_bounds_.x : 0)) * Scale()), static_cast<LONG>((bounds.y + bounds.height + (web_focused_ ? web_bounds_.y : 0)) * Scale())};
+  const auto web = web_bounds();
+  form.ptCurrentPos = {static_cast<LONG>((bounds.x + (web_focused_ ? web.x : 0)) * Scale()), static_cast<LONG>((bounds.y + bounds.height + (web_focused_ ? web.y : 0)) * Scale())};
   if (ime_sink_) ime_sink_(form.ptCurrentPos.x, form.ptCurrentPos.y);
   const auto context = ImmGetContext(window_); if (!context) return;
   ImmSetCompositionWindow(context, &form); ImmReleaseContext(window_, context);
@@ -169,8 +216,9 @@ bool OffscreenView::HandleTextInputMessage(CefRefPtr<CefBrowser> browser, CefRef
   else return true;
   if (args->GetBool(0) && web == web_focused_ && ime_sink_) {
     RECT client{}; GetClientRect(window_, &client);
-    const int64_t offset_x = web ? static_cast<int64_t>(web_bounds_.x * Scale()) : 0;
-    const int64_t offset_y = web ? static_cast<int64_t>(web_bounds_.y * Scale()) : 0;
+    const auto bounds = web_bounds();
+    const int64_t offset_x = web ? static_cast<int64_t>(bounds.x * Scale()) : 0;
+    const int64_t offset_y = web ? static_cast<int64_t>(bounds.y * Scale()) : 0;
     const auto x = std::clamp<int64_t>(offset_x + args->GetInt(1) + 4, 0, std::max(0L, client.right - 1));
     const auto y = std::clamp<int64_t>(offset_y + args->GetInt(2) + args->GetInt(4), 0, std::max(0L, client.bottom - 1));
     ime_sink_(static_cast<int>(x), static_cast<int>(y));
@@ -180,7 +228,8 @@ bool OffscreenView::HandleTextInputMessage(CefRefPtr<CefBrowser> browser, CefRef
 void OffscreenView::SendInput(const overlay::Input& input) {
   if (!interactive_ || !browser_) return;
   if (input.message == overlay::kCaptureLost) { CancelInput(); return; }
-  auto target = web_focused_ && web_browser_ ? web_browser_ : browser_;
+  const bool fullscreen = web_fullscreen();
+  auto target = (fullscreen || web_focused_) && web_browser_ ? web_browser_ : browser_;
   if (input.message == overlay::kImeCancel) { target->GetHost()->ImeCancelComposition(); return; }
   if (input.message == overlay::kImeUpdate || input.message == overlay::kImeCommit) {
     if (input.length > std::size(input.text)) return;
@@ -197,8 +246,9 @@ void OffscreenView::SendInput(const overlay::Input& input) {
   }
   CefMouseEvent event; event.x = static_cast<int>(input.x / Scale()); event.y = static_cast<int>(input.y / Scale()); event.modifiers = input.modifiers;
   const int px = input.x, py = input.y;
-  const bool ui_pixel = px >= 0 && py >= 0 && px < main_.width && py < main_.height && main_.pixels[(static_cast<size_t>(py) * main_.width + px) * 4 + 3] > 16;
-  const bool inside = web_visible_ && web_browser_ && web_bounds_.Contains(event.x, event.y) && !ui_pixel;
+  const bool ui_pixel = !fullscreen && px >= 0 && py >= 0 && px < main_.width && py < main_.height && main_.pixels[(static_cast<size_t>(py) * main_.width + px) * 4 + 3] > 16;
+  const auto bounds = web_bounds();
+  const bool inside = web_visible_ && web_browser_ && bounds.Contains(event.x, event.y) && !ui_pixel;
   const bool click = input.message == WM_LBUTTONDOWN || input.message == WM_MBUTTONDOWN || input.message == WM_RBUTTONDOWN;
   if (click) {
     input_focused_ = true;
@@ -208,7 +258,7 @@ void OffscreenView::SendInput(const overlay::Input& input) {
   target = mouse_capture_ ? mouse_capture_ : inside ? web_browser_ : browser_;
   if (!target) return;
   if (click) mouse_capture_ = target;
-  if (target == web_browser_) { event.x -= web_bounds_.x; event.y -= web_bounds_.y; }
+  if (target == web_browser_) { event.x -= bounds.x; event.y -= bounds.y; }
   if (input.message == WM_MOUSEMOVE || input.message == WM_MOUSELEAVE) target->GetHost()->SendMouseMoveEvent(event, input.message == WM_MOUSELEAVE);
   else if (input.message == WM_MOUSEWHEEL || input.message == WM_MOUSEHWHEEL) target->GetHost()->SendMouseWheelEvent(event, input.message == WM_MOUSEHWHEEL ? GET_WHEEL_DELTA_WPARAM(input.wparam) : 0, input.message == WM_MOUSEWHEEL ? GET_WHEEL_DELTA_WPARAM(input.wparam) : 0);
   else {

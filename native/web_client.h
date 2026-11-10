@@ -1,15 +1,69 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
+#include <string>
+#include <vector>
 #include "include/cef_client.h"
 #include "offscreen_view.h"
 
 namespace gamemate {
+class LocalData;
+struct WebState;
+inline constexpr char kGuideSessionKey[] = "browser.guide-session";
 bool IsWebUrl(const std::string& url);
 std::string SearchUrl(const std::string& source, const std::string& query);
-struct WebState { bool loading = false; std::string error; };
-CefRefPtr<CefClient> CreateWebClient(CefRefPtr<OffscreenView> surface,
-    std::shared_ptr<WebState> state, std::function<void(CefRefPtr<CefBrowser>)> created,
-    std::function<void(CefRefPtr<CefBrowser>)> closed);
+
+// CEF UI thread only. One entry's pages are live; other entries keep only their
+// guide session. The request context belongs to the app, not to an entry.
+class GuideBrowser {
+ public:
+  GuideBrowser(LocalData& data, CefRefPtr<CefRequestContext> context, HWND window,
+               CefRefPtr<OffscreenView> surface, std::function<void()> opened, std::function<void()> closed);
+  void SetEntry(const std::string& id);
+  void ForgetEntry(const std::string& id);
+  void SetVisible(bool visible, bool input_blocked);
+  void Shutdown();
+  std::string Operation(const std::string& method, CefRefPtr<CefDictionaryValue> params);
+
+ private:
+  struct Tab {
+    int id;
+    std::string url, title;
+    CefRefPtr<CefBrowser> browser;
+    std::shared_ptr<WebState> state;
+    bool restoring = false;
+  };
+  struct Session {
+    std::vector<Tab> tabs;
+    int selected = 0;
+    bool loaded = false;
+    bool dirty = false;
+    std::string error;
+  };
+  Session* Current();
+  Tab* Find(int id);
+  void Load(Session& session);
+  void Save(const std::string& id, Session& session);
+  std::string Status();
+  void OpenTab(const std::string& url);
+  void CloseTab(int id);
+  void CreateTab(Tab& tab);
+  void Present();
+  void ClosePages();
+
+  LocalData& data_;
+  CefRefPtr<CefRequestContext> context_;
+  HWND window_;
+  CefRefPtr<OffscreenView> surface_;
+  std::function<void()> opened_, closed_;
+  Session transient_{{}, 0, true};
+  std::map<std::string, Session> sessions_;
+  std::string entry_;
+  int next_id_ = 0;
+  int presented_ = 0;
+  bool companion_visible_ = false, page_visible_ = false, input_blocked_ = false;
+  bool quitting_ = false;
+};
 }

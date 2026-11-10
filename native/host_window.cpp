@@ -397,6 +397,7 @@ int HostWindow::CompanionHitTest(POINT point) const {
   if (right) return HTRIGHT;
   if (top) return HTTOP;
   if (bottom) return HTBOTTOM;
+  if (surface_ && surface_->web_fullscreen()) return 0;
   return draggable_region_ && PtInRegion(draggable_region_, MulDiv(point.x, 96, scale), MulDiv(point.y, 96, scale)) ? HTCAPTION : 0;
 }
 bool HostWindow::HandleOverlayInput(const overlay::Input& input) {
@@ -616,6 +617,7 @@ LRESULT HostWindow::HitTest(POINT screen_point) const {
     if (left) return HTLEFT;
     if (right) return HTRIGHT;
   }
+  if (surface_ && surface_->web_fullscreen()) return HTCLIENT;
   ScreenToClient(hwnd_, &screen_point);
   if (companion_) { const int dpi = static_cast<int>(GetDpiForWindow(hwnd_)); screen_point.x = MulDiv(screen_point.x, 96, dpi); screen_point.y = MulDiv(screen_point.y, 96, dpi); }
   return draggable_region_ && PtInRegion(draggable_region_, screen_point.x, screen_point.y) ? HTCAPTION : HTCLIENT;

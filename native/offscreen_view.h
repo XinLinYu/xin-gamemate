@@ -16,6 +16,7 @@ class OffscreenView final : public CefRenderHandler {
   void SetWebBrowser(CefRefPtr<CefBrowser> browser);
   void SetWebBounds(CefRect rect);
   void SetWebVisible(bool visible);
+  void SetWebFullscreen(bool fullscreen);
   void SetFrameSink(std::function<void(const void*, int, int)> sink);
   void RepublishFrame();
   void SetImeSink(std::function<void(int, int)> sink) { ime_sink_ = std::move(sink); }
@@ -27,7 +28,8 @@ class OffscreenView final : public CefRenderHandler {
   void Resize();
   void WebPaint(PaintElementType type, const void* pixels, int width, int height);
   void WebPopup(bool show, CefRect rect);
-  CefRect web_bounds() const { return web_bounds_; }
+  CefRect web_bounds() const;
+  bool web_fullscreen() const { return web_fullscreen_ && web_visible_ && !collapsed_; }
   int ui_frames() const { return ui_frames_; }
   int web_frames() const { return web_frames_; }
   bool resize_failed() const { return resize_failed_; }
@@ -46,6 +48,9 @@ class OffscreenView final : public CefRenderHandler {
   struct Image { int width = 0, height = 0; std::vector<unsigned char> pixels; void Set(const void*, int, int); };
   void Compose();
   void CancelInput();
+  bool FrameMatchesView();
+  void ScheduleResizeCheck();
+  CefRect ViewBounds() const;
   float Scale() const;
   HWND window_;
   bool interactive_ = true;
@@ -55,6 +60,7 @@ class OffscreenView final : public CefRenderHandler {
   bool web_focused_ = false;
   bool input_focused_ = false, main_editable_ = false, web_editable_ = false;
   bool web_visible_ = true;
+  bool web_fullscreen_ = false;
   bool tracking_mouse_ = false;
   int ui_frames_ = 0, web_frames_ = 0;
   unsigned resize_retries_ = 0;

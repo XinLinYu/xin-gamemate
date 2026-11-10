@@ -492,8 +492,8 @@ int wmain(int argc, wchar_t** argv) {
       }
       if (action == L"--game-key" && argc == 5) {
         const std::wstring name(argv[4]);
-        const WORD code = name == L"PageDown" ? VK_NEXT : name == L"PageUp" ? VK_PRIOR : name == L"Down" ? VK_DOWN : name == L"Up" ? VK_UP : 0;
-        Check(code != 0, "candidate navigation uses only documented navigation keys");
+        const WORD code = name == L"PageDown" ? VK_NEXT : name == L"PageUp" ? VK_PRIOR : name == L"Down" ? VK_DOWN : name == L"Up" ? VK_UP : name == L"Escape" ? VK_ESCAPE : 0;
+        Check(code != 0, "the physical key probe uses only supported keys");
         PhysicalKey(window, code); return 0;
       }
       if (action == L"--game-toggle" && argc == 4) {

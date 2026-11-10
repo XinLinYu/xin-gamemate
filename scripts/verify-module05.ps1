@@ -1,9 +1,14 @@
 #Requires -Version 7.0
 param(
     [string]$BuildDirectory = 'out/build/windows-x64',
-    [string]$OutputDirectory = ('out/verification/module05-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    [string]$OutputDirectory,
+    [switch]$Guides
 )
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) {
+    $module = if ($Guides) { 'module08' } else { 'module05' }
+    $OutputDirectory = 'out/verification/' + $module + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+}
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $BuildDirectory))
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $OutputDirectory))
@@ -34,7 +39,9 @@ try {
         $arguments = @('--gamemate-test', ('--gamemate-data-dir="' + $profile + '"'), ('--gamemate-debug-port=' + $port))
         $hostProcess = Start-Process -FilePath $application -ArgumentList $arguments -WindowStyle Hidden -PassThru
         try {
-            & node $testScript $phase $profile $outputRoot $port $hostProcess.Id $first.Id $second.Id $firstProgram $secondProgram $fallbackProgram *> (Join-Path $outputRoot ($phase + '.log'))
+            $checks = @($phase, $profile, $outputRoot, $port, $hostProcess.Id, $first.Id, $second.Id, $firstProgram, $secondProgram, $fallbackProgram)
+            if ($Guides) { $checks += '--guides' }
+            & node $testScript @checks *> (Join-Path $outputRoot ($phase + '.log'))
             $testExit = $LASTEXITCODE
             if ($testExit -ne 0) { Get-Content -LiteralPath (Join-Path $outputRoot ($phase + '.log')) -Tail 20; throw "Session host checks failed ($phase, $testExit)." }
             if (-not $hostProcess.WaitForExit(20000)) { throw "Host did not exit normally ($phase)." }

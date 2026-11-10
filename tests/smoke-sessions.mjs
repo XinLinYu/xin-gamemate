@@ -2,11 +2,13 @@
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 
 const [phase, profile, output, portText, hostPidText, firstPidText, secondPidText, firstProgram, secondProgram, fallbackProgram] = process.argv.slice(2);
+const guides = process.argv.includes('--guides');
 if (!['prepare', 'save', 'restore'].includes(phase) || !profile || !output) throw new Error('Invalid session verification arguments');
 await mkdir(output, { recursive: true });
 const fixtureFile = path.join(output, 'fixture.json');
@@ -109,6 +111,123 @@ async function chooseEntry(id) {
   await companion.wait(`document.querySelector('.association-entry')?.textContent.includes('GameMateSessionGameOther.exe')`);
   await companion.click('.association-confirm input');
 }
+
+async function verifyGuides() {
+  const httpPort = port + 100, origin = `http://127.0.0.1:${httpPort}`;
+  const titles = { '/login': '网站会话夹具', '/first': '古城入口攻略', '/second': '遗迹机关攻略', '/other': '另一份安装的攻略' };
+  const server = createServer((request, response) => {
+    const route = new URL(request.url, origin).pathname;
+    if (route === '/login') response.setHeader('Set-Cookie', 'guideFixture=shared; Path=/; Max-Age=3600; SameSite=Lax');
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    response.end(`<!doctype html><meta charset="utf-8"><title>${titles[route] ?? '跨站攻略'}</title><h1>${titles[route] ?? '跨站攻略'}</h1><p><a id="guide-link" href="/first">进入攻略</a></p><p><a id="cross-link" href="http://localhost:${httpPort}/cross">跨站阅读</a></p>`);
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(httpPort, '127.0.0.1', resolve); });
+  const db = new DatabaseSync(path.join(profile, 'library.sqlite3'));
+  const guideRow = id => db.prepare("SELECT value FROM entry_data WHERE game_id=? AND key='browser.guide-session'").get(id);
+  const status = async () => {
+    const result = await companion.call('browser.status');
+    assert.ok(result.ok, result.message); return result.data;
+  };
+  const browserTargets = async () => (await pages()).filter(item => item.type === 'page' && !item.url.startsWith('https://app.xin-gamemate.invalid/'));
+  const findPage = async (url) => {
+    let target;
+    await waitUntil(async () => { target = (await browserTargets()).find(item => item.url === url); return !!target; }, 'Missing CEF guide page: ' + url);
+    return connect(target);
+  };
+  const searchPage = async () => {
+    // The explicit-window route is allowed without granting Windows focus.
+    await companion.evaluate(`document.querySelector('.companion-nav button:nth-child(2)').click()`);
+    await pageIs('search');
+    await companion.wait(`!document.querySelector('.companion-search button[type="submit"]').disabled`);
+  };
+  const add = async (route, keyword) => {
+    const before = new Set((await browserTargets()).map(item => item.id));
+    await companion.evaluate(`(() => { const input=document.querySelector('.companion-search input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(keyword)}); input.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+    await companion.evaluate(`document.querySelector('.companion-search').requestSubmit()`);
+    let target;
+    await waitUntil(async () => { target = (await browserTargets()).find(item => !before.has(item.id) && item.url.startsWith('https://www.baidu.com/')); return !!target; }, 'Search did not create an independent CEF browser');
+    check('search submits the selected entry name and keyword', new URL(target.url).searchParams.get('wd') === '同名测试游戏 ' + keyword);
+    const client = await connect(target);
+    await client.send('Page.navigate', { url: origin + route });
+    await client.wait(`document.title===${JSON.stringify(titles[route])}`);
+    return client;
+  };
+  const select = async index => {
+    const selector = `.guide-tab:nth-child(${index + 1}) .guide-tab-label`;
+    await companion.click(selector);
+    await companion.wait(`!!document.querySelector(${JSON.stringify(selector + '[aria-current="page"]')})`);
+  };
+  const readCookie = client => client.evaluate(`document.cookie.includes('guideFixture=shared')`);
+
+  try {
+    await revealEntry(firstPid, fixture.first); await pageIs('records');
+    check('first reveal starts at records without creating restored web pages', (await browserTargets()).length === 0);
+    await searchPage();
+    if (phase === 'save') {
+      check('a new game has no guide tabs', (await status()).tabs.length === 0);
+      const first = await add('/login', '古城');
+      await first.click('#guide-link');
+      await first.wait(`location.pathname==='/first' && document.title===${JSON.stringify(titles['/first'])}`);
+      check('ordinary links navigate within the existing tab', (await status()).tabs.length === 1);
+      await first.click('#cross-link');
+      await first.wait(`location.hostname==='localhost'`);
+      await companion.wait(`!document.querySelector('[aria-label="网页后退"]').disabled`);
+      await companion.click('[aria-label="网页后退"]');
+      await first.wait(`location.href===${JSON.stringify(origin + '/first')}`);
+      check('ordinary cross-site links stay internal and back returns to the guide', (await status()).tabs.length === 1);
+      await first.evaluate('window.__guideDraft = 42');
+      const second = await add('/second', '机关');
+      await companion.wait(`document.querySelectorAll('.guide-tab-label').length===2`);
+      check('two searches retain two independent browser instances', (await browserTargets()).length === 2 && (await status()).tabs.length === 2);
+      await select(0);
+      check('switching back keeps the loaded page and its own document state', await first.evaluate('window.__guideDraft===42') && await second.evaluate(`location.pathname==='/second'`));
+      await companion.screenshot('guide-tabs.png');
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        await select(1);
+        check('a write failure leaves both tabs open and shows retry', !!(await status()).storageError && (await status()).tabs.length === 2);
+      } finally { db.exec('ROLLBACK'); }
+      await companion.click('.browser-storage-error button');
+      await waitUntil(async () => !(await status()).storageError, 'guide save retry did not recover');
+      check('retry saves the selection after the lock is released', JSON.parse(guideRow(fixture.first).value).selected === 1);
+      await select(0);
+
+      await revealEntry(secondPid, fixture.second); await pageIs('records'); await searchPage();
+      check('a different installation with the same name starts with its own tabs', (await status()).tabs.length === 0);
+      const other = await add('/other', '另一份');
+      check('both game entries use the same site cookie', await readCookie(other));
+      const stale = await companion.call('browser.open', { entryId: fixture.first, source: 'bing', query: 'stale' });
+      check('an old entry command cannot mutate the new entry', !stale.ok && (await status()).tabs.length === 1);
+      const raw = await companion.call('data.read', { id: fixture.first, key: 'browser.guide-session' });
+      check('generic bridge cannot read raw saved guide URLs', !raw.ok && raw.code === 400);
+      await revealEntry(firstPid, fixture.first); await pageIs('search');
+      await findPage(origin + '/first');
+      check('returning to the first entry restores its original selection', (await status()).tabs.map(tab => tab.title).join('|') === [titles['/first'], titles['/second']].join('|') && (await status()).selected === (await status()).tabs[0].id);
+    } else {
+      const restored = await findPage(origin + '/first');
+      const state = await status();
+      check('host restart restores tab order and selection', state.tabs.map(tab => tab.title).join('|') === [titles['/first'], titles['/second']].join('|') && state.selected === state.tabs[0].id);
+      check('website state survived a full host restart', await readCookie(restored));
+      await select(1);
+      await findPage(origin + '/second');
+      check('inactive restored tabs load when selected', (await status()).selected === state.tabs[1].id);
+      check('removing an entry with live tabs succeeds', (await main.call('library.remove', { id: fixture.first })).ok);
+      await waitUntil(async () => (await browserTargets()).length === 0, 'deleted game left a live web page');
+      check('deletion removes only the selected entry guide session by cascade', !guideRow(fixture.first) && !!guideRow(fixture.second));
+      await revealEntry(secondPid, fixture.second); await pageIs('records'); await searchPage();
+      const other = await findPage(origin + '/other');
+      check('the other game keeps its guide and login after deletion', (await status()).tabs.length === 1 && await readCookie(other));
+    }
+    check('guide sessions preserve foreign-key integrity', db.prepare('PRAGMA foreign_key_check').all().length === 0);
+    check('web addresses are not written to diagnostics', !(await readFile(path.join(profile, 'logs/host.log'), 'utf8')).includes(origin));
+  } finally {
+    db.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
 try {
   let target;
   await waitUntil(async () => { target = (await pages()).find(item => item.url === 'https://app.xin-gamemate.invalid/index.html'); return !!target; }, 'Host did not start');
@@ -122,7 +241,9 @@ try {
   await companionClient();
   check('background discovery never expands a companion', (await companion.call('overlay.status')).data.collapsed);
   check('public status does not expose process handles or executable paths', !(JSON.stringify((await main.call('session.status')).data).includes(firstProgram)));
-  if (phase === 'save') {
+  if (guides) {
+    await verifyGuides();
+  } else if (phase === 'save') {
     const initial = (await main.call('session.status')).data;
     check('same-name installations are independently running', [fixture.first, fixture.second].every(id => initial.entries.some(entry => entry.id === id && entry.status === 'running')));
     check('records for both entries save independently', (await main.call('data.write', { id: fixture.first, key: 'records', value: 'A original records' })).ok && (await main.call('data.write', { id: fixture.second, key: 'records', value: 'B original records' })).ok);
@@ -234,8 +355,9 @@ try {
     check('exit preserves the manually hidden entry choice', !(await companion.call('app.info')).data.windowVisible);
   }
   check('session interactions leave no uncaught JavaScript errors', clients.every(client => client.exceptions.length === 0));
-  await writeFile(path.join(output, phase + '.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, scope: 'Real CEF, SQLite and self-built process windows; no real game or overlay rendering validation.' }, null, 2));
-  console.log(`${checks.length} real CEF session checks passed (${phase}); ${skipped.length} foreground checks skipped`);
+  const scope = guides ? 'Real CEF and SQLite with two self-built game windows and local HTTP pages; website login is represented by a fixture cookie.' : 'Real CEF, SQLite and self-built process windows; no real game or overlay rendering validation.';
+  await writeFile(path.join(output, phase + '.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, scope }, null, 2));
+  console.log(`${checks.length} real CEF ${guides ? 'guide' : 'session'} checks passed (${phase}); ${skipped.length} foreground checks skipped`);
 } catch (error) {
   await writeFile(path.join(output, phase + '-failure.json'), JSON.stringify({ error: error.message, checks, skipped, exceptions: clients.flatMap(client => client.exceptions) }, null, 2));
   try { await (companion ?? main)?.screenshot(phase + '-failure.png'); } catch { /* Preserve the original failure. */ }

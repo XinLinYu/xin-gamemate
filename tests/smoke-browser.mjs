@@ -20,6 +20,7 @@ const h264AacBytes = h264AacArg ? await readFile(path.resolve(h264AacArg)) : nul
 if (h264AacBytes) assert.ok(h264AacBytes.includes(Buffer.from('avc1')) && h264AacBytes.includes(Buffer.from('mp4a')), 'the additional MP4 fixture contains AVC video and AAC audio');
 const checks = [], sessions = [], skipped = [];
 const resizeTrace = [], foregroundInterruptions = [];
+const guideLayouts = {};
 const run = promisify(execFile);
 let graphics;
 let graphicsLog = '';
@@ -47,12 +48,32 @@ async function connect(target) {
   await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
   socket.addEventListener('message', event => { const message = JSON.parse(event.data), operation = pending.get(message.id); if (!operation) return; pending.delete(message.id); clearTimeout(operation.timer); message.error ? operation.reject(Error(message.error.message)) : operation.resolve(message.result); });
   const send = (method, params = {}) => new Promise((resolve, reject) => { const call = ++id; const timer = setTimeout(() => { pending.delete(call); reject(Error('Timed out: ' + method)); }, 30000); pending.set(call, { resolve, reject, timer }); socket.send(JSON.stringify({ id: call, method, params })); });
-  const evaluate = async expression => { const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text); return result.result.value; };
+  const evaluate = async (expression, userGesture = false) => { const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture }); if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text); return result.result.value; };
   const query = async (method, params) => evaluate(`new Promise(resolve=>window.gamemateQuery({request:${JSON.stringify(JSON.stringify({ version: 1, method, ...(params ? { params } : {}) }))},persistent:false,onSuccess:value=>resolve({ok:true,value:JSON.parse(value)}),onFailure:(code,message)=>resolve({ok:false,code,message})}))`);
   const call = async (method, params) => { const result = await query(method, params); if (!result.ok) throw Error(result.message); return result.value; };
   const session = { socket, send, evaluate, query, call, close() { socket.close(); for (const item of pending.values()) clearTimeout(item.timer); pending.clear(); } }; sessions.push(session); return session;
 }
 let main, companion, web;
+const center = selector => companion.evaluate(`(() => {
+  const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+  return { x: r.x + r.width / 2, y: r.y + r.height / 2, scale: devicePixelRatio };
+})()`);
+async function guideLayout() {
+  return companion.evaluate(`(() => {
+    const bounds = node => { const {x,y,right,bottom,width,height} = node.getBoundingClientRect(); return {x,y,right,bottom,width,height}; };
+    const rect = selector => bounds(document.querySelector(selector));
+    const nav = document.querySelector('.companion-nav'), rail = getComputedStyle(nav);
+    const selected = getComputedStyle(nav.querySelector('[aria-current]')), other = getComputedStyle(nav.querySelector('button:not([aria-current])'));
+    return { width: innerWidth, height: innerHeight, scale: devicePixelRatio,
+      nav: [...nav.querySelectorAll('button')].map(bounds),
+      flatRail: rail.backgroundColor === 'rgba(0, 0, 0, 0)' && rail.borderWidth === '0px' &&
+        selected.boxShadow === 'none' && selected.borderWidth === '0px' && selected.color === other.color &&
+        selected.fontWeight === other.fontWeight && selected.backgroundColor !== other.backgroundColor,
+      search: rect('.companion-search button[type="submit"]'), input: rect('.companion-search input'),
+      mode: rect('.companion-mode'), minimize: rect('[aria-label="最小化为悬浮图标"]'),
+      tabs: rect('.guide-tabs'), web: rect('.web-viewport'), notice: document.querySelector('.browser-error')?.textContent ?? null };
+  })()`);
+}
 async function focusGraphics() {
   try { await run(helperExe, ['--focus', String(graphics.pid)], { windowsHide: true }); }
   catch (error) {
@@ -120,10 +141,13 @@ try {
   check('companion cannot start the main-window import workflow', (await companion.query('library.scanSteam')).code === 403);
   check('arbitrary URL and unknown source rejected', (await companion.query('browser.open', { source: 'file', query: 'test' })).code === 400);
   check('negative browser rectangle rejected', (await companion.query('browser.bounds', { x: -1, y: 0, width: 100, height: 100 })).code === 400);
+  check('a superseded native layout is distinct from an invalid bridge request',
+    (await companion.query('browser.bounds', { x: await companion.evaluate('innerWidth'), y: 0, width: 1, height: 10 })).code === 409);
   await companion.evaluate(`document.querySelectorAll('.companion-nav button')[1].click()`);
   await waitFor(() => companion.evaluate(`!!document.querySelector('.web-viewport')`), 'browser viewport missing');
   check('browser content gets more than half the companion height', await companion.evaluate(`document.querySelector('.web-viewport').getBoundingClientRect().height > innerHeight / 2`));
   check('browser controls precede the source selector and the association row is removed', await companion.evaluate(`!document.querySelector('.companion-browser input[type="checkbox"]') && document.querySelector('.companion-search').firstElementChild.classList.contains('companion-browser-tools')`));
+  await waitFor(() => companion.evaluate(`!document.querySelector('.companion-search button[type="submit"]').disabled`), 'search did not become actionable');
   await companion.evaluate(`document.querySelector('.companion-search').requestSubmit()`);
   let webTarget;
   await waitFor(async () => { webTarget = (await pages()).find(page => page.type === 'page' && !page.url.startsWith('https://app.xin-gamemate.invalid/')); return !!webTarget; }, 'external browser missing');
@@ -281,7 +305,12 @@ try {
     check('source picker native hit testing targets the trusted UI instead of the webpage underneath', true);
     await web.evaluate(`document.body.style.background='#fff'`);
   }
-  await companion.call('overlay.mode', { interactive: false });
+  if (nativeFocus) {
+    if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+    const mode = await center('.companion-mode'), before = await companion.call('overlay.status');
+    await run(helperExe, ['--game-click', String(graphics.pid), targetExe, String(Math.round(before.left + mode.x * mode.scale)), String(Math.round(before.top + mode.y * mode.scale))], { windowsHide: true });
+  } else await companion.evaluate(`document.querySelector('.companion-mode').click()`);
+  await waitFor(async () => !(await companion.call('overlay.status')).interactive, 'search-row mode button did not change the input lease');
   check('companion mode gives up the input lease', !(await companion.call('overlay.status')).interactive);
   if (nativeFocus) {
     await run(helperExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
@@ -321,19 +350,170 @@ try {
     await waitFor(async () => (await companion.call('overlay.status')).frames > beforeH264 + 4, 'H.264 frames did not reach the native overlay');
     check('H.264 playback reaches the native frame channel before lifecycle checks', true);
   }
+  if (nativeFocus && !(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+  const fullscreenStart = await companion.call('overlay.status');
+  await web.evaluate(`(() => {
+    const video = document.querySelector('#video'), player = document.createElement('div');
+    player.id = 'fullscreen-player';
+    video.before(player); player.append(video);
+    const style = document.createElement('style');
+    style.textContent = '#fullscreen-player:fullscreen{display:grid;place-items:center;background:#1a509a}#fullscreen-player:fullscreen video{width:76%!important;height:85%;object-fit:contain}';
+    document.head.append(style);
+    return player.requestFullscreen();
+  })()`, true);
+  const fullscreenFillsCompanion = async () => {
+    const state = await companion.call('overlay.status');
+    const page = await web.evaluate(`({full:document.fullscreenElement?.id, width:innerWidth*devicePixelRatio,height:innerHeight*devicePixelRatio})`);
+    return page.full === 'fullscreen-player' && Math.abs(page.width - state.frameWidth) < 2 && Math.abs(page.height - state.frameHeight) < 2;
+  };
+  await waitFor(fullscreenFillsCompanion, 'the fullscreen player did not fill the companion canvas', 40);
+  const fullscreenState = await companion.call('overlay.status');
+  check('web fullscreen fills the companion without maximizing or moving the game or host',
+    fullscreenState.left === fullscreenStart.left && fullscreenState.top === fullscreenStart.top &&
+    fullscreenState.geometryWidth === fullscreenStart.geometryWidth && fullscreenState.geometryHeight === fullscreenStart.geometryHeight &&
+    fullscreenState.dxgiFullscreen === fullscreenStart.dxgiFullscreen && fullscreenState.targetForeground === fullscreenStart.targetForeground);
+  const videoFrameCount = () => web.evaluate("document.querySelector('#video').getVideoPlaybackQuality().totalVideoFrames");
+  const playingBeforeMode = await videoFrameCount();
+  await companion.call('overlay.mode', { interactive: false });
+  await main.call('window.hide');
+  await waitFor(async () => await videoFrameCount() > playingBeforeMode + 4, 'visible companion playback stopped when its mode changed or the main window was hidden');
+  check('visible companion mode and hiding the main window preserve fullscreen playback',
+    await fullscreenFillsCompanion() && await web.evaluate("!document.querySelector('#video').paused") &&
+    !(await companion.call('overlay.status')).interactive && !(await main.call('app.info')).windowVisible);
+  await web.evaluate("document.querySelector('#video').pause()");
+  const fullscreenPausedAt = await web.evaluate("document.querySelector('#video').currentTime");
+  await companion.call('overlay.mode', { interactive: true });
+  check('switching modes does not start an already paused video', await web.evaluate("document.querySelector('#video').paused"));
+  if (nativeFocus) {
+    if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+    const scale = await companion.evaluate('devicePixelRatio');
+    await waitFor(async () => {
+      const pixel = await run(helperExe, ['--pixel', String(graphics.pid),
+        String(fullscreenState.left + Math.round(20 * scale)), String(fullscreenState.top + Math.round(20 * scale))], { windowsHide: true });
+      const rgb = Number(pixel.stdout.trim());
+      return [26, 80, 154].every((channel, i) => Math.abs(channel - ((rgb >>> (8 * i)) & 255)) < 5);
+    }, 'web fullscreen did not paint over the former navigation rail', 20);
+    check('the real game buffer contains the fullscreen webpage over the old chrome', true);
+    await run(helperExe, ['--game-capture', String(graphics.pid), targetExe, path.join(output, 'companion-video-fullscreen.bmp')], { windowsHide: true });
+    const x = fullscreenState.left + fullscreenState.geometryWidth - 2, y = fullscreenState.top + fullscreenState.geometryHeight - 2;
+    await run(helperExe, ['--drag', String(graphics.pid), String(x), String(y), String(x + 24), String(y + 16)], { windowsHide: true });
+    await waitFor(async () => {
+      const size = await companion.call('overlay.status');
+      return size.geometryWidth === fullscreenState.geometryWidth + 24 && size.geometryHeight === fullscreenState.geometryHeight + 16 &&
+        size.frameWidth === Math.ceil(Math.floor(size.geometryWidth / scale) * scale) &&
+        size.frameHeight === Math.ceil(Math.floor(size.geometryHeight / scale) * scale) &&
+        await fullscreenFillsCompanion();
+    }, 'the fullscreen video did not follow the resized companion');
+    check('edge resize updates the fullscreen player without exiting fullscreen', true);
+    const grip = await center('.companion-drag');
+    await web.evaluate("document.fullscreenElement.addEventListener('click', () => window.__fullscreenClick = true, { once: true })");
+    await run(helperExe, ['--game-click', String(graphics.pid), targetExe,
+      String(fullscreenState.left + Math.round(grip.x * grip.scale)), String(fullscreenState.top + Math.round(grip.y * grip.scale))], { windowsHide: true });
+    await waitFor(() => web.evaluate('window.__fullscreenClick === true'), 'the hidden drag strip intercepted fullscreen player input');
+    await run(helperExe, ['--game-key', String(graphics.pid), targetExe, 'Escape'], { windowsHide: true });
+  } else await web.evaluate('document.exitFullscreen()');
+  await waitFor(async () => {
+    const width = (await companion.call('overlay.status')).frameWidth;
+    return web.evaluate(`!document.fullscreenElement && innerWidth*devicePixelRatio < ${width} - 12`);
+  }, 'exiting fullscreen did not restore the normal web viewport');
+  check('fullscreen exit restores the same webpage, video and paused position', await web.evaluate(`(() => {
+    const video = document.querySelector('#fullscreen-player #video');
+    return location.pathname === '/' && video?.paused && Math.abs(video.currentTime - ${fullscreenPausedAt}) < .05;
+  })()`));
+  await web.evaluate("document.querySelector('#video').play()", true);
+  await companion.evaluate(`document.querySelector('.companion-nav button').click()`);
+  await waitFor(() => web.evaluate("document.querySelector('#video').paused"), 'leaving search for records did not pause the video');
+  const recordsPausedAt = await web.evaluate("document.querySelector('#video').currentTime");
+  await companion.evaluate(`document.querySelector('.companion-nav button:nth-child(2)').click()`);
+  await waitFor(() => web.evaluate("document.visibilityState === 'visible'"), 'the video was not visible again after returning from records');
+  check('returning from records preserves video progress without autoplay',
+    await web.evaluate(`document.querySelector('#video').paused && Math.abs(document.querySelector('#video').currentTime - ${recordsPausedAt}) < .05`));
+  await web.evaluate("document.querySelector('#video').play()", true);
+  await web.evaluate("document.querySelector('#fullscreen-player').requestFullscreen()", true);
+  await waitFor(fullscreenFillsCompanion, 'video did not reenter fullscreen before switching tabs');
+  const videoTab = (await companion.call('browser.status')).selected;
+  const second = await companion.call('browser.open', { source: 'bing', query: 'second guide tab' });
+  await waitFor(() => web.evaluate(`!document.fullscreenElement && document.querySelector('#video').paused`), 'opening another guide did not leave fullscreen and pause video');
+  check('switching away from a fullscreen video clears fullscreen and pauses the old tab', true);
+  const pausedAt = await web.evaluate(`document.querySelector('#video').currentTime`);
+  check('new search creates a separate selected tab without destroying the first page',
+    second.tabs.length === 2 && second.selected !== videoTab && (await pages()).some(page => page.id === webTarget.id));
+  await waitFor(() => companion.evaluate(`document.querySelectorAll('.guide-tab-label').length === 2`), 'second tab did not appear in the companion');
+  if (nativeFocus && !(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+  const beforeTabSwitch = (await companion.call('overlay.status')).webFrames;
+  await companion.evaluate(`document.querySelectorAll('.guide-tab-label')[0].click()`);
+  await waitFor(async () => (await companion.call('browser.status')).selected === videoTab, 'video tab could not be selected');
+  check('returning to the video tab preserves the paused position without autoplay',
+    await web.evaluate(`document.querySelector('#video').paused && Math.abs(document.querySelector('#video').currentTime - ${pausedAt}) < 0.05`));
+  if (nativeFocus && !(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+  await waitFor(async () => (await companion.call('overlay.status')).webFrames > beforeTabSwitch, 'the selected tab did not repaint through the compositor');
+  const layout = guideLayouts.default = await guideLayout();
+  check('the four navigation actions are stacked to the left of the webpage',
+    layout.nav.length === 4 && layout.nav.every((button, i) => button.right < layout.web.x && (!i || button.y >= layout.nav[i - 1].bottom)));
+  check('the navigation has no enclosing card and the active action differs only by its background', layout.flatRail);
+  check('mode and minimize are immediately to the right of the search action on its row',
+    layout.search.right <= layout.mode.x && layout.mode.right <= layout.minimize.x &&
+    layout.search.y === layout.mode.y && layout.search.y === layout.minimize.y && layout.minimize.right <= layout.width);
+  check('the browser uses at least 73 percent of the window height with two tabs open',
+    layout.web.height / layout.height >= .73 && layout.web.width * layout.web.height / (layout.width * layout.height) >= .64);
+  if (nativeFocus) {
+    if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+    await run(helperExe, ['--game-capture', String(graphics.pid), targetExe, path.join(output, 'guide-tabs.bmp')], { windowsHide: true });
+    const width = Math.round(400 * layout.scale), height = Math.round(330 * layout.scale);
+    let resized = false;
+    for (let attempt = 0; attempt < 2 && !resized; attempt++) {
+      if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+      const before = await companion.call('overlay.status');
+      if (before.geometryWidth !== width || before.geometryHeight !== height) {
+        const right = before.left + before.geometryWidth - 2, bottom = before.top + before.geometryHeight - 2;
+        await run(helperExe, ['--drag', String(graphics.pid), String(right), String(bottom),
+          String(right + width - before.geometryWidth), String(bottom + height - before.geometryHeight)], { windowsHide: true });
+      }
+      await waitFor(async () => {
+        const state = await companion.call('overlay.status');
+        resized = state.geometryWidth === width && state.geometryHeight === height &&
+          state.frameWidth === Math.ceil(Math.floor(width / layout.scale) * layout.scale) &&
+          state.frameHeight === Math.ceil(Math.floor(height / layout.scale) * layout.scale);
+        return resized || !state.targetForeground;
+      }, 'native guide window did not reach the requested test size');
+      if (!resized) foregroundInterruptions.push({ stage: 'guide resize' });
+    }
+    assert.ok(resized, 'foreground interruptions prevented narrow guide verification');
+    const narrow = guideLayouts.narrow = await guideLayout();
+    check('the narrow search field and both window actions fit without wrapping or covering the webpage',
+      narrow.input.width >= 64 && narrow.search.right <= narrow.mode.x && narrow.mode.right <= narrow.minimize.x &&
+      narrow.minimize.right <= narrow.width && narrow.search.y === narrow.minimize.y &&
+      narrow.tabs.bottom <= narrow.web.y && narrow.web.height >= 180 && narrow.web.bottom < narrow.height && !narrow.notice);
+    if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+    await run(helperExe, ['--game-capture', String(graphics.pid), targetExe, path.join(output, 'guide-tabs-narrow.bmp')], { windowsHide: true });
+  }
+  await companion.evaluate(`document.querySelectorAll('.guide-tab-close')[1].click()`);
+  await waitFor(async () => (await companion.call('browser.status')).tabs.length === 1, 'unselected tab did not close');
+  check('closing an unselected tab keeps the existing active page', (await companion.call('browser.status')).selected === videoTab);
+  await web.evaluate(`document.querySelector('#video').play()`, true);
   const webIdBeforeCollapse = webTarget.id;
+  if (nativeFocus && !(await companion.call('overlay.status')).targetForeground) await focusGraphics();
   const frameBeforeCollapse = await companion.call('overlay.status');
-  await companion.evaluate(`document.querySelector('.companion-header button[aria-label="最小化为悬浮图标"]').click()`);
+  const minimize = await center('button[aria-label="最小化为悬浮图标"]');
+  if (nativeFocus) {
+    await run(helperExe, ['--game-click', String(graphics.pid), targetExe, String(Math.round(frameBeforeCollapse.left + minimize.x * minimize.scale)), String(Math.round(frameBeforeCollapse.top + minimize.y * minimize.scale))], { windowsHide: true });
+  } else await companion.evaluate(`document.querySelector('.companion-header button[aria-label="最小化为悬浮图标"]').click()`);
   await waitFor(() => companion.evaluate(`!!document.querySelector('.floating-entry')`), 'game companion did not collapse to its floating entry');
   await waitFor(() => web.evaluate(`document.querySelector('#video').paused`), 'collapsed companion did not pause video');
   const collapsedState = await companion.call('overlay.status');
   check('game minimization keeps the entry visible and gives input back to the game', collapsedState.collapsed && collapsedState.visible && !collapsedState.interactive);
+  check('the search-row minimize control anchors the floating entry at its new location',
+    Math.abs(collapsedState.left - frameBeforeCollapse.left - (minimize.x - 22) * minimize.scale) <= 1 &&
+    Math.abs(collapsedState.top - frameBeforeCollapse.top - (minimize.y - 22) * minimize.scale) <= 1);
   check('collapse preserves the full browser canvas', collapsedState.frameWidth === frameBeforeCollapse.frameWidth && collapsedState.frameHeight === frameBeforeCollapse.frameHeight);
   if (nativeFocus) {
     await run(helperExe, ['--lease', String(graphics.pid), 'pass'], { windowsHide: true });
     await run(helperExe, ['--floating', String(graphics.pid), String(collapsedState.left + 22), String(collapsedState.top + 22)], { windowsHide: true });
     check('cross-boundary floating gestures stay paired without expanding the window', (await companion.call('overlay.status')).collapsed);
-    await run(helperExe, ['--drag', String(graphics.pid), String(collapsedState.left + 22), String(collapsedState.top + 22), String(collapsedState.left + 22), String(collapsedState.top + 22)], { windowsHide: true });
+    if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
+    await waitFor(async () => { const state = await companion.call('overlay.status'); return state.targetForeground && state.visible; }, 'fixture lost focus before the native entry click');
+    const entry = await companion.call('overlay.status');
+    await run(helperExe, ['--game-click', String(graphics.pid), targetExe, String(entry.left + 22), String(entry.top + 22)], { windowsHide: true });
   } else await companion.evaluate(`document.querySelector('.floating-entry').click()`);
   await waitFor(() => companion.evaluate(`!document.querySelector('.floating-entry')`), 'floating entry did not expand the companion');
   await waitFor(async () => (await companion.call('overlay.status')).uiFrames > collapsedState.uiFrames, 'expanded content did not repaint');
@@ -342,6 +522,7 @@ try {
   await companion.call('window.show');
   check('restoring an attached companion keeps its desktop host hidden', !(await companion.call('app.info')).windowVisible);
   await run(helperExe, ['--capture', hostPid, path.join(output, 'companion-expanded.bmp')], { windowsHide: true });
+  await web.evaluate(`document.querySelector('#video').play()`, true);
   await companion.call('window.hide');
   await waitFor(() => web.evaluate(`document.querySelector('#video').paused`), 'hidden companion did not pause the video');
   check('hiding pauses the video through the normal host lifecycle', true);
@@ -352,9 +533,21 @@ try {
   await web.evaluate(`window.open('steam://run/123456789')`);
   await waitFor(async () => (await companion.call('browser.status')).error.includes('外部应用'), 'external application was not blocked');
   check('webpage cannot invoke external applications', true);
-  await web.evaluate(`document.querySelector('button').click()`);
-  await waitFor(() => web.evaluate(`location.pathname === '/next'`), 'web popup did not navigate internally');
-  check('ordinary popup navigation stays in the existing low-privilege browser', (await pages()).filter(page => page.type === 'page').length === 3);
+  // CDP's playback gesture can remain active even in a later evaluation.
+  await waitFor(() => web.evaluate('!navigator.userActivation.isActive'), 'previous webpage user activation did not expire');
+  await web.evaluate(`window.open('/next'); undefined`);
+  await delay(250);
+  const afterAutoPopup = await companion.call('browser.status');
+  check('automatic popup leaves the original tab selected and opens no new page', afterAutoPopup.selected === videoTab && afterAutoPopup.tabs.length === 1);
+  await web.evaluate(`document.querySelector('button').click()`, true);
+  let popup;
+  await waitFor(async () => { popup = (await pages()).find(page => page.type === 'page' && page.url === local + '/next'); return !!popup; }, 'explicit popup did not open in a guide tab');
+  const popupPage = await connect(popup);
+  check('explicit new-window link opens a low-privilege guide tab and keeps the original page',
+    await popupPage.evaluate(`typeof gamemateQuery === 'undefined'`) && await web.evaluate(`location.pathname === '/'`) && (await companion.call('browser.status')).tabs.length === 2);
+  await companion.call('browser.action', { action: 'close' });
+  await waitFor(async () => !(await pages()).some(page => page.id === popup.id), 'popup tab did not close');
+  check('closing the selected tab returns to the remaining tab', (await companion.call('browser.status')).selected === videoTab);
   await companion.call('browser.action', { action: 'close' });
   check('browser close request returns through the trusted bridge', true);
   await companion.call('browser.open', { source: 'bing', query: 'closing lifecycle verification' });
@@ -376,7 +569,8 @@ try {
   check('web browser closes through the CEF lifecycle', true);
   if (nativeFocus) {
     const before = await companion.call('overlay.status');
-    const x = before.left + Math.floor(before.frameWidth / 2), y = before.top + 35;
+    const grip = await center('.companion-drag');
+    const x = before.left + Math.round(grip.x * grip.scale), y = before.top + Math.round(grip.y * grip.scale);
     await run(helperExe, ['--drag', String(graphics.pid), String(x), String(y), String(x + 34), String(y + 22)], { windowsHide: true });
     await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === before.left + 34 && state.top === before.top + 22; }, 'native header drag did not move the overlay');
     check('game header dragging updates the presented position through normal input', true);
@@ -396,8 +590,8 @@ try {
         const foreground = await run(helperExe, ['--foreground', hostPid], { windowsHide: true }).then(result => Number(result.stdout.trim()), error => { if (error.code !== 3) throw error; return Number(error.stdout.trim()); });
         assert.notEqual(foreground, Number(hostPid), 'edge resizing must not activate the desktop host');
         if (foreground !== graphics.pid) {
-          assert.equal(foregroundInterruptions.length, 0, 'repeated external focus changes interrupted resize verification');
-          foregroundInterruptions.push({ pid: foreground, ...sample });
+          assert.ok(!foregroundInterruptions.some(item => item.stage === 'edge resize'), 'repeated external focus changes interrupted resize verification');
+          foregroundInterruptions.push({ stage: 'edge resize', pid: foreground, ...sample });
           console.log('External foreground interruption during resize; returning once to the explicit graphics target.');
           await focusGraphics();
         }
@@ -418,7 +612,7 @@ try {
     check('a cancelled floating drag does not follow later button-free mouse movement', (await companion.call('overlay.status')).collapsed);
     await companion.call('window.show');
   }
-  await writeFile(path.join(output, 'browser-smoke.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, video, h264Aac, nativeImeProof, resizeTrace, foregroundInterruptions, evidence: 'Real CEF, local Chromium media fixtures, native ' + (vulkan ? 'Vulkan' : 'DX11') + ' target through normal host controller', unverified: ['real games', 'exclusive fullscreen', 'protected environments', nativeIme ? 'other input methods' : 'native Chinese IME candidate UI', 'real video websites', 'performance targets'] }, null, 2));
+  await writeFile(path.join(output, 'browser-smoke.json'), JSON.stringify({ verifiedAt: new Date().toISOString(), checks, skipped, guideLayouts, video, h264Aac, nativeImeProof, resizeTrace, foregroundInterruptions, evidence: 'Real CEF, local Chromium media fixtures, native ' + (vulkan ? 'Vulkan' : 'DX11') + ' target through normal host controller', unverified: ['real games', 'exclusive fullscreen', 'protected environments', nativeIme ? 'other input methods' : 'native Chinese IME candidate UI', 'real video websites', 'performance targets'] }, null, 2));
   console.log(`Verified ${checks.length} browser/native integration checks; ${skipped.length} explicit skips.`);
 } catch (error) {
   const diagnostics = {};
@@ -429,7 +623,7 @@ try {
   }
   try { diagnostics.sessions = await main?.call('session.status'); diagnostics.entry = await main?.call('library.get', { id: probeId }); } catch {}
   try { diagnostics.overlay = await companion?.call('overlay.status'); diagnostics.companion = await companion?.evaluate(`({active:document.activeElement?.tagName,search:document.querySelector('.companion-search input')?.value,scale:devicePixelRatio,header:(()=>{const h=document.querySelector('.companion-header');const r=h?.getBoundingClientRect();return h?{x:r.x,y:r.y,width:r.width,height:r.height,region:getComputedStyle(h).webkitAppRegion,point:document.elementFromPoint(320,35)?.outerHTML}:null})()})`); diagnostics.web = await web?.evaluate(`({active:document.activeElement?.tagName,value:document.querySelector('#text')?.value,scale:devicePixelRatio,visibility:document.visibilityState,video:(()=>{const p=document.querySelector('#video');if(!p)return null;const r=p.getBoundingClientRect();return {time:p.currentTime,paused:p.paused,decoded:p.getVideoPlaybackQuality().totalVideoFrames,rect:{x:r.x,y:r.y,width:r.width,height:r.height}}})()})`); } catch {}
-  await writeFile(path.join(output, 'browser-failure.json'), JSON.stringify({ error: error.message, checks, nativeImeProof, diagnostics, graphicsLog, resizeTrace, foregroundInterruptions }, null, 2)); throw error;
+  await writeFile(path.join(output, 'browser-failure.json'), JSON.stringify({ error: error.message, checks, guideLayouts, nativeImeProof, diagnostics, graphicsLog, resizeTrace, foregroundInterruptions }, null, 2)); throw error;
 } finally {
   if (main) { try { await main.call('app.quit'); } catch {} }
   if (graphics?.pid) graphics.kill();

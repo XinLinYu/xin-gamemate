@@ -29,6 +29,10 @@
 
 namespace gamemate {
 namespace {
+struct StaleCompanionLayout : std::runtime_error {
+  StaleCompanionLayout() : std::runtime_error("伴侣窗口尺寸已变化。") {}
+};
+
 CefMessageRouterConfig RouterConfig() {
   CefMessageRouterConfig config;
   config.js_query_function = "gamemateQuery";
@@ -112,7 +116,8 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
     if (params->GetType("id") != VTYPE_STRING) return false;
     const auto id = params->GetString("id").ToString();
     if (method.starts_with("data.")) {
-      if (!IsEntryId(id) || params->GetType("key") != VTYPE_STRING || !IsDataKey(params->GetString("key").ToString()) || params->GetString("key").ToString().starts_with("recognition.") || params->GetString("key") == "window.settings") return false;
+      const auto key = params->GetString("key").ToString();
+      if (!IsEntryId(id) || params->GetType("key") != VTYPE_STRING || !IsDataKey(key) || key.starts_with("recognition.") || key == "window.settings" || key == kGuideSessionKey) return false;
       if (method == "data.read") return params->GetSize() == 2;
       return params->GetSize() == 3 && params->GetType("value") == VTYPE_STRING && params->GetString("value").ToString().size() <= 49152;
     }
@@ -130,15 +135,27 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
     if (method == "session.bind") return params->GetSize() == 2 && params->GetType("id") == VTYPE_STRING && IsEntryId(params->GetString("id").ToString());
     return params->GetSize() == 1;
   }
-  if (method == "browser.open" || method == "browser.bounds" || method == "browser.action" || method == "overlay.mode" || method == "window.layout") {
+  if (method.starts_with("browser.") || method == "overlay.mode" || method == "window.layout") {
+    if (method == "browser.status" && request->GetSize() == 2) return true;
     if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
     const auto params = request->GetDictionary("params");
-    if (method == "browser.open") return params->GetSize() == 2 && params->GetType("source") == VTYPE_STRING && params->GetType("query") == VTYPE_STRING &&
+    const bool bound = method.starts_with("browser.") && params->HasKey("entryId");
+    if (bound && (params->GetType("entryId") != VTYPE_STRING || !IsEntryId(params->GetString("entryId").ToString()))) return false;
+    const auto count = params->GetSize() - (bound ? 1 : 0);
+    if (method == "browser.status") return count == 0;
+    if (method == "browser.open") return count == 2 && params->GetType("source") == VTYPE_STRING && params->GetType("query") == VTYPE_STRING &&
         !SearchUrl(params->GetString("source").ToString(), "").empty() && !params->GetString("query").empty() && params->GetString("query").length() <= 1000;
-    if (method == "browser.action") return params->GetSize() == 1 && params->GetType("action") == VTYPE_STRING &&
-        (params->GetString("action") == "back" || params->GetString("action") == "forward" || params->GetString("action") == "reload" || params->GetString("action") == "close" || params->GetString("action") == "show" || params->GetString("action") == "hide");
-    if (method == "overlay.mode") return params->GetSize() == 1 && params->GetType("interactive") == VTYPE_BOOL;
-    if (params->GetSize() != 4) return false;
+    if (method == "browser.action") {
+      if (params->GetType("action") != VTYPE_STRING) return false;
+      const auto action = params->GetString("action").ToString();
+      if (action == "select" || (action == "close" && count == 2)) {
+        return bound && count == 2 && params->GetType("tabId") == VTYPE_INT && params->GetInt("tabId") > 0;
+      }
+      return count == 1 && (action == "back" || action == "forward" || action == "reload" ||
+          action == "close" || action == "show" || action == "hide" || action == "retry");
+    }
+    if (method == "overlay.mode") return count == 1 && params->GetType("interactive") == VTYPE_BOOL;
+    if (count != 4) return false;
     for (const auto* key : {"x", "y", "width", "height"}) if (params->GetType(key) != VTYPE_INT || params->GetInt(key) < 0 || params->GetInt(key) > 2048) return false;
     return true;
   }
@@ -502,7 +519,8 @@ class ShellClient final : public CefClient,
       app_.SetSoftwareSetting(params->GetString("key").ToString(), params->GetString("value").ToString());
       callback->Success("{}");
     }
-    } catch (const RecordConflict& reason) { Log("records.conflict"); if (callback) callback->Failure(409, reason.what()); }
+    } catch (const StaleCompanionLayout& reason) { if (callback) callback->Failure(409, reason.what()); }
+    catch (const RecordConflict& reason) { Log("records.conflict"); if (callback) callback->Failure(409, reason.what()); }
     catch (const std::exception& reason) { Log("bridge.operation_failed"); if (callback) callback->Failure(500, reason.what()); }
     return true;
   }
@@ -512,7 +530,8 @@ class ShellClient final : public CefClient,
     pending_.erase(query_id);
   }
   void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int status) override {
-    if (frame->IsMain()) {
+    // Replacing the initial companion page can cancel a committed navigation.
+    if (frame->IsMain() && status != ERR_ABORTED) {
       Log("ui.loaded", status);
       if (status != 200) owner_.ShowLoadFailure(status);
     }
@@ -600,7 +619,7 @@ void ShellApp::ReleaseWindow() {
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   if (launch_thread_) { launch_thread_->Stop(); launch_thread_ = nullptr; }
-  overlay_.reset(); companion_.reset(); window_.reset(); context_ = nullptr; web_context_ = nullptr; vulkan_.reset(); sessions_.reset(); library_.reset();
+  overlay_.reset(); guide_.reset(); companion_.reset(); window_.reset(); context_ = nullptr; vulkan_.reset(); sessions_.reset(); library_.reset();
 }
 
 CefRefPtr<CefTaskRunner> ShellApp::LaunchRunner() {
@@ -648,10 +667,6 @@ void ShellApp::OnContextInitialized() {
   overlay_->SetRevealHandler([this](HWND target) { return RevealForeground(target); });
   overlay_->SetForegroundHandler([this](HWND foreground) { UpdateForeground(foreground); });
   PollSessions();
-  web_state_ = std::make_shared<WebState>();
-  CefRequestContextSettings web_settings;
-  CefString(&web_settings.cache_path) = (data_ / L"cef" / L"web").wstring();
-  web_context_ = CefRequestContext::CreateContext(web_settings, nullptr);
   window_->SetTrayHandler([this](const std::string& action) { TrayCompanion(action); });
   if (EnsureCompanion(std::string(kUiUrl) + "#entry")) {
     overlay_->Select(*companion_, GameEntry{});
@@ -687,9 +702,10 @@ bool ShellApp::OpenCompanion(const std::string& id, bool reveal) {
   auto& visibility = companion_visibility_[id];
   if (visibility.generation != generation) { visibility.collapsed = true; visibility.generation = generation; }
   const bool changing = companion_id_ != id;
-  if (changing) { CloseWeb(); if (overlay_ && !overlay_->Follows(*active_target_)) overlay_->Stop(); }
+  if (changing && overlay_ && !overlay_->Follows(*active_target_)) overlay_->Stop();
   const auto url = std::string(kUiUrl) + "#companion/" + id;
   if (!EnsureCompanion(url)) return false;
+  guide_->SetEntry(id);
   companion_->SelectEntry(id);
   if (overlay_) {
     overlay_->Select(*companion_, entry);
@@ -714,6 +730,10 @@ bool ShellApp::EnsureCompanion(const std::string& url) {
     if (!companion_->Create(instance_) || !CreateBrowserFor(*companion_, url)) {
       companion_.reset(); Log("companion.create_failed"); return false;
     }
+    CefRequestContextSettings web_settings;
+    CefString(&web_settings.cache_path) = (data_ / L"cef" / L"web").wstring();
+    guide_ = std::make_unique<GuideBrowser>(library_->data(), CefRequestContext::CreateContext(web_settings, nullptr),
+        companion_->handle(), companion_->surface(), [this]() { ++browser_count_; }, [this]() { BrowserClosed(); });
     companion_->SetHideHandler([this]() {
       companion_hidden_ = true;
       if (!companion_id_.empty()) companion_visibility_[companion_id_].hidden = true;
@@ -750,7 +770,8 @@ void ShellApp::ForgetCompanion(const std::string& id) {
   pending_token_.clear(); pending_target_.reset(); association_previous_id_.clear();
   if (companion_) companion_->SetAssociation("");
   if (companion_) companion_->ForgetEntry(id);
-  if (companion_ && companion_id_ == id) { CloseWeb(); if (overlay_) overlay_->Stop(); companion_->Hide(); companion_id_.clear(); }
+  if (guide_) guide_->ForgetEntry(id);
+  if (companion_ && companion_id_ == id) { if (overlay_) overlay_->Stop(); companion_->Hide(); companion_id_.clear(); }
 }
 
 void ShellApp::PollSessions() {
@@ -860,7 +881,7 @@ void ShellApp::BeginAssociation(const GameProcess& target) {
   const auto url = std::string(kUiUrl) + "#entry";
   if (!EnsureCompanion(url)) throw std::runtime_error("无法打开游戏关联窗口，请重新唤出。");
   if (!same_target) {
-    CloseWeb(); overlay_->Stop(); companion_id_.clear(); companion_->SelectEntry("");
+    guide_->SetEntry(""); overlay_->Stop(); companion_id_.clear(); companion_->SelectEntry("");
     companion_->Navigate(url, L"纠正游戏识别 · Xin GameMate", false);
   }
   active_target_ = target;
@@ -952,19 +973,6 @@ std::string ShellApp::SessionOperation(HostWindow& owner, const std::string& met
   auto value = CefValue::Create(); value->SetDictionary(result); return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
 }
 
-void ShellApp::CloseWeb() {
-  web_url_.clear();
-  if (web_browser_ && !web_closing_) {
-    web_closing_ = true; Log("web.close_requested");
-    // Reply to the trusted renderer before tearing down a browser that may
-    // share its renderer process. Match the host window's deferred close flow.
-    const auto browser = web_browser_;
-    if (!CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<CefBrowser> page) { page->GetHost()->CloseBrowser(true); }, browser))) {
-      Log("web.close_dispatch_failed"); browser->GetHost()->CloseBrowser(true);
-    }
-  }
-}
-
 void ShellApp::CollapseCompanion(bool collapsed) {
   if (!companion_ || quitting_) return;
   if (!companion_id_.empty()) { auto& state = companion_visibility_[companion_id_]; state.collapsed = collapsed; state.hidden = companion_hidden_; }
@@ -1014,16 +1022,7 @@ void ShellApp::SetSoftwareSetting(const std::string& key, const std::string& val
 
 void ShellApp::SetWebVisible(bool visible) {
   web_companion_visible_ = visible;
-  visible = visible && web_page_visible_;
-  if (companion_) companion_->surface()->SetWebVisible(visible);
-  if (!web_browser_) return;
-  if (web_effective_visible_ != visible) { web_effective_visible_ = visible; web_browser_->GetHost()->WasHidden(!visible); }
-  const bool suspended = !visible || !pending_token_.empty();
-  web_browser_->GetHost()->SetAudioMuted(suspended);
-  if (suspended) {
-    std::vector<CefString> frames; web_browser_->GetFrameIdentifiers(frames);
-    for (const auto& id : frames) if (const auto frame = web_browser_->GetFrameByIdentifier(id)) frame->ExecuteJavaScript("document.querySelectorAll('video,audio').forEach(media=>media.pause())", frame->GetURL(), 1);
-  }
+  if (guide_) guide_->SetVisible(visible, !pending_token_.empty());
 }
 
 std::string ShellApp::CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params) {
@@ -1033,6 +1032,9 @@ std::string ShellApp::CompanionOperation(HostWindow& owner, const std::string& m
     auto value = CefValue::Create(); value->SetDictionary(status); return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
   }
   if (!owner.surface() || &owner != companion_.get()) throw std::runtime_error("请从游戏伴侣中操作网页和覆盖模式。");
+  if (method.starts_with("browser.") && params && params->HasKey("entryId") && params->GetString("entryId") != companion_id_) {
+    throw std::runtime_error("游戏条目已切换，请在当前条目操作攻略标签。");
+  }
   if (method == "overlay.mode") { overlay_->SetMode(params->GetBool("interactive")); return "{}"; }
   if (method == "window.opacity") {
     if (companion_id_.empty() || params->GetString("id") != companion_id_) throw std::runtime_error("游戏条目已切换，窗口设置未写入。请重新打开窗口设置。");
@@ -1041,63 +1043,13 @@ std::string ShellApp::CompanionOperation(HostWindow& owner, const std::string& m
   if (method == "browser.bounds" || method == "window.layout") {
     CefRect rect{params->GetInt("x"), params->GetInt("y"), params->GetInt("width"), params->GetInt("height")};
     CefRect view; owner.surface()->GetViewRect(nullptr, view);
-    if (rect.x + rect.width > view.width || rect.y + rect.height > view.height) throw std::runtime_error("网页显示区域已变化，请重试。");
+    // During a native resize CEF can report the previous layout before repaint.
+    if (rect.x + rect.width > view.width || rect.y + rect.height > view.height) throw StaleCompanionLayout();
     if (method == "window.layout") owner.SetMinimizeBounds(rect);
     else owner.surface()->SetWebBounds(rect);
     return "{}";
   }
-  if (method == "browser.status") {
-    auto state = CefDictionaryValue::Create(); state->SetBool("loading", web_pending_ || web_closing_ || web_state_->loading);
-    state->SetString("error", web_state_->error); state->SetBool("canBack", web_browser_ && web_browser_->CanGoBack()); state->SetBool("canForward", web_browser_ && web_browser_->CanGoForward());
-    auto value = CefValue::Create(); value->SetDictionary(state); return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
-  }
-  if (method == "browser.action") {
-    const auto action = params->GetString("action").ToString();
-    if (action == "show" || action == "hide") { web_page_visible_ = action == "show"; SetWebVisible(web_companion_visible_); return "{}"; }
-    if (action == "close") { CloseWeb(); Log("web.close_dispatched"); return "{}"; }
-    if (!web_browser_) throw std::runtime_error("网页尚未打开。");
-    if (action == "back" && web_browser_->CanGoBack()) web_browser_->GoBack();
-    if (action == "forward" && web_browser_->CanGoForward()) web_browser_->GoForward();
-    if (action == "reload") web_browser_->Reload();
-    return "{}";
-  }
-  web_url_ = SearchUrl(params->GetString("source").ToString(), params->GetString("query").ToString());
-  Log("web.open_requested");
-  EnsureWebBrowser(); return "{}";
-}
-
-void ShellApp::EnsureWebBrowser() {
-  if (quitting_ || web_url_.empty() || web_closing_) return;
-  if (web_browser_) { web_browser_->GetHost()->SetAudioMuted(false); web_browser_->GetMainFrame()->LoadURL(web_url_); return; }
-  if (web_pending_) return;
-  if (!web_context_) throw std::runtime_error("内置浏览器初始化失败，请重新打开软件。");
-  CefWindowInfo info; info.SetAsWindowless(companion_->handle()); info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-  CefBrowserSettings settings; settings.windowless_frame_rate = 30;
-  CefRefPtr<ShellApp> self = this;
-  auto client = CreateWebClient(companion_->surface(), web_state_, [self](CefRefPtr<CefBrowser> browser) {
-    Log("web.created");
-    self->web_pending_ = false; self->web_browser_ = browser;
-    if (self->quitting_ || self->web_url_.empty()) { self->web_closing_ = true; browser->GetHost()->CloseBrowser(true); return; }
-    self->companion_->surface()->SetWebBrowser(browser);
-    self->web_effective_visible_ = !(self->web_companion_visible_ && self->web_page_visible_);
-    self->SetWebVisible(self->web_companion_visible_);
-    browser->GetMainFrame()->LoadURL(self->web_url_);
-  }, [self](CefRefPtr<CefBrowser> browser) {
-    Log("web.closed");
-    // CEF callback proxies need not have the same C++ pointer identity. Browser
-    // creation is serialized here, so this is always the sole closing instance.
-    self->web_browser_ = nullptr;
-    self->web_closing_ = false;
-    if (!self->quitting_ && !self->web_url_.empty()) {
-      if (!CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellApp> app) {
-        try { app->EnsureWebBrowser(); } catch (const std::exception& reason) { app->web_state_->error = reason.what(); Log("web.reopen_failed"); }
-      }, self))) { self->web_state_->error = "网页重开失败，请重试。"; Log("web.reopen_failed"); }
-    }
-    self->BrowserClosed();
-  });
-  Log("web.create_requested");
-  if (!CefBrowserHost::CreateBrowser(info, client, web_url_, settings, nullptr, web_context_)) throw std::runtime_error("网页创建失败，请重试。");
-  web_pending_ = true; ++browser_count_;
+  return guide_->Operation(method, params);
 }
 
 void ShellApp::RequestQuit() {
@@ -1108,7 +1060,7 @@ void ShellApp::RequestQuit() {
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   pending_token_.clear(); pending_target_.reset(); active_target_.reset();
-  CloseWeb();
+  if (guide_) guide_->Shutdown();
   if (overlay_) overlay_->Stop();
   if (companion_) companion_->CloseBrowser();
   if (window_) window_->CloseBrowser();

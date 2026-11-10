@@ -12,9 +12,9 @@
 namespace gamemate {
 class HostWindow;
 class GameLibrary;
+class GuideBrowser;
 class OverlaySession;
 class VulkanIntegration;
-struct WebState;
 
 class ShellApp final : public CefApp,
                        public CefBrowserProcessHandler,
@@ -65,15 +65,10 @@ class ShellApp final : public CefApp,
   struct CompanionVisibility { bool collapsed = true; bool hidden = false; unsigned generation = 0; };
   std::map<std::string, CompanionVisibility> companion_visibility_;
   CefRefPtr<CefRequestContext> context_;
-  CefRefPtr<CefRequestContext> web_context_;
-  CefRefPtr<CefBrowser> web_browser_;
-  std::shared_ptr<WebState> web_state_;
+  std::unique_ptr<GuideBrowser> guide_;
   std::unique_ptr<OverlaySession> overlay_;
   std::shared_ptr<VulkanIntegration> vulkan_;
-  std::string web_url_;
-  bool web_pending_ = false;
-  bool web_closing_ = false;
-  bool web_page_visible_ = true, web_companion_visible_ = false, web_effective_visible_ = false;
+  bool web_companion_visible_ = false;
   CefRefPtr<CefThread> launch_thread_;
   CefRefPtr<CefThread> metadata_thread_;
   std::shared_ptr<std::atomic<bool>> metadata_cancelled_ = std::make_shared<std::atomic<bool>>(false);
@@ -90,8 +85,6 @@ class ShellApp final : public CefApp,
   void BeginAssociation(const GameProcess& target);
   void PollSessions();
   void BrowserClosed();
-  void CloseWeb();
-  void EnsureWebBrowser();
   void SetWebVisible(bool visible);
   void CollapseCompanion(bool collapsed);
   void TrayCompanion(const std::string& action);

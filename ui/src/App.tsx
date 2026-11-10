@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, Ref } from 'react';
 import { flushSync } from 'react-dom';
-import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Download, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, PanelLeftClose, PanelLeftOpen, Pin, Play, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Square, SquareStack, Trash2, X } from 'lucide-react';
-import { callHost } from './host';
+import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Compass, Download, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, PanelLeftClose, PanelLeftOpen, Pin, Play, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Sparkles, Square, SquareStack, Trash2, X } from 'lucide-react';
+import { callHost, HostError } from './host';
 import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, Preferences, OverlayStatus, PlaySession, SessionStatus, SteamStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
 import { ShortcutSettings } from './ShortcutSettings';
@@ -520,10 +520,15 @@ function Companion({ gameId }: { gameId: string }) {
   useLayoutEffect(() => {
     const button = minimize.current;
     if (!button || collapsed) return;
-    const report = () => { const rect = button.getBoundingClientRect(); void callHost('window.layout', { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }).catch(reason => setError(errorText(reason))); };
+    const report = () => {
+      const rect = button.getBoundingClientRect();
+      void callHost('window.layout', { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }).catch(reason => {
+        if (!(reason instanceof HostError && reason.code === 409)) setError(errorText(reason));
+      });
+    };
     report(); const observer = new ResizeObserver(report); observer.observe(document.documentElement);
     return () => observer.disconnect();
-  }, [collapsed, game, setError]);
+  }, [collapsed, game, page, setError]);
   useEffect(() => {
     setGame(null); setPage('records'); setError(''); setFailed(false); let current = true;
     if (!gameId) { void callHost('app.info').catch(reason => setError(errorText(reason))); return; }
@@ -564,21 +569,34 @@ function Companion({ gameId }: { gameId: string }) {
   const companionMode = overlay?.interactive === false;
   const toggleShortcut = overlay?.toggleShortcut ?? 'Ctrl+Alt+Space', modeShortcut = overlay?.modeShortcut ?? 'Ctrl+Alt+M';
   const toggleHint = toggleShortcut + (overlay?.toggleAvailable ? '' : '（不可用）'), modeHint = modeShortcut + (overlay?.modeAvailable ? '' : '（不可用）');
+  const searching = !!game && page === 'search';
+  const windowActions = <div className="companion-window-actions">
+    {game && <button type="button" className="icon-button companion-mode" aria-label="伴侣模式" aria-pressed={companionMode} title={!overlay?.modeAvailable ? '模式快捷键不可用，请先在设置中修改' : companionMode ? '返回操作模式（' + modeShortcut + '）' : '进入陪伴模式（' + modeShortcut + '）'} disabled={!overlay?.modeAvailable} onClick={() => { void callHost('overlay.mode', { interactive: companionMode }).catch(reason => setError(errorText(reason))); }}>{companionMode ? <MousePointer2Off size={17} /> : <MousePointer2 size={17} />}</button>}
+    <button type="button" ref={minimize} className="icon-button" aria-label="最小化为悬浮图标" title="最小化为悬浮图标" onClick={() => { void callHost('window.minimize').catch(reason => setError(errorText(reason))); }}><Minus size={18} /></button>
+  </div>;
   return <>
     <div className="companion-backdrop" aria-hidden="true" />
     <main className={'companion-shell' + (collapsed ? ' is-collapsed' : '') + (companionMode ? ' is-passive' : '')} aria-label={game ? game.name + '的游戏伴侣' : '游戏伴侣'} aria-hidden={collapsed || undefined} inert={collapsed}>
-      <header className="companion-header">
-        {game && <nav className="companion-nav" aria-label="伴侣导航"><button aria-current={page === 'records' ? 'page' : undefined} onClick={() => changePage('records')}>记录</button><button aria-current={page === 'search' ? 'page' : undefined} onClick={() => changePage('search')}>搜索</button><button aria-current={page === 'ai' ? 'page' : undefined} onClick={() => changePage('ai')}>AI</button><button className="icon-button association-entry-button" aria-label="纠正游戏识别" title={session?.canCorrect ? '纠正游戏识别' : '切回实际游戏并按 ' + toggleShortcut + ' 唤出后纠正'} disabled={!session?.canCorrect} onClick={() => { void callHost<{ token: string }>('session.correct').then(value => setSession(previous => previous ? { ...previous, associationToken: value.token } : previous)).catch(reason => setError(errorText(reason))); }}><Link2 size={17} /></button></nav>}
-        {game && <button className="icon-button companion-mode" aria-label="伴侣模式" aria-pressed={companionMode} title={!overlay?.modeAvailable ? '模式快捷键不可用，请先在设置中修改' : companionMode ? '返回操作模式（' + modeShortcut + '）' : '进入陪伴模式（' + modeShortcut + '）'} disabled={!overlay?.modeAvailable} onClick={() => { void callHost('overlay.mode', { interactive: companionMode }).catch(reason => setError(errorText(reason))); }}>{companionMode ? <MousePointer2Off size={17} /> : <MousePointer2 size={17} />}</button>}
-        <button ref={minimize} className="icon-button" aria-label="最小化为悬浮图标" title="最小化为悬浮图标" onClick={() => { void callHost('window.minimize').catch(reason => setError(errorText(reason))); }}><Minus size={18} /></button>
-      </header>
+      <div className="companion-drag" aria-hidden="true" />
+      {game && <nav className="companion-nav" aria-label="伴侣导航">
+        <button type="button" aria-current={page === 'records' ? 'page' : undefined} onClick={() => changePage('records')}><NotebookPen size={16} />记录</button>
+        <button type="button" aria-current={page === 'search' ? 'page' : undefined} onClick={() => changePage('search')}><Compass size={16} />搜索</button>
+        <button type="button" aria-current={page === 'ai' ? 'page' : undefined} onClick={() => changePage('ai')}><Sparkles size={16} />AI</button>
+        <button type="button" className="icon-button association-entry-button" aria-label="纠正游戏识别" title={session?.canCorrect ? '纠正游戏识别' : '切回实际游戏并按 ' + toggleShortcut + ' 唤出后纠正'} disabled={!session?.canCorrect} onClick={() => { void callHost<{ token: string }>('session.correct').then(value => setSession(previous => previous ? { ...previous, associationToken: value.token } : previous)).catch(reason => setError(errorText(reason))); }}><Link2 size={16} /></button>
+      </nav>}
       {error && <Toast key={error.id} tone="error" message={error.message} onDismiss={() => setError('')} />}
-      {!game ? failed ? <div className="dialog-empty"><p>伴侣暂时无法加载</p><button className="secondary-button" onClick={() => location.reload()}>重新加载</button></div> : <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" />正在打开伴侣</div> : <>
-        <div className="companion-records-content" hidden={page !== 'records'}><GameRecords key={game.id} gameId={game.id} passive={companionMode} /></div>
-        <CompanionBrowser key={game.id} gameName={game.name} active={page === 'search'} />
-        {page === 'ai' && <section className="companion-records companion-ai" aria-label="AI 问答"><h2>AI</h2><div><h3>AI 问答暂不可用</h3><p>模型可用后，可在这里提问并查看对话。</p></div></section>}
-        <footer className="companion-shortcuts"><CompanionOpacity key={gameId} gameId={gameId} value={overlay?.opacity ?? 100} disabled={companionMode || !overlay} onError={setError} /><small>{companionMode ? modeHint + ' 返回操作模式' : toggleHint + ' 唤出／收起 · ' + modeHint + ' 切换模式'}</small></footer>
-      </>}
+      <div className="companion-body">
+        {!searching && <header className="companion-header companion-page-toolbar">{windowActions}</header>}
+        {!game ? failed ? <div className="dialog-empty"><p>伴侣暂时无法加载</p><button className="secondary-button" onClick={() => location.reload()}>重新加载</button></div> : <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" />正在打开伴侣</div> : <>
+          <div className="companion-records-content" hidden={page !== 'records'}><GameRecords key={game.id} gameId={game.id} passive={companionMode} /></div>
+          <CompanionBrowser key={game.id} entryId={game.id} gameName={game.name} active={searching} windowActions={searching ? windowActions : null} />
+          {page === 'ai' && <section className="companion-records companion-ai" aria-label="AI 问答"><div><h3>AI 问答暂不可用</h3></div></section>}
+        </>}
+      </div>
+      {game && <footer className="companion-shortcuts">
+        <CompanionOpacity key={gameId} gameId={gameId} value={overlay?.opacity ?? 100} disabled={companionMode || !overlay} onError={setError} />
+        <small>{companionMode ? <span>{modeHint} 返回操作模式</span> : <><span>{toggleHint} 唤出／收起</span><span>{modeHint} 切换模式</span></>}</small>
+      </footer>}
     </main>
     {collapsed && <button className="floating-entry" aria-label="展开游戏伴侣" title={'展开伴侣（' + toggleShortcut + '）'} onClick={() => { void callHost('window.show').catch(reason => setError(errorText(reason))); }}><Gamepad2 size={23} strokeWidth={1.7} /></button>}
     {session?.associationToken && <Association key={session.associationToken} token={session.associationToken} onComplete={() => setSession(previous => previous ? { ...previous, associationToken: '' } : previous)} />}
