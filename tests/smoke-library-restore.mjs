@@ -58,7 +58,7 @@ try {
   await evaluate(`document.querySelector(${JSON.stringify('button[aria-label="查看详情：' + retained.data.name + '"]')}).click()`);
   let reset = false;
   for (let attempt = 0; attempt < 60 && !reset; attempt++) {
-    reset = await evaluate(`!!document.querySelector('.game-details-modal .launch-entry') && document.querySelector('.launch-status').textContent.includes('本次尚未发送') && document.querySelector('.launch-status').textContent.includes('尚未确认')`);
+    reset = await evaluate(`!!document.querySelector('.game-details-modal .launch-entry') && document.querySelector('.launch-status').textContent.includes('未发送') && document.querySelector('.launch-status').textContent.includes('未运行')`);
     if (!reset) await new Promise(resolve => setTimeout(resolve, 100));
   }
   check('a new software session clears old request outcomes without claiming a running game', reset);

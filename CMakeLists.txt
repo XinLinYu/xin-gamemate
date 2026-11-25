@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 0.7.2 LANGUAGES C CXX)
+project(XinGameMate VERSION 0.8.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()

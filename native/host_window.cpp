@@ -64,7 +64,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   window_class.hIcon = icon_;
   window_class.hIconSm = small_icon_;
   window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  background_ = CreateSolidBrush(RGB(244, 246, 249));
+  background_ = CreateSolidBrush(RGB(12, 16, 24));
   window_class.hbrBackground = background_;
   window_class.lpszClassName = companion_ ? L"XinGameMate.CompanionWindow" : L"XinGameMate.MainWindow";
   if (!RegisterClassExW(&window_class)) {
@@ -84,7 +84,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   if (!hwnd_) { Log("window.create_failed", static_cast<int>(GetLastError())); return false; }
   placement_dpi_ = GetDpiForWindow(hwnd_);
   if (companion_) { surface_ = new OffscreenView(hwnd_); ApplyOpacity(); }
-  const BOOL dark = FALSE;
+  const BOOL dark = TRUE;
   DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
   {
     const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;

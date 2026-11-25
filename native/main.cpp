@@ -58,7 +58,7 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   CefString(&settings.log_file) = (data / L"logs" / L"cef.log").wstring();
   CefString(&settings.root_cache_path) = (data / L"cef").wstring();
   CefString(&settings.locale) = "zh-CN";
-  settings.background_color = CefColorSetARGB(255, 244, 246, 249);
+  settings.background_color = CefColorSetARGB(255, 12, 16, 24);
   if (test_mode && command->HasSwitch("gamemate-debug-port")) {
     const auto value = command->GetSwitchValue("gamemate-debug-port").ToString();
     unsigned port = 0;

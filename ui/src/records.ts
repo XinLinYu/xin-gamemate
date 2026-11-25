@@ -63,13 +63,13 @@ class Records {
         const value = draft.value;
         if (!value.title.trim() && !value.body.trim() && value.revision === 0) break;
         if (new TextEncoder().encode(value.title + value.body).length > 49152) {
-          this.draft(id, { ...draft, saving: false, error: '这条记录超过 48 KiB，请拆成多条记录后保存。' }); break;
+          this.draft(id, { ...draft, saving: false, error: '单条记录内容过长，请拆分为多条记录保存。' }); break;
         }
         this.draft(id, { ...draft, saving: true, error: '' });
         try {
           const { id: recordId, ...fields } = value;
           const params = { id: this.id, recordId, ...fields };
-          if (new TextEncoder().encode(JSON.stringify({ version: 1, method: 'records.save', params })).length > 65536) throw new Error('这条记录超出单次保存容量，请拆成多条记录后保存。');
+          if (new TextEncoder().encode(JSON.stringify({ version: 1, method: 'records.save', params })).length > 65536) throw new Error('单条记录内容过长，请拆分为多条记录保存。');
           const saved = await callHost<GameRecord>('records.save', params);
           if (this.state.removed) break;
           ++this.reading;

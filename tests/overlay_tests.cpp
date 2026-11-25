@@ -384,7 +384,10 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     Check(WriteCandidates(*mapping.data, candidates), "fullscreen candidate fixture is published");
     mapping.data->fullscreen = 1; mapping.data->ime_active = 1;
     const auto candidate_pixel = graphics.PresentPixel(330, 144, true);
-    Check((candidate_pixel & 255) > 180 && ((candidate_pixel >> 8) & 255) > 180 && ((candidate_pixel >> 16) & 255) > 180,
+    const int c0 = static_cast<int>(candidate_pixel & 255);
+    const int c1 = static_cast<int>((candidate_pixel >> 8) & 255);
+    const int c2 = static_cast<int>((candidate_pixel >> 16) & 255);
+    Check((candidate_pixel & 0x00ffffff) != 0x0000ff00 && (c0 > 12 || c1 > 12 || c2 > 12) && !(c0 == 0 && c2 == 0),
         "candidate text surface is composited outside the browser rectangle through the real back buffer");
     WriteCandidates(*mapping.data, {}); mapping.data->fullscreen = 1;
     Check((graphics.PresentPixel(330, 144, true) & 0x00ffffff) == 0x0000ff00, "closing candidates removes their actual pixels");

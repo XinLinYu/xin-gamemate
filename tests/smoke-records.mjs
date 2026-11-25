@@ -72,8 +72,8 @@ let main, companion;
 const list = async id => { const result = await main.call('records.list', { id }); assert.ok(result.ok, result.message); return result.data; };
 async function saved(client) { await client.wait(`document.querySelector('.record-save-state')?.textContent==='已保存'`); }
 async function openMainRecords() {
-  await main.click('.game-title'); await main.wait(`!!document.querySelector('.game-details-modal .details-actions .secondary-button') && !document.querySelector('.game-details-modal .details-actions .secondary-button').disabled`);
-  await main.click('.details-actions .secondary-button'); await main.wait(`!!document.querySelector('.game-records-modal .records-overview')`);
+  await main.click('.game-title');
+  await main.wait(`!!document.querySelector('.theater-view .records-overview')`);
 }
 async function reveal(pid, id) {
   const result = spawnSync(firstProgram, ['--reveal', String(hostPid), String(pid)], { windowsHide: true, timeout: 7000 }); assert.equal(result.status, 0);
@@ -100,17 +100,17 @@ try {
       if (phase === 'save') {
         check('empty records offer both add paths', await main.evaluate(`!!document.querySelector('input[aria-label="新待办内容"]') && document.querySelector('[aria-label="备忘录"]').textContent.includes('新建备忘录')`));
         await main.fill('input[aria-label="新待办内容"]', '寻找地下墓穴的第二把钥匙'); await main.click('button[aria-label="添加待办"]');
-        await main.wait(`document.querySelectorAll('.record-todo').length===1 && document.querySelector('.records-status').textContent.includes('已保存')`);
+        await main.wait(`document.querySelectorAll('.record-todo').length===1 && document.querySelector('.records-status').textContent.includes('已自动保存')`);
         fixture.todo = (await list(fixture.first))[0].id;
         await main.click('.record-todo-title'); await main.fill('textarea', '寻找第二把钥匙\n返回赐福点整理装备'); await saved(main);
         check('todo can be edited through the real UI', (await list(fixture.first))[0].title === '寻找第二把钥匙\n返回赐福点整理装备');
-        await main.click('.record-editor-heading .text-button'); await main.click('.record-todo > input');
+        await main.click('.record-editor-heading .text-button'); await main.click('.record-todo input[type="checkbox"]');
         await main.wait(`!!document.querySelector('.records-completed') && !document.querySelector('.records-completed').open`);
         check('completed todo is retained in the complete context', (await list(fixture.first))[0].completed);
-        await main.click('.records-completed summary'); await main.click('.records-completed .record-todo > input');
+        await main.click('.records-completed summary'); await main.click('.records-completed .record-todo input[type="checkbox"]');
         await main.wait(`document.querySelectorAll('.records-completed').length===0`);
         check('completed todo can be restored to pending', !(await list(fixture.first))[0].completed);
-        await main.click('.record-todo > input');
+        await main.click('.record-todo input[type="checkbox"]');
         await main.click('[aria-label="备忘录"] header .text-button');
         await main.fill('input[aria-label="备忘录标题"]', '地底探索路线');
         fixture.body = '第一层：从赐福向东，经过石桥。\n第二层：保留两把石剑钥匙。\n原样文本：<script>不是代码</script> "引号" \\ 路线';
@@ -164,15 +164,15 @@ try {
           check('locked database retains the unsaved editor content', await main.evaluate(`document.querySelector('textarea').value===${JSON.stringify(fixture.body)}`));
           check('failed save preserves the last committed memo', (await list(fixture.first)).find(item => item.id === fixture.memo).body === preserved);
           await main.screenshot('save-failure.png');
-          await main.click('.game-records-modal .modal-header .icon-button'); await main.wait(`!document.querySelector('dialog')`);
+          await main.click('.theater-back'); await main.wait(`!document.querySelector('.theater-view')`);
           await openMainRecords(); await main.click('.record-memos button');
-          check('closing and reopening the records dialog retains failed drafts', await main.evaluate(`document.querySelector('textarea').value===${JSON.stringify(fixture.body)} && !!document.querySelector('.record-save-error')`));
+          check('closing and reopening the records view retains failed drafts', await main.evaluate(`document.querySelector('textarea').value===${JSON.stringify(fixture.body)} && !!document.querySelector('.record-save-error')`));
         } finally { db.exec('ROLLBACK'); }
         await main.click('.record-save-error .text-button'); await saved(main);
         check('manual retry commits the original draft', (await list(fixture.first)).find(item => item.id === fixture.memo).body === fixture.body);
 
         await main.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 600, deviceScaleFactor: 1, mobile: false });
-        check('narrow record editor fits without horizontal overflow', await main.evaluate(`document.querySelector('.records-panel').scrollWidth<=document.querySelector('.records-panel').clientWidth && document.querySelector('dialog').getBoundingClientRect().right<=innerWidth`));
+        check('narrow record editor fits without horizontal overflow', await main.evaluate(`document.querySelector('.records-panel').scrollWidth<=document.querySelector('.records-panel').clientWidth && document.documentElement.scrollWidth<=innerWidth`));
         await main.screenshot('records-390.png'); await main.send('Emulation.clearDeviceMetricsOverride');
         await reveal(secondPid, fixture.second);
         check('second same-name entry starts with independent records', (await list(fixture.second)).length === 0);
@@ -190,7 +190,8 @@ try {
         await until(async () => (await webTargets()).some(target => decodeURIComponent(target.url).includes('同名游戏记录')), 'original game name search');
         const oldPage = (await webTargets()).find(target => decodeURIComponent(target.url).includes('同名游戏记录'));
         check('rename succeeds while a companion search is already open', (await main.call('library.rename', { id: fixture.first, name: '独立名称同步验收' })).ok);
-        await main.wait(`document.querySelector('.records-entry-heading strong').textContent==='独立名称同步验收'`);
+        await main.wait(`document.querySelector('.theater-title-block h1').textContent==='独立名称同步验收'`);
+        await companion.wait(`document.querySelector('.companion-shell')?.getAttribute('aria-label')==='独立名称同步验收的游戏伴侣'`);
         check('rename preserves the active companion page and search draft', await companion.evaluate(`document.querySelector('.companion-nav [aria-current]').textContent==='搜索'&&document.querySelector('input[aria-label="搜索攻略"]').value==='路线验收'`));
         check('rename preserves the current web target and URL', (await webTargets()).some(target => target.id===oldPage.id&&target.url===oldPage.url));
         await companion.click('.companion-search [type="submit"]');
@@ -215,11 +216,11 @@ try {
         await reveal(firstPid, fixture.first);
         check('software restart resets first reveal to records', await companion.evaluate(`document.querySelector('.companion-nav [aria-current]').textContent==='记录'`));
         await companion.screenshot('records-restored.png');
-        await main.click('.game-records-modal .modal-header .icon-button'); await main.wait(`!document.querySelector('dialog')`);
+        await main.click('.theater-back'); await main.wait(`!document.querySelector('.theater-view')`);
         await main.click('.game-more'); await main.click('.game-menu:popover-open [data-action="remove"]'); await main.wait(`!!document.querySelector('dialog .danger-button')`);
         await main.click('dialog .secondary-button'); await main.wait(`!document.querySelector('dialog')`);
         check('cancel entry removal preserves all records', (await list(fixture.first)).length === records.length);
-        await main.click('.game-more'); await main.click('.game-menu:popover-open [data-action="remove"]'); await main.click('dialog .danger-button'); await main.wait(`!document.querySelector('dialog') && document.querySelectorAll('.game-card').length===1`);
+        await main.click('.game-more'); await main.wait(`!!document.querySelector('.game-menu:popover-open [data-action="remove"]')`); await main.click('.game-menu:popover-open [data-action="remove"]'); await main.wait(`!!document.querySelector('dialog .danger-button')`); await main.click('dialog .danger-button'); await main.wait(`!document.querySelector('dialog') && document.querySelectorAll('.game-card').length===1`);
         check('entry removal clears typed records transactionally', db.prepare('SELECT count(*) AS n FROM game_records WHERE game_id=?').get(fixture.first).n === 0);
         check('deleted game rejects late saves', !(await main.call('records.save', { id: fixture.first, recordId: fixture.memo, kind: 'memo', title: 'late', body: 'late', completed: false, revision: 0 })).ok);
         check('removal leaves other entry records intact', (await list(fixture.second)).length === 1);
@@ -233,7 +234,9 @@ try {
   await main.call('app.quit'); console.log(`${phase}: ${checks.length} real CEF records checks passed`);
 } catch (error) {
   await main?.screenshot(phase + '-failure.png').catch(() => {});
-  await writeFile(path.join(output, phase + '-failure.json'), JSON.stringify({ error: error.stack, checks }, null, 2)); throw error;
+  const targets = await fetch(`http://127.0.0.1:${portText}/json/list`).then(r => r.json()).catch(() => []);
+  const companionLabel = await companion?.evaluate(`document.querySelector('.companion-shell')?.getAttribute('aria-label')`).catch(() => null);
+  await writeFile(path.join(output, phase + '-failure.json'), JSON.stringify({ error: error.stack, checks, companionLabel, targets }, null, 2)); throw error;
 } finally {
   for (const client of clients) { client.socket.close(); for (const task of client.pending.values()) clearTimeout(task.timer); }
 }

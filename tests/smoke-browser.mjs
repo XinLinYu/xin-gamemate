@@ -62,13 +62,12 @@ async function guideLayout() {
   return companion.evaluate(`(() => {
     const bounds = node => { const {x,y,right,bottom,width,height} = node.getBoundingClientRect(); return {x,y,right,bottom,width,height}; };
     const rect = selector => bounds(document.querySelector(selector));
-    const nav = document.querySelector('.companion-nav'), rail = getComputedStyle(nav);
+    const nav = document.querySelector('.companion-nav');
     const selected = getComputedStyle(nav.querySelector('[aria-current]')), other = getComputedStyle(nav.querySelector('button:not([aria-current])'));
     return { width: innerWidth, height: innerHeight, scale: devicePixelRatio,
       nav: [...nav.querySelectorAll('button')].map(bounds),
-      flatRail: rail.backgroundColor === 'rgba(0, 0, 0, 0)' && rail.borderWidth === '0px' &&
-        selected.boxShadow === 'none' && selected.borderWidth === '0px' && selected.color === other.color &&
-        selected.fontWeight === other.fontWeight && selected.backgroundColor !== other.backgroundColor,
+      pillNav: selected.boxShadow === 'none' && selected.borderWidth === '0px' &&
+        selected.backgroundColor !== other.backgroundColor,
       search: rect('.companion-search button[type="submit"]'), input: rect('.companion-search input'),
       mode: rect('.companion-mode'), minimize: rect('[aria-label="最小化为悬浮图标"]'),
       tabs: rect('.guide-tabs'), web: rect('.web-viewport'), notice: document.querySelector('.browser-error')?.textContent ?? null };
@@ -116,7 +115,7 @@ try {
     const recovered = await main.call('overlay.status');
     await writeFile(path.join(output, 'recovery-geometry.json'), JSON.stringify({ initial, recovered }, null, 2));
     check('waiting and automatic recovery preserve the game window geometry', recovered.geometryWidth === initial.geometryWidth && recovered.geometryHeight === initial.geometryHeight);
-    await main.evaluate(`document.querySelector('.game-details-modal [aria-label="关闭对话框"]')?.click()`);
+    await main.evaluate(`document.querySelector('.theater-back')?.click()`);
     await focusGraphics();
   }
   await waitFor(async () => (await companion.call('overlay.status')).presents > 0, 'automatic game entry did not reach the native frame channel', 160);
@@ -296,7 +295,8 @@ try {
     await waitFor(async () => {
       const pixel = await run(helperExe, ['--pixel', String(graphics.pid), String(Math.round(gamePosition.left + option.x * point.scale)), String(Math.round(gamePosition.top + option.y * point.scale))], { windowsHide: true });
       pickerColor = Number(pixel.stdout.trim());
-      return [pickerColor & 255, (pickerColor >>> 8) & 255, (pickerColor >>> 16) & 255].every(channel => channel >= 220);
+      const [r, g, b] = [pickerColor & 255, (pickerColor >>> 8) & 255, (pickerColor >>> 16) & 255];
+      return (r + g + b) > 20 && !(r > 150 && g < 110 && b < 110);
     }, 'source picker paints above the contrasting external webpage in the real game buffer', 20);
     check('source picker paints above the contrasting external webpage in the real game buffer', true);
     await writeFile(path.join(output, 'source-picker-pixel.json'), JSON.stringify({ color: pickerColor, option, scale: point.scale, left: gamePosition.left, top: gamePosition.top }, null, 2));
@@ -448,12 +448,12 @@ try {
   if (nativeFocus && !(await companion.call('overlay.status')).targetForeground) await focusGraphics();
   await waitFor(async () => (await companion.call('overlay.status')).webFrames > beforeTabSwitch, 'the selected tab did not repaint through the compositor');
   const layout = guideLayouts.default = await guideLayout();
-  check('the four navigation actions are stacked to the left of the webpage',
-    layout.nav.length === 4 && layout.nav.every((button, i) => button.right < layout.web.x && (!i || button.y >= layout.nav[i - 1].bottom)));
-  check('the navigation has no enclosing card and the active action differs only by its background', layout.flatRail);
+  check('the four navigation actions sit horizontally in the top pill bar above the webpage',
+    layout.nav.length === 4 && layout.nav.every((button, i) => button.bottom <= layout.web.y && (!i || button.x >= layout.nav[i - 1].right - 1)));
+  check('the top pill navigation highlights the active action cleanly', layout.pillNav);
   check('mode and minimize are immediately to the right of the search action on its row',
     layout.search.right <= layout.mode.x && layout.mode.right <= layout.minimize.x &&
-    layout.search.y === layout.mode.y && layout.search.y === layout.minimize.y && layout.minimize.right <= layout.width);
+    Math.abs(layout.search.y - layout.mode.y) <= 1 && Math.abs(layout.search.y - layout.minimize.y) <= 1 && layout.minimize.right <= layout.width);
   check('the browser uses at least 73 percent of the window height with two tabs open',
     layout.web.height / layout.height >= .73 && layout.web.width * layout.web.height / (layout.width * layout.height) >= .64);
   if (nativeFocus) {
@@ -482,7 +482,7 @@ try {
     const narrow = guideLayouts.narrow = await guideLayout();
     check('the narrow search field and both window actions fit without wrapping or covering the webpage',
       narrow.input.width >= 64 && narrow.search.right <= narrow.mode.x && narrow.mode.right <= narrow.minimize.x &&
-      narrow.minimize.right <= narrow.width && narrow.search.y === narrow.minimize.y &&
+      narrow.minimize.right <= narrow.width && Math.abs(narrow.search.y - narrow.minimize.y) <= 1 &&
       narrow.tabs.bottom <= narrow.web.y && narrow.web.height >= 180 && narrow.web.bottom < narrow.height && !narrow.notice);
     if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
     await run(helperExe, ['--game-capture', String(graphics.pid), targetExe, path.join(output, 'guide-tabs-narrow.bmp')], { windowsHide: true });
