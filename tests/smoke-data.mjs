@@ -74,7 +74,7 @@ try {
   check('React connects to the normal host entry', await waitFor(`document.querySelector('.app-shell')?.dataset.hostState === 'ready'`));
   const database = new DatabaseSync(path.join(profile, 'library.sqlite3'), { readOnly: true });
   try {
-    check('normal host migrates the legacy profile', database.prepare('PRAGMA user_version').get().user_version === 3);
+    check('normal host migrates the legacy profile', database.prepare('PRAGMA user_version').get().user_version === 5);
     if (phase === 'save') {
       check('new entry has no saved record', (await call('data.read', { id: first, key: 'records' })).data.value === null);
       check('first entry saves through the real bridge', (await call('data.write', { id: first, key: 'records', value: records })).ok);
@@ -110,7 +110,7 @@ try {
       const selector = 'button[aria-label="更多操作：本机启动验证"]';
       await click(selector);
       await click('.game-menu:popover-open [data-action="remove"]');
-      check('removal requires a visible confirmation', await waitFor(`document.querySelector('dialog')?.textContent.includes('全部伴侣资料')`));
+      check('removal requires a visible confirmation', await waitFor(`document.querySelector('dialog')?.textContent.includes('此条目的待办、备忘录、攻略标签页、AI 对话与摘要')`));
       await click('dialog .secondary-button');
       check('cancelling removal closes the prompt', await waitFor(`!document.querySelector('dialog')`));
       check('cancelling removal keeps saved data', (await call('data.read', { id: first, key: 'records' })).data.value === records);

@@ -66,6 +66,8 @@ class OverlaySession {
   struct Diagnostics { LONG api = 0, calls = 0, presents = 0, queue_source = 0, queue_pending = 0, render_error = 0, initialization_error = 0; } diagnostics_;
   std::optional<GameProcess> attempted_target_;
   bool retry_on_foreground_ = false;
+  unsigned transient_retries_ = 0;
+  ULONGLONG retry_after_ = 0;
   bool hotkeys_ = false;
   ULONGLONG attach_started_ = 0;
   ULONGLONG presentation_wait_ = 0, poll_tick_ = 0;

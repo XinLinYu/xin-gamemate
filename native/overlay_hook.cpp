@@ -458,14 +458,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   return CallWindowProcW(original_window_proc, window, message, wparam, lparam);
 }
 LRESULT CALLBACK InstallOnWindow(int code, WPARAM wparam, LPARAM lparam) {
-  if (code >= 0 && install_requested.load()) {
+  if (code >= 0 && install_requested.load() && !subclass_installed.load()) {
     const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
     if (message->hwnd == target_window && message->message == ime_message && message->wParam == 100) {
       // Both replacing the procedure and saving the previous procedure happen
       // on the owning UI thread, so it cannot dispatch into a half-installed hook.
-      original_window_proc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(target_window, GWLP_WNDPROC));
-      const auto previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(target_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WindowProc)));
-      if (previous) { original_window_proc = previous; subclass_window = target_window; subclass_installed = true; }
+      const auto current = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(target_window, GWLP_WNDPROC));
+      if (current && current != WindowProc) {
+        original_window_proc = current;
+        const auto previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(target_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WindowProc)));
+        if (previous && previous != WindowProc) { original_window_proc = previous; subclass_window = target_window; subclass_installed = true; }
+      }
     }
   }
   return CallNextHookEx(nullptr, code, wparam, lparam);
@@ -779,16 +782,30 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
     HMODULE module = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(InstallOnWindow), &module);
     subclass_installed = false; install_requested = true;
-    const HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, InstallOnWindow, module, GetWindowThreadProcessId(target_window, nullptr));
-    DWORD_PTR response = 0;
-    if (hook) { SendMessageTimeoutW(target_window, ime_message, 100, 0, SMTO_ABORTIFHUNG, 1000, &response); UnhookWindowsHookEx(hook); }
+    const DWORD target_thread = GetWindowThreadProcessId(target_window, nullptr);
+    const HHOOK hook = target_thread ? SetWindowsHookExW(WH_CALLWNDPROC, InstallOnWindow, module, target_thread) : nullptr;
+    DWORD last_error = hook ? 0 : GetLastError();
+    if (hook) {
+      // Newly launched games (e.g. Unity) often block their UI thread for a few seconds during startup loading.
+      for (unsigned attempt = 0; attempt < 16 && !subclass_installed.load() && Read(shared->alive) && IsWindow(target_window); ++attempt) {
+        DWORD_PTR response = 0;
+        SetLastError(ERROR_SUCCESS);
+        if (SendMessageTimeoutW(target_window, ime_message, 100, 0, SMTO_NORMAL, 500, &response)) {
+          if (subclass_installed.load()) break;
+        } else {
+          last_error = GetLastError();
+        }
+      }
+      UnhookWindowsHookEx(hook);
+    }
     install_requested = false;
     ok = subclass_installed.load();
+    if (!ok && !initialization_error) initialization_error = last_error ? static_cast<LONG>(last_error) : ERROR_TIMEOUT;
     subclassed = ok;
   }
   if (ok) {
     shared_state = shared;
-    DWORD_PTR response = 0; SendMessageTimeoutW(target_window, ime_message, 1, 0, SMTO_ABORTIFHUNG, 1000, &response);
+    DWORD_PTR response = 0; SendMessageTimeoutW(target_window, ime_message, 1, 0, SMTO_NORMAL, 1000, &response);
     ok = MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
   }
   InterlockedExchange(&shared->error, ok ? 0 : initialization_error ? initialization_error : ERROR_NOT_SUPPORTED);

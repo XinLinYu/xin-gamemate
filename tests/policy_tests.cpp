@@ -38,6 +38,24 @@ int main() {
   for (const char* method : {"records.list", "records.save", "records.remove"}) check(IsAllowedMethod(method), method);
   for (const char* method : {"records.execute", "records.clearAll"}) check(!IsAllowedMethod(method), method);
   for (const char* method : {"credentials.read", "credentials.use", "data.execute"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"models.providers", "models.list", "models.save", "models.remove", "models.setDefault", "models.test"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"models.secret", "models.readKey", "models.rawHttp", "models.exec"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"ai.conversations", "ai.turns", "ai.create", "ai.rename", "ai.selectModel", "ai.send", "ai.retry", "ai.stop", "ai.deleteConversation", "ai.openSource"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"ai.rawRequest", "ai.openExternal", "ai.clearAll", "ai.readKey"}) check(!IsAllowedMethod(method), method);
+  for (const char* provider : {"deepseek", "glm", "qwen", "doubao"}) check(IsModelProvider(provider), provider);
+  for (const char* provider : {"", "openai", "DEEPSEEK", "custom"}) check(!IsModelProvider(provider), "unsupported provider rejected");
+  for (const char* status : {"unverified", "verified", "no_web_search", "failed"}) check(IsModelVerifyStatus(status), status);
+  for (const char* status : {"", "ok", "pending"}) check(!IsModelVerifyStatus(status), "invalid verify status rejected");
+  for (const char* url : {"https://api.deepseek.com", "https://open.bigmodel.cn/api/paas/v4", "https://dashscope.aliyuncs.com/", "https://ark.cn-beijing.volces.com/api/v3", "https://proxy.example.com:8443/v1"}) {
+    check(IsValidModelBaseUrl(url), url);
+  }
+  for (const char* url : {"", "http://api.deepseek.com", "http://127.0.0.1:8080", "https://user:pass@api.deepseek.com", "https://api.deepseek.com?key=1", "https://api.deepseek.com#frag", "https://api.deepseek.com/../v1", "https://api.deepseek.com//v1", "https://api.deepseek.com:0", "https://api.deepseek.com:70000", "https://api.deepseek.com/a b", "file:///etc/passwd"}) {
+    check(!IsValidModelBaseUrl(url, false), "invalid model base URL rejected in production mode");
+  }
+  check(IsValidModelBaseUrl("http://127.0.0.1:19450/deepseek", true), "loopback HTTP allowed only in explicit test mode");
+  check(!IsValidModelBaseUrl("http://example.com/v1", true), "non-loopback HTTP stays rejected even in test mode");
+  check(!IsValidModelBaseUrl("http://localhost:8080/v1", true), "localhost HTTP stays rejected even in test mode");
+  check(NormalizeModelBaseUrl("https://api.deepseek.com///") == "https://api.deepseek.com", "trailing slashes normalized");
   for (const char* method : {"session.status", "session.current", "session.page", "session.correct", "session.candidate", "session.bind", "session.cancel"}) check(IsAllowedMethod(method), method);
   for (const char* method : {"session.attachPid", "session.exec", "session.bindPath", "session.addCurrent"}) check(!IsAllowedMethod(method), method);
   for (const char* path : {"../logs/host.log", "assets/../secret.js", "assets/%2e%2e/secret.js",

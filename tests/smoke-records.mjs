@@ -84,7 +84,7 @@ try {
   companion = await connect('#entry');
   const db = new DatabaseSync(path.join(profile, 'library.sqlite3'));
   try {
-    check('version one profile upgrades through normal host startup', db.prepare('PRAGMA user_version').get().user_version === 3);
+    check('version one profile upgrades through normal host startup', db.prepare('PRAGMA user_version').get().user_version === 5);
     if (phase === 'final') {
       check('removed entry remains absent after another full restart', !(await main.call('library.list')).data.some(game => game.id === fixture.first));
       check('other same-name entry retains its memo after removal and restart', (await list(fixture.second))[0].body === '第二份安装的独立进度');

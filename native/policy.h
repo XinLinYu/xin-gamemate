@@ -7,7 +7,7 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "0.8.0-alpha";
+inline constexpr char kVersion[] = "0.9.0-alpha";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));
@@ -53,6 +53,12 @@ inline bool IsAllowedMethod(std::string_view method) {
          method == "data.read" || method == "data.write" || method == "credentials.status" ||
          method == "records.list" || method == "records.save" || method == "records.remove" ||
          method == "credentials.save" || method == "credentials.remove" ||
+         method == "models.providers" || method == "models.list" || method == "models.save" ||
+         method == "models.remove" || method == "models.setDefault" || method == "models.test" ||
+         method == "ai.conversations" || method == "ai.turns" || method == "ai.create" ||
+         method == "ai.rename" || method == "ai.selectModel" || method == "ai.send" ||
+         method == "ai.retry" || method == "ai.stop" || method == "ai.deleteConversation" ||
+         method == "ai.openSource" ||
          method == "session.status" || method == "session.current" || method == "session.page" ||
          method == "session.correct" || method == "session.candidate" || method == "session.bind" ||
          method == "session.cancel";
@@ -92,5 +98,58 @@ inline bool IsDataKey(std::string_view key) {
           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) return false;
   }
   return true;
+}
+
+inline bool IsModelProvider(std::string_view provider) {
+  return provider == "deepseek" || provider == "glm" || provider == "qwen" || provider == "doubao";
+}
+
+inline bool IsModelVerifyStatus(std::string_view status) {
+  return status == "unverified" || status == "verified" || status == "no_web_search" || status == "failed";
+}
+
+inline bool IsValidModelBaseUrl(std::string_view url, bool allow_loopback_http = false) {
+  if (url.empty() || url.size() > 512) return false;
+  for (const unsigned char c : url) {
+    if (c <= 0x20 || c >= 0x7F) return false;
+  }
+  std::string_view rest;
+  bool is_http = false;
+  if (url.starts_with("https://")) {
+    rest = url.substr(8);
+  } else if (allow_loopback_http && url.starts_with("http://")) {
+    rest = url.substr(7);
+    is_http = true;
+  } else {
+    return false;
+  }
+  if (rest.empty() || rest.find('?') != rest.npos || rest.find('#') != rest.npos || rest.find('\\') != rest.npos) return false;
+  const auto slash = rest.find('/');
+  const auto authority = slash == rest.npos ? rest : rest.substr(0, slash);
+  const auto path = slash == rest.npos ? std::string_view{} : rest.substr(slash);
+  if (authority.empty() || authority.find('@') != authority.npos) return false;
+  std::string_view host = authority;
+  if (const auto colon = authority.rfind(':'); colon != authority.npos) {
+    host = authority.substr(0, colon);
+    const auto port_text = authority.substr(colon + 1);
+    if (port_text.empty() || port_text.size() > 5 || port_text.find_first_not_of("0123456789") != port_text.npos) return false;
+    unsigned port = 0;
+    for (const char c : port_text) port = port * 10 + static_cast<unsigned>(c - '0');
+    if (port == 0 || port > 65535) return false;
+  }
+  if (host.empty() || host.front() == '.' || host.back() == '.' || host.find("..") != host.npos) return false;
+  for (const unsigned char c : host) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '.')) return false;
+  }
+  if (is_http && host != "127.0.0.1") return false;
+  if (path.find("..") != path.npos || path.find("//") != path.npos) return false;
+  return true;
+}
+
+inline std::string NormalizeModelBaseUrl(std::string_view url) {
+  std::string result(url);
+  while (result.size() > 8 && result.back() == '/') result.pop_back();
+  return result;
 }
 }  // namespace gamemate

@@ -76,6 +76,112 @@ export interface ShortcutPreferences {
   modeError: string;
 }
 
+export type ModelProviderId = 'deepseek' | 'glm' | 'qwen' | 'doubao';
+export type ModelVerifyStatus = 'unverified' | 'verified' | 'no_web_search' | 'failed';
+
+export interface ProviderRegionSpec {
+  id: string;
+  label: string;
+  baseUrl: string;
+}
+
+export interface ProviderModelPreset {
+  id: string;
+  label: string;
+  contextWindow: number;
+  outputReserve: number;
+  note: string;
+}
+
+export interface ProviderSpec {
+  id: ModelProviderId;
+  label: string;
+  defaultBaseUrl: string;
+  regions: ProviderRegionSpec[];
+  recommendedModels: ProviderModelPreset[];
+  modelPlaceholder: string;
+  baseUrlHint: string;
+  webSearchNote: string;
+}
+
+export interface ModelConfig {
+  id: string;
+  name: string;
+  provider: ModelProviderId;
+  model: string;
+  baseUrl: string;
+  contextWindow: number;
+  outputReserve: number;
+  verifyStatus: ModelVerifyStatus;
+  verifyMessage: string;
+  verifiedAt: string;
+  hasCredential: boolean;
+  isDefault: boolean;
+  customBaseUrl: boolean;
+}
+
+export interface ModelsListResponse {
+  defaultId: string;
+  items: ModelConfig[];
+}
+
+export interface ModelSaveResponse extends ModelsListResponse {
+  saved: ModelConfig;
+}
+
+export interface ModelTestResponse {
+  item: ModelConfig | null;
+  status: ModelVerifyStatus;
+  message: string;
+  sourceCount: number;
+  stale: boolean;
+}
+
+export interface AiSourceCitation {
+  title: string;
+  url: string;
+}
+
+export interface AiConversation {
+  id: string;
+  gameId: string;
+  title: string;
+  modelConfigId: string;
+  hasSummary: boolean;
+  summaryThroughTurnId: string;
+  createdAt: string;
+  updatedAt: string;
+  turnCount: number;
+  generating: boolean;
+}
+
+export type AiTurnStatus = 'streaming' | 'completed' | 'failed' | 'interrupted';
+export type AiTurnStage = '' | 'preparing' | 'summarizing' | 'searching' | 'answering';
+
+export interface AiTurn {
+  id: string;
+  conversationId: string;
+  gameId: string;
+  question: string;
+  answer: string;
+  reasoning: string;
+  sources: AiSourceCitation[];
+  status: AiTurnStatus;
+  stage: AiTurnStage;
+  errorCode: string;
+  errorMessage: string;
+  provider: string;
+  model: string;
+  modelName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiSendResponse {
+  conversation: AiConversation;
+  turn: AiTurn;
+}
+
 type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
   'window.opacity' | 'window.layout' |
@@ -84,6 +190,9 @@ type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'library.open' | 'library.remove' | 'library.get' | 'settings.get' | 'settings.set' |
   'browser.open' | 'browser.bounds' | 'browser.action' | 'browser.status' | 'overlay.status' | 'overlay.mode' |
   'data.read' | 'data.write' | 'credentials.status' | 'credentials.save' | 'credentials.remove' |
+  'models.providers' | 'models.list' | 'models.save' | 'models.remove' | 'models.setDefault' | 'models.test' |
+  'ai.conversations' | 'ai.turns' | 'ai.create' | 'ai.rename' | 'ai.selectModel' | 'ai.send' |
+  'ai.retry' | 'ai.stop' | 'ai.deleteConversation' | 'ai.openSource' |
   'records.list' | 'records.save' | 'records.remove' |
   'session.status' | 'session.current' | 'session.page' | 'session.correct' |
   'session.candidate' | 'session.bind' | 'session.cancel';
@@ -131,7 +240,7 @@ export function callHost<T = void>(method: HostMethod, params?: Record<string, u
     const timer = method === 'library.pickManual' || method === 'library.pickSteam' || method === 'library.open' ? undefined : window.setTimeout(() => {
       window.gamemateQueryCancel?.(id);
       reject(new Error('响应超时，请稍后重试。'));
-    }, method === 'library.scanSteam' ? 60000 : 10000);
+    }, method === 'library.scanSteam' ? 60000 : method === 'models.test' ? 45000 : 10000);
     id = query({
       request: JSON.stringify({ version: 1, method, ...(params ? { params } : {}) }),
       persistent: false,

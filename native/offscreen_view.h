@@ -20,6 +20,7 @@ class OffscreenView final : public CefRenderHandler {
   void SetFrameSink(std::function<void(const void*, int, int)> sink);
   void RepublishFrame();
   void SetImeSink(std::function<void(int, int)> sink) { ime_sink_ = std::move(sink); }
+  void SetWebZoomHandler(std::function<void(int)> handler) { web_zoom_handler_ = std::move(handler); }
   void SetInteraction(bool enabled);
   void SetCollapsed(bool collapsed);
   void Paint(HDC dc);
@@ -71,6 +72,7 @@ class OffscreenView final : public CefRenderHandler {
   CefRefPtr<CefBrowser> mouse_capture_;
   std::function<void(const void*, int, int)> sink_;
   std::function<void(int, int)> ime_sink_;
+  std::function<void(int)> web_zoom_handler_;
   IMPLEMENT_REFCOUNTING(OffscreenView);
 };
 }

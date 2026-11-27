@@ -75,8 +75,8 @@ bool HostWindow::Create(HINSTANCE instance) {
   GetCursorPos(&cursor);
   MONITORINFO monitor{sizeof(monitor)};
   GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
-  const int width = std::min(MulDiv(companion_ ? 640 : 1280, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
-  const int height = std::min(MulDiv(companion_ ? 480 : 1000, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
+  const int width = std::min(MulDiv(companion_ ? kDefaultCompanionWidthDip : 1280, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
+  const int height = std::min(MulDiv(companion_ ? kDefaultCompanionHeightDip : 1000, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
   hwnd_ = CreateWindowExW(companion_ ? WS_EX_TOPMOST | WS_EX_LAYERED : 0, window_class.lpszClassName, L"Xin GameMate", (WS_OVERLAPPEDWINDOW & ~WS_CAPTION) | WS_POPUP | WS_CLIPCHILDREN,
                          monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2,
                          monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
@@ -230,6 +230,21 @@ void HostWindow::LibraryChanged(bool metadata_failed, bool metadata_complete) {
       (metadata_failed ? "true" : "false") + ",metadataComplete:" + (metadata_complete ? "true" : "false") + "}}));";
   ExecuteUiScript(script.c_str());
 }
+void HostWindow::ModelsChanged() {
+  ExecuteUiScript("window.dispatchEvent(new CustomEvent('gamemate-models-changed'));");
+}
+void HostWindow::AiChanged(const std::string& game_id, const std::string& conversation_id) {
+  if (!IsEntryId(game_id)) return;
+  if (!conversation_id.empty() && !IsEntryId(conversation_id)) return;
+  const auto script = "window.dispatchEvent(new CustomEvent('gamemate-ai-changed',{detail:{gameId:'" + game_id +
+      "',conversationId:'" + conversation_id + "'}}));";
+  ExecuteUiScript(script.c_str());
+}
+void HostWindow::BrowserZoomChanged(int percent) {
+  const auto script = "window.dispatchEvent(new CustomEvent('gamemate-browser-zoom',{detail:{zoomPercent:" +
+      std::to_string(percent) + "}}));";
+  ExecuteUiScript(script.c_str());
+}
 
 void HostWindow::ReportWindowError(const char* event) {
   Log(event, GetLastError());
@@ -266,6 +281,7 @@ void HostWindow::SavePlacement() {
     settings_.desktop = {bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, dpi, true};
   }
   library_->data().WriteEntry(entry_id_, "window.settings", EncodeCompanionSettings(settings_));
+  settings_.migrated_legacy_default = false;
   settings_error_.clear();
 }
 void HostWindow::ApplyOpacity() {
@@ -308,7 +324,16 @@ void HostWindow::RestorePlacement() {
   if (game_target_) {
     const auto& p = settings_.game;
     const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
-    SetGameBounds({p.left, p.top, p.left + MulDiv(p.width, dpi, p.dpi), p.top + MulDiv(p.height, dpi, p.dpi)}, false);
+    if (p.saved) {
+      SetGameBounds({p.left, p.top, p.left + MulDiv(p.width, dpi, p.dpi), p.top + MulDiv(p.height, dpi, p.dpi)}, false);
+    } else {
+      RECT area{};
+      if (GetClientRect(game_target_, &area) && area.right > 0 && area.bottom > 0) {
+        SetGameBounds(DefaultCompanionBounds(area, dpi, true), settings_.migrated_legacy_default);
+      } else {
+        SetGameBounds({p.left, p.top, p.left + MulDiv(kDefaultCompanionWidthDip, dpi, 96), p.top + MulDiv(kDefaultCompanionHeightDip, dpi, 96)}, false);
+      }
+    }
     return;
   }
   RECT current{}; GetWindowRect(hwnd_, &current);
@@ -317,14 +342,13 @@ void HostWindow::RestorePlacement() {
   MONITORINFO monitor{sizeof(monitor)};
   if (!GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor)) throw std::runtime_error("无法读取显示区域，请重试。");
   const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
-  if (p.saved) { bounds.right = bounds.left + MulDiv(p.width, dpi, p.dpi); bounds.bottom = bounds.top + MulDiv(p.height, dpi, p.dpi); }
-  else {
-    const LONG width = MulDiv(640, dpi, 96), height = MulDiv(480, dpi, 96);
-    bounds.left = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2;
-    bounds.top = monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2;
-    bounds.right = bounds.left + width; bounds.bottom = bounds.top + height;
+  if (p.saved) {
+    bounds.right = bounds.left + MulDiv(p.width, dpi, p.dpi);
+    bounds.bottom = bounds.top + MulDiv(p.height, dpi, p.dpi);
+    bounds = FitCompanionBounds(bounds, monitor.rcWork, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
+  } else {
+    bounds = DefaultCompanionBounds(monitor.rcWork, dpi, false);
   }
-  bounds = FitCompanionBounds(bounds, monitor.rcWork, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
   expanded_bounds_ = bounds;
   if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); bounds.left += entry_offset_.x; bounds.top += entry_offset_.y; bounds.right = bounds.left + size; bounds.bottom = bounds.top + size; }
   if (!SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE))

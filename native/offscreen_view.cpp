@@ -259,6 +259,11 @@ void OffscreenView::SendInput(const overlay::Input& input) {
   if (!target) return;
   if (click) mouse_capture_ = target;
   if (target == web_browser_) { event.x -= bounds.x; event.y -= bounds.y; }
+  if (input.message == WM_MOUSEWHEEL && target == web_browser_ && (input.modifiers & EVENTFLAG_CONTROL_DOWN) && web_zoom_handler_) {
+    const int delta = GET_WHEEL_DELTA_WPARAM(input.wparam);
+    if (delta != 0) web_zoom_handler_(delta > 0 ? 10 : -10);
+    return;
+  }
   if (input.message == WM_MOUSEMOVE || input.message == WM_MOUSELEAVE) target->GetHost()->SendMouseMoveEvent(event, input.message == WM_MOUSELEAVE);
   else if (input.message == WM_MOUSEWHEEL || input.message == WM_MOUSEHWHEEL) target->GetHost()->SendMouseWheelEvent(event, input.message == WM_MOUSEHWHEEL ? GET_WHEEL_DELTA_WPARAM(input.wparam) : 0, input.message == WM_MOUSEWHEEL ? GET_WHEEL_DELTA_WPARAM(input.wparam) : 0);
   else {

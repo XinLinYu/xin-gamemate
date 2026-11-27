@@ -82,7 +82,7 @@ void OverlaySession::SetShortcut(const std::string& key, const std::string& valu
   Log("companion.hotkey_changed");
 }
 void OverlaySession::Select(HostWindow& desktop, const GameEntry& entry) {
-  if (selected_id_ != entry.id) { selected_id_ = entry.id; diagnostics_ = {}; if (!shared_ || !overlay::Read(shared_->alive)) attempted_target_.reset(); }
+  if (selected_id_ != entry.id) { selected_id_ = entry.id; diagnostics_ = {}; if (!shared_ || !overlay::Read(shared_->alive)) { attempted_target_.reset(); transient_retries_ = 0; retry_after_ = 0; } }
   host_ = &desktop; desktop_ = desktop.handle();
   const auto surface = desktop.surface();
   allowed_target_.clear(); allow_directory_ = false;
@@ -231,7 +231,10 @@ void OverlaySession::Toggle(HWND target, bool test_target) {
 void OverlaySession::Connect(const GameProcess& captured) {
   const auto foreground = captured.window;
   const bool interactive = interactive_;
+  const bool same_target = attempted_target_ && attempted_target_->pid == captured.pid && attempted_target_->created == captured.created && attempted_target_->window == captured.window;
   Stop();
+  if (!same_target) transient_retries_ = 0;
+  retry_after_ = 0;
   attempted_target_ = captured; retry_on_foreground_ = false; diagnostics_ = {};
   interactive_ = interactive;
   if (!GameSessions::IsCurrent(captured)) { std::lock_guard lock(mutex_); error_ = "原游戏进程已变化，请重新唤出。"; return; }
@@ -316,7 +319,7 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   if (!remote_parameter_ || !WriteProcessMemory(process_, remote_parameter_, mapping_name.c_str(), name_bytes, nullptr)) throw AttachFailure("worker_parameter", GetLastError(), "无法建立覆盖通道。");
   remote_thread_ = CreateRemoteThread(process_, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(module + offset), remote_parameter_, 0, nullptr);
   if (!remote_thread_) throw AttachFailure("start_worker", GetLastError(), "无法启动覆盖组件，接入未完成。");
-  for (unsigned attempt = 0; attempt < 400 && overlay::Read(shared_->alive); ++attempt) {
+  for (unsigned attempt = 0; attempt < 1200 && overlay::Read(shared_->alive); ++attempt) {
     const auto ready = overlay::Read(shared_->ready);
     if (ready == 1) { PostMessageW(window_, WM_APP + 1, 0, 0); return; }
     if (ready == -1 || WaitForSingleObject(remote_thread_, 0) == WAIT_OBJECT_0) break;
@@ -343,18 +346,35 @@ void OverlaySession::Poll() {
     last_foreground_ = foreground;
     if (foreground_changed_) foreground_changed_(foreground);
   }
-  if (!shared_ || !surface_) return;
+  if (!shared_) {
+    if (retry_after_ && foreground_ && attempted_target_ && GetTickCount64() >= retry_after_) {
+      const auto target = *attempted_target_;
+      retry_after_ = 0;
+      if (GameSessions::IsCurrent(target) && GetAncestor(GetForegroundWindow(), GA_ROOT) == target.window && MatchesProcess(target, false)) {
+        Connect(target);
+      }
+    }
+    return;
+  }
+  if (!surface_) return;
   const auto now = GetTickCount64();
   if (foreground_ && visible_ && overlay::Read(shared_->ready) == 1 && overlay::ValidSize(shared_->width, shared_->height)) presentation_wait_ += now - poll_tick_;
   poll_tick_ = now;
   // A contended shared buffer must not discard the final, static paint (for
   // example the last resize frame). Republish the view's latest owned pixels.
   if (frame_pending_) surface_->RepublishFrame();
-  bool presenting = false, failed = false; std::string failure_message;
-  { std::lock_guard lock(mutex_); presenting = phase_ == "attached"; failed = phase_ == "failed"; failure_message = error_; }
+  bool presenting = false, failed = false; std::string failure_message, failure_stage; int failure_code = 0;
+  { std::lock_guard lock(mutex_); presenting = phase_ == "attached"; failed = phase_ == "failed"; failure_message = error_; failure_stage = failure_stage_; failure_code = failure_code_; }
   if (failed) {
     const bool visible = visible_; Stop(); if (visible) RequestCollapse(true);
-    std::lock_guard lock(mutex_); phase_ = "failed"; error_ = failure_message; return;
+    std::lock_guard lock(mutex_); phase_ = "failed"; error_ = failure_message; failure_stage_ = failure_stage; failure_code_ = failure_code;
+    if (failure_stage == "install_hooks" && (failure_code == ERROR_TIMEOUT || failure_code == WAIT_TIMEOUT) && transient_retries_ < 3) {
+      ++transient_retries_;
+      retry_after_ = GetTickCount64() + 2500;
+    } else {
+      retry_after_ = 0;
+    }
+    return;
   }
   if (presenting && (!overlay::Read(shared_->alive) || !IsWindow(reinterpret_cast<HWND>(shared_->target_window)))) {
     const bool visible = visible_; Stop(); if (visible) RequestCollapse(true); return;
@@ -367,7 +387,7 @@ void OverlaySession::Poll() {
   {
     std::lock_guard lock(mutex_);
     if ((phase_ == "attaching" || phase_ == "waiting") && overlay::Read(shared_->presents) > 0 && !failure) {
-      phase_ = "attached"; error_.clear(); failure_stage_.clear(); failure_code_ = 0;
+      phase_ = "attached"; error_.clear(); failure_stage_.clear(); failure_code_ = 0; transient_retries_ = 0; retry_after_ = 0;
       ShowWindow(desktop_, SW_HIDE); visibility_changed_(foreground_ && visible_ && !collapsed_); LogState("overlay.presenting");
     } else if (phase_ == "attaching" && presentation_wait_ > 8000) {
       phase_ = "waiting"; failure_code_ = WAIT_TIMEOUT;

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, Copy, FolderOpen, LoaderCircle, Pencil, Pin, PinOff, Play, Trash2 } from 'lucide-react';
+import { ArrowLeft, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, Copy, FolderOpen, LoaderCircle, NotebookPen, Pencil, Pin, PinOff, Play, Sparkles, Trash2 } from 'lucide-react';
 import { callHost } from './host';
 import type { GameDetails, GameEntry, OverlayStatus, PlaySession } from './host';
 import { GameRecords } from './GameRecords';
+import { TheaterAiHistory } from './TheaterAiHistory';
 import { monogramInitial, monogramTone } from './ambientColor';
 import type { GameAction } from './GameMenu';
 
@@ -65,8 +66,13 @@ export function TheaterView({
   const [attempt, setAttempt] = useState(0);
   const [failedCover, setFailedCover] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [rightTab, setRightTab] = useState<'records' | 'ai'>('records');
   const copyTimer = useRef<number | undefined>(undefined);
   const connection = overlay?.entryId === game.id ? overlay : null;
+
+  useEffect(() => {
+    setRightTab('records');
+  }, [game.id]);
 
   useEffect(() => {
     setFailedCover(false);
@@ -232,7 +238,27 @@ export function TheaterView({
       </div>
 
       <div className="theater-right">
-        <GameRecords key={game.id} gameId={game.id} />
+        <div className="theater-right-tabs" role="tablist" aria-label="右侧工作区视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={rightTab === 'records'}
+            className={rightTab === 'records' ? 'active' : ''}
+            onClick={() => setRightTab('records')}
+          >
+            <NotebookPen size={14} />记录
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={rightTab === 'ai'}
+            className={rightTab === 'ai' ? 'active' : ''}
+            onClick={() => setRightTab('ai')}
+          >
+            <Sparkles size={14} />AI 历史
+          </button>
+        </div>
+        {rightTab === 'records' ? <GameRecords key={game.id} gameId={game.id} /> : <TheaterAiHistory key={game.id} gameId={game.id} />}
       </div>
     </div>
   </section>;

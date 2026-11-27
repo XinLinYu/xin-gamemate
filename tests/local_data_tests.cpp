@@ -72,7 +72,7 @@ int main() {
       auto& data = library.data();
       check(library.List().size() == 2, "legacy migration preserves both stable IDs");
       check(library.Preference("view", "grid") == "list", "legacy migration preserves preferences");
-      check(Count(data.database(), "PRAGMA user_version") == 3, "migration records schema version");
+      check(Count(data.database(), "PRAGMA user_version") == 5, "migration records schema version");
       check(Count(data.database(), "PRAGMA foreign_keys") == 1, "foreign key enforcement is enabled");
       check(!data.ReadEntry(first, "records"), "missing entry data is an explicit empty state");
       data.WriteEntry(first, "records", records);
@@ -184,7 +184,43 @@ int main() {
       data.RemoveCredential("model-main");
       data.RemoveCredential("model-main");
       check(!data.HasCredential("model-main"), "credential removal is idempotent");
+
+      // Module 10 model configurations storage, verification reset, default clearing & DPAPI cleanup.
+      check(data.ListModelConfigs().empty() && data.DefaultModelConfigId().empty(), "model configs start empty");
+      rejects([&] { data.SaveModelConfig({"", "No Key", "deepseek", "deepseek-flash", "https://api.deepseek.com", 128000, 8192}, std::nullopt); }, "creating model config without secret is rejected");
+      rejects([&] { data.SaveModelConfig({"", "Http URL", "deepseek", "deepseek-flash", "http://127.0.0.1:8080", 128000, 8192}, "sk-test"); }, "http URL rejected outside test mode");
+      rejects([&] { data.SaveModelConfig({"", "Bad Output", "deepseek", "deepseek-flash", "https://api.deepseek.com", 8192, 8192}, "sk-test"); }, "output reserve >= context window rejected");
+      const std::string model_secret_1 = "sk-module10-deepseek-fixture-secret";
+      const std::string model_secret_2 = "sk-module10-qwen-fixture-secret";
+      const std::string model_secret_3 = "sk-module10-deepseek-replaced-secret";
+      auto cfg1 = data.SaveModelConfig({"", "DeepSeek Flash", "deepseek", "deepseek-flash", "https://api.deepseek.com/", 128000, 8192}, model_secret_1);
+      auto cfg2 = data.SaveModelConfig({"", "Qwen Beijing", "qwen", "qwen-plus", "https://dashscope.aliyuncs.com", 131072, 8192}, model_secret_2);
+      check(!cfg1.id.empty() && cfg1.base_url == "https://api.deepseek.com" && cfg1.verify_status == "unverified" && cfg1.has_credential, "created model config normalizes URL and starts unverified");
+      check(data.HasCredential(gamemate::ModelCredentialId(cfg1.id)), "model config stores dedicated DPAPI credential");
+      data.SetDefaultModelConfigId(cfg1.id);
+      check(data.DefaultModelConfigId() == cfg1.id, "global default model config can be set");
+      check(data.UpdateModelVerification(cfg1.id, cfg1.config_revision, "verified", "verified ok", "2026-11-26T00:00:00Z"), "matching revision updates verification status");
+      auto renamed = cfg1;
+      renamed.name = "DeepSeek 主力";
+      renamed.context_window = 64000;
+      renamed = data.SaveModelConfig(renamed, std::nullopt);
+      check(renamed.verify_status == "verified" && renamed.config_revision == cfg1.config_revision, "editing name or context window preserves verification state");
+      auto changed_model = renamed;
+      changed_model.model = "deepseek-v4-pro";
+      changed_model = data.SaveModelConfig(changed_model, std::nullopt);
+      check(changed_model.verify_status == "unverified" && changed_model.config_revision == cfg1.config_revision + 1, "editing model ID resets verification state and advances revision");
+      check(!data.UpdateModelVerification(cfg1.id, cfg1.config_revision, "verified", "stale", "2026-11-26T00:00:01Z"), "stale verification write-back is rejected");
+      check(data.UpdateModelVerification(cfg1.id, changed_model.config_revision, "verified", "fresh ok", "2026-11-26T00:00:02Z"), "current revision verification succeeds");
+      auto replaced_key = data.SaveModelConfig(changed_model, model_secret_3);
+      check(replaced_key.verify_status == "unverified" && replaced_key.config_revision == changed_model.config_revision + 1, "replacing API key resets verification state");
+      data.UseCredential(gamemate::ModelCredentialId(cfg1.id), [&](std::string_view value) { check(value == model_secret_3, "updated model credential decrypts to new key"); });
+      data.RemoveModelConfig(cfg1.id);
+      check(!data.FindModelConfig(cfg1.id).has_value() && !data.HasCredential(gamemate::ModelCredentialId(cfg1.id)), "removing model config removes its dedicated DPAPI credential");
+      check(data.DefaultModelConfigId().empty(), "removing default model config clears default without auto-switching to another config");
+      check(data.ListModelConfigs().size() == 1 && data.ListModelConfigs()[0].id == cfg2.id, "removing one model config preserves other configs");
+      data.RemoveModelConfig(cfg2.id);
     }
+    check(Read(profile / L"library.sqlite3").find("sk-module10-") == std::string::npos, "database never stores plaintext model API keys");
     check(Read(profile / L"library.sqlite3").find(secret) == std::string::npos && Read(profile / L"library.sqlite3").find(replacement) == std::string::npos, "database never contains plaintext credentials");
     check(Read(root / L"host.log").find(secret) == std::string::npos && Read(root / L"host.log").find(replacement) == std::string::npos, "failure logs never contain credential plaintext");
     {
@@ -207,14 +243,73 @@ int main() {
       gamemate::LocalData data(version2);
       gamemate::Execute(data.database(), "INSERT INTO games(id,name,source,launch,identity) VALUES('11111111-1111-4111-8111-111111111111','Player alias','steam','steam://run/42','steam:installation')");
       data.WriteEntry(first, "legacy.memo", records);
+      gamemate::Execute(data.database(), "DROP TABLE ai_turns");
+      gamemate::Execute(data.database(), "DROP TABLE ai_conversations");
+      gamemate::Execute(data.database(), "DROP TABLE model_configs");
       for (const auto* column : {"source_name", "custom_name", "pin_order", "metadata_at"}) gamemate::Execute(data.database(), (std::string("ALTER TABLE games DROP COLUMN ") + column).c_str());
       gamemate::Execute(data.database(), "PRAGMA user_version=2");
     }
     {
       gamemate::GameLibrary upgraded(version2);
-      check(Count(upgraded.data().database(), "PRAGMA user_version") == 3 && upgraded.Find(first).name == "Player alias", "version two upgrades without changing existing display names or IDs");
+      check(Count(upgraded.data().database(), "PRAGMA user_version") == 5 && upgraded.Find(first).name == "Player alias", "version two upgrades without changing existing display names or IDs");
       upgraded.ApplySteamMetadata(first, "自动中文名", "");
       check(upgraded.Find(first).name == "Player alias" && upgraded.data().ReadEntry(first, "legacy.memo") == records, "unknown legacy aliases and records are preserved during metadata enrichment");
+    }
+    const auto version3 = root / L"version3";
+    {
+      gamemate::LocalData data(version3);
+      gamemate::Execute(data.database(), "INSERT INTO games(id,name,source,launch,identity) VALUES('11111111-1111-4111-8111-111111111111','V3 Game','manual','v3','v3:id')");
+      gamemate::Execute(data.database(), "DROP TABLE ai_turns");
+      gamemate::Execute(data.database(), "DROP TABLE ai_conversations");
+      gamemate::Execute(data.database(), "DROP TABLE model_configs");
+      gamemate::Execute(data.database(), "PRAGMA user_version=3");
+    }
+    {
+      gamemate::GameLibrary upgraded3(version3);
+      check(Count(upgraded3.data().database(), "PRAGMA user_version") == 5 && upgraded3.Find(first).name == "V3 Game" && upgraded3.data().ListModelConfigs().empty(), "version three upgrades cleanly to model configs and AI chat schema");
+    }
+    const auto version4 = root / L"version4";
+    {
+      gamemate::LocalData data(version4);
+      gamemate::Execute(data.database(), "INSERT INTO games(id,name,source,launch,identity) VALUES('11111111-1111-4111-8111-111111111111','V4 Game','manual','v4','v4:id')");
+      auto cfg = data.SaveModelConfig({"", "V4 Model", "deepseek", "deepseek-flash", "https://api.deepseek.com", 128000, 8192}, "sk-v4-secret");
+      gamemate::Execute(data.database(), "DROP TABLE ai_turns");
+      gamemate::Execute(data.database(), "DROP TABLE ai_conversations");
+      gamemate::Execute(data.database(), "PRAGMA user_version=4");
+      check(!cfg.id.empty(), "v4 fixture created model config");
+    }
+    {
+      gamemate::GameLibrary upgraded4(version4);
+      auto& u4 = upgraded4.data();
+      check(Count(u4.database(), "PRAGMA user_version") == 5 && u4.ListModelConfigs().size() == 1 && u4.ListConversations(first).empty(), "version four upgrades cleanly to AI chat schema while preserving model configs");
+      auto conv = u4.CreateConversation(first, "", u4.ListModelConfigs()[0].id);
+      gamemate::AiTurn t;
+      t.question = "怎么打过女武神玛莲妮亚的二阶段水鸟乱舞？";
+      t.status = "streaming";
+      t.stage = "answering";
+      t.answer = "已收到的部分攻略";
+      t.sources_json = R"([{"title":"Guide","url":"https://example.com/malenia"}])";
+      t.provider = "deepseek";
+      t.model = "deepseek-flash";
+      t.model_name = "V4 Model";
+      auto created_turn = u4.CreateTurn(first, conv.id, t);
+      auto updated_conv = u4.FindConversation(first, conv.id);
+      check(updated_conv && updated_conv->title.find("怎么打过女武神") == 0, "first question auto-names conversation");
+      check(u4.HasVerifiedCitationUrl(first, "https://example.com/malenia"), "saved citation URL is recognized");
+      check(!u4.HasVerifiedCitationUrl(first, "https://evil.example/unverified"), "unverified URL is rejected");
+    }
+    {
+      gamemate::GameLibrary recovered(version4);
+      auto& r4 = recovered.data();
+      const auto convs = r4.ListConversations(first);
+      check(convs.size() == 1, "AI conversations persist across reopen");
+      const auto turns = r4.ListTurns(first, convs[0].id);
+      check(turns.size() == 1 && turns[0].status == "interrupted" && turns[0].stage.empty() && turns[0].answer == "已收到的部分攻略", "orphaned streaming turn recovers to interrupted on startup while preserving verified partial answer");
+      r4.RemoveModelConfig(r4.ListModelConfigs()[0].id);
+      check(r4.FindConversation(first, convs[0].id)->model_config_id.empty(), "removing model config clears conversation reference without deleting history");
+      recovered.Remove(first);
+      check(Count(r4.database(), "SELECT count(*) FROM ai_conversations WHERE game_id='11111111-1111-4111-8111-111111111111'") == 0, "removing game entry cascades to AI conversations");
+      check(Count(r4.database(), "SELECT count(*) FROM ai_turns WHERE game_id='11111111-1111-4111-8111-111111111111'") == 0, "removing game entry cascades to AI turns");
     }
     {
       gamemate::LocalData data(previous);
@@ -222,12 +317,15 @@ int main() {
       data.WriteEntry(first, "legacy.memo", records);
       data.SaveCredential("existing", secret);
       gamemate::Execute(data.database(), "DROP TABLE game_records");
+      gamemate::Execute(data.database(), "DROP TABLE ai_turns");
+      gamemate::Execute(data.database(), "DROP TABLE ai_conversations");
+      gamemate::Execute(data.database(), "DROP TABLE model_configs");
       for (const auto* column : {"source_name", "custom_name", "pin_order", "metadata_at"}) gamemate::Execute(data.database(), (std::string("ALTER TABLE games DROP COLUMN ") + column).c_str());
       gamemate::Execute(data.database(), "PRAGMA user_version=1");
     }
     {
       gamemate::LocalData data(previous);
-      check(Count(data.database(), "PRAGMA user_version") == 3 && data.ReadRecords(first).empty(), "version one upgrades to typed records and library metadata");
+      check(Count(data.database(), "PRAGMA user_version") == 5 && data.ReadRecords(first).empty() && data.ListModelConfigs().empty(), "version one upgrades to typed records, library metadata, model configs, and AI chat");
       check(data.ReadEntry(first, "legacy.memo") == records && data.HasCredential("existing"), "version one upgrade preserves generic data and encrypted credentials");
       gamemate::Execute(data.database(), "PRAGMA user_version=1");
     }

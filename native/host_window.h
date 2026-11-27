@@ -51,6 +51,9 @@ class HostWindow {
   void SetAssociation(const std::string& token);
   void RecordsChanged(const std::string& id, bool removed = false);
   void LibraryChanged(bool metadata_failed = false, bool metadata_complete = false);
+  void ModelsChanged();
+  void AiChanged(const std::string& game_id, const std::string& conversation_id = "");
+  void BrowserZoomChanged(int percent);
   void ShowLoadFailure(int code);
   void UiLoading();
   void UiReady();
@@ -103,7 +106,7 @@ class HostWindow {
   RECT expanded_bounds_{};
   LONG_PTR expanded_style_ = 0, expanded_ex_style_ = 0;
   HWND game_target_ = nullptr, return_focus_ = nullptr;
-  RECT game_bounds_{24, 24, 664, 504}, drag_bounds_{};
+  RECT game_bounds_{24, 24, 24 + kDefaultCompanionWidthDip, 24 + kDefaultCompanionHeightDip}, drag_bounds_{};
   POINT drag_start_{};
   POINT entry_offset_{};
   int drag_hit_ = 0;

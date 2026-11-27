@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, Globe, LoaderCircle, RotateCw, Search, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ChevronDown, Globe, LoaderCircle, Minus, Plus, RotateCw, Search, X } from 'lucide-react';
 import { callHost, HostError } from './host';
 
 interface BrowserState {
@@ -13,6 +13,8 @@ interface BrowserState {
   storageError: string;
   canBack: boolean;
   canForward: boolean;
+  zoomPercent?: number;
+  defaultZoomPercent?: number;
 }
 
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : '网页暂时无法打开，请重试。';
@@ -78,6 +80,36 @@ export function CompanionBrowser({
     return () => { current = false; clearInterval(timer); };
   }, [active, entryId]);
 
+  useEffect(() => {
+    const onZoomChanged = (event: Event) => {
+      const percent = (event as CustomEvent<{ zoomPercent?: number }>).detail?.zoomPercent;
+      if (typeof percent === 'number') {
+        setState(prev => (prev ? { ...prev, zoomPercent: percent } : prev));
+      }
+    };
+    window.addEventListener('gamemate-browser-zoom', onZoomChanged);
+    return () => window.removeEventListener('gamemate-browser-zoom', onZoomChanged);
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key === '+' || event.key === '=' || event.code === 'NumpadAdd') {
+        event.preventDefault();
+        void callHost<BrowserState>('browser.action', { entryId, action: 'zoomIn' }).then(setState).catch(reason => setError(errorText(reason)));
+      } else if (event.key === '-' || event.key === '_' || event.code === 'NumpadSubtract') {
+        event.preventDefault();
+        void callHost<BrowserState>('browser.action', { entryId, action: 'zoomOut' }).then(setState).catch(reason => setError(errorText(reason)));
+      } else if (event.key === '0' || event.code === 'Numpad0') {
+        event.preventDefault();
+        void callHost<BrowserState>('browser.action', { entryId, action: 'zoomReset' }).then(setState).catch(reason => setError(errorText(reason)));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, entryId]);
+
   useLayoutEffect(() => {
     if (!active) return;
     const current = tabStrip.current?.querySelector<HTMLButtonElement>('[aria-current="page"]');
@@ -107,6 +139,9 @@ export function CompanionBrowser({
 
   const action = (name: string) => { void command('browser.action', { action: name }); };
   const problem = error || state?.error;
+  const zoomPercent = state?.zoomPercent ?? 90;
+  const defaultZoomPercent = state?.defaultZoomPercent ?? 90;
+  const isCustomZoom = zoomPercent !== defaultZoomPercent;
 
   return <section className="companion-browser" aria-label="攻略搜索" hidden={!active}>
     <header className="companion-header">
@@ -117,15 +152,23 @@ export function CompanionBrowser({
           <button type="button" className="icon-button" aria-label="网页前进" disabled={!state?.canForward} onClick={() => action('forward')}><ArrowRight size={15} /></button>
           <button type="button" className="icon-button" aria-label="重新加载网页" disabled={!state?.selected} onClick={() => action('reload')}>{state?.loading ? <LoaderCircle className="spin" size={15} /> : <RotateCw size={14} />}</button>
         </div>
-        <select aria-label="搜索来源" value={source} onChange={event => setSource(event.target.value)}>
-          <option value="baidu">百度</option>
-          <option value="google">谷歌</option>
-          <option value="bing">必应</option>
-          <option value="bilibili">哔哩哔哩</option>
-          <option value="youtube">YouTube</option>
-        </select>
+        <div className="companion-source-select">
+          <select aria-label="搜索来源" value={source} onChange={event => setSource(event.target.value)}>
+            <option value="baidu">百度</option>
+            <option value="google">谷歌</option>
+            <option value="bing">必应</option>
+            <option value="bilibili">哔哩哔哩</option>
+            <option value="youtube">YouTube</option>
+          </select>
+          <ChevronDown size={12} aria-hidden="true" />
+        </div>
         <input ref={searchInput} aria-label="搜索攻略" placeholder="搜索攻略关键词…" value={query} maxLength={300} onChange={event => setQuery(event.target.value)} />
         <button className="icon-button companion-search-submit" type="submit" title="在新标签搜索" aria-label="搜索" disabled={!state?.sessionReady || (!query.trim() && !gameName)}><Search size={15} /></button>
+        <div className={'companion-zoom-control' + (isCustomZoom ? ' is-custom' : '')} role="group" aria-label="网页缩放">
+          <button type="button" className="icon-button companion-zoom-step" aria-label="缩小网页" title="缩小网页（Ctrl+-）" disabled={zoomPercent <= 60} onClick={() => action('zoomOut')}><Minus size={12} /></button>
+          <button type="button" className="companion-zoom-value" aria-label={`网页缩放 ${zoomPercent}%，点击还原默认 ${defaultZoomPercent}%`} title={isCustomZoom ? `点击还原默认缩放 ${defaultZoomPercent}%（Ctrl+0）` : `当前默认缩放 ${defaultZoomPercent}%（支持 Ctrl+滚轮调整）`} onClick={() => action('zoomReset')}>{zoomPercent}%</button>
+          <button type="button" className="icon-button companion-zoom-step" aria-label="放大网页" title="放大网页（Ctrl++）" disabled={zoomPercent >= 150} onClick={() => action('zoomIn')}><Plus size={12} /></button>
+        </div>
       </form>
       {windowActions}
     </header>

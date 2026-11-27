@@ -125,11 +125,26 @@ int main(int argc, char** argv) {
   check(bounds.left == 0 && bounds.top == 0 && bounds.right == 320 && bounds.bottom == 200, "small work area overrides minimum size");
   bounds = FitCompanionBounds({0, 0, 9000, 9000}, {0, 0, 12000, 12000}, 3200, 2400);
   check(bounds.right == overlay::kMaxWidth && bounds.bottom == overlay::kMaxHeight, "high DPI cannot exceed frame channel capacity");
+  bounds = DefaultCompanionBounds({0, 0, 1920, 1080}, 96, true);
+  check(bounds.right - bounds.left == 960 && bounds.bottom - bounds.top == 640 && bounds.left == 480 && bounds.top == 220, "1080p game default centers 960x640");
+  bounds = DefaultCompanionBounds({0, 0, 2560, 1440}, 120, true);
+  check(bounds.right - bounds.left == 1200 && bounds.bottom - bounds.top == 800, "1440p 125% DPI game default scales 960x640 DIP");
+  bounds = DefaultCompanionBounds({0, 0, 1280, 720}, 96, true);
+  check(bounds.right - bounds.left == 921 && bounds.bottom - bounds.top == 561, "720p game default caps proportionally to game area");
   CompanionSettings settings; settings.desktop = {-800, 50, 700, 500, 144, true}; settings.game = {120, 90, 600, 400, 96, true}; settings.opacity = 35;
   const auto encoded = EncodeCompanionSettings(settings);
   const auto restored = DecodeCompanionSettings(encoded);
   check(restored && EncodeCompanionSettings(*restored) == encoded, "desktop and game settings round trip independently");
-  for (const char* invalid : {"", "1 0", "1 101", "2 100 0 24 24 640 480 96 0 24 24 640 480 96", "1 100 0 0 0 640 480 0 0 0 0 640 480 96"}) check(!DecodeCompanionSettings(invalid), "malformed window settings are rejected");
+  const auto migrated = DecodeCompanionSettings("1 85 1 24 24 640 480 96 1 24 24 800 600 120");
+  check(migrated && migrated->opacity == 85 && migrated->migrated_legacy_default && !migrated->desktop.saved && !migrated->game.saved &&
+        migrated->desktop.width == 960 && migrated->game.width == 960, "v1 legacy 640x480 defaults upgrade once to new default");
+  const auto kept_v1_custom = DecodeCompanionSettings("1 90 1 100 100 720 520 96 1 50 60 800 500 96");
+  check(kept_v1_custom && !kept_v1_custom->migrated_legacy_default && kept_v1_custom->desktop.saved && kept_v1_custom->desktop.width == 720 &&
+        kept_v1_custom->game.saved && kept_v1_custom->game.width == 800, "v1 custom resized placements remain untouched");
+  CompanionSettings v2_small; v2_small.game = {40, 40, 640, 480, 96, true}; v2_small.desktop = {40, 40, 640, 480, 96, true};
+  const auto kept_v2_small = DecodeCompanionSettings(EncodeCompanionSettings(v2_small));
+  check(kept_v2_small && !kept_v2_small->migrated_legacy_default && kept_v2_small->game.saved && kept_v2_small->game.width == 640, "v2 intentional 640x480 is never re-upgraded");
+  for (const char* invalid : {"", "1 0", "1 101", "3 100 0 24 24 640 480 96 0 24 24 640 480 96", "1 100 0 0 0 640 480 0 0 0 0 640 480 96"}) check(!DecodeCompanionSettings(invalid), "malformed window settings are rejected");
   check(!DecodeCompanionSettings(encoded + " trailing"), "extra fields are rejected");
   std::cout << checks << " companion checks, " << failures << " failures\n"; return failures ? 1 : 0;
 }

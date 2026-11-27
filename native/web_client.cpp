@@ -29,6 +29,12 @@ std::string SearchUrl(const std::string& source, const std::string& query) {
   if (source == "youtube") return "https://www.youtube.com/results?search_query=" + encoded;
   return {};
 }
+int ClampGuideZoomPercent(int percent) {
+  return std::clamp(percent, kMinGuideZoomPercent, kMaxGuideZoomPercent);
+}
+double GuideZoomLevel(int percent) {
+  return std::log(static_cast<double>(ClampGuideZoomPercent(percent)) / 100.0) / std::log(1.2);
+}
 
 struct WebState {
   std::string url, title, error;
@@ -72,9 +78,11 @@ class WebClient final : public CefClient, public CefRenderHandler, public CefLif
  public:
   WebClient(CefRefPtr<OffscreenView> surface, std::shared_ptr<WebState> state,
       std::function<void(CefRefPtr<CefBrowser>)> created, std::function<void()> closed,
-      std::function<void(bool)> changed, std::function<void(const std::string&)> popup)
+      std::function<void(bool)> changed, std::function<void(const std::string&)> popup,
+      std::function<int()> get_zoom, std::function<void(int)> adjust_zoom, std::function<void()> reset_zoom)
       : surface_(surface), state_(std::move(state)), created_(std::move(created)),
-        closed_(std::move(closed)), changed_(std::move(changed)), open_popup_(std::move(popup)) {}
+        closed_(std::move(closed)), changed_(std::move(changed)), open_popup_(std::move(popup)),
+        get_zoom_(std::move(get_zoom)), adjust_zoom_(std::move(adjust_zoom)), reset_zoom_(std::move(reset_zoom)) {}
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
@@ -125,7 +133,9 @@ class WebClient final : public CefClient, public CefRenderHandler, public CefLif
   bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString&, uint32_t, CefRefPtr<CefPermissionPromptCallback> callback) override { callback->Continue(CEF_PERMISSION_RESULT_DENY); return true; }
   void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override { model->Clear(); }
   void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading, bool, bool) override { state_->loading = loading; if (loading) state_->error.clear(); }
-  void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) override { if (frame->IsMain()) browser->GetHost()->SetZoomLevel(std::log(0.9) / std::log(1.2)); }
+  void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) override {
+    if (frame->IsMain()) browser->GetHost()->SetZoomLevel(GuideZoomLevel(get_zoom_ ? get_zoom_() : kDefaultGuideZoomPercent));
+  }
   void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int) override {
     if (state_->suspended || state_->restoring) PauseFrame(frame);
     if (frame->IsMain()) { state_->restoring = false; changed_(true); }
@@ -157,6 +167,21 @@ class WebClient final : public CefClient, public CefRenderHandler, public CefLif
       browser->GetHost()->ExitFullscreen(true);
       return true;
     }
+    if (state_->presented && !state_->suspended && event.type == KEYEVENT_RAWKEYDOWN &&
+        (event.modifiers & EVENTFLAG_CONTROL_DOWN) && !(event.modifiers & EVENTFLAG_ALT_DOWN)) {
+      if (event.windows_key_code == VK_OEM_PLUS || event.windows_key_code == VK_ADD) {
+        if (adjust_zoom_) adjust_zoom_(kGuideZoomStepPercent);
+        return true;
+      }
+      if (event.windows_key_code == VK_OEM_MINUS || event.windows_key_code == VK_SUBTRACT) {
+        if (adjust_zoom_) adjust_zoom_(-kGuideZoomStepPercent);
+        return true;
+      }
+      if (event.windows_key_code == '0' || event.windows_key_code == VK_NUMPAD0) {
+        if (reset_zoom_) reset_zoom_();
+        return true;
+      }
+    }
     return false;
   }
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus, int, const CefString&) override {
@@ -170,15 +195,56 @@ class WebClient final : public CefClient, public CefRenderHandler, public CefLif
   std::function<void()> closed_;
   std::function<void(bool)> changed_;
   std::function<void(const std::string&)> open_popup_;
+  std::function<int()> get_zoom_;
+  std::function<void(int)> adjust_zoom_;
+  std::function<void()> reset_zoom_;
   CefRect popup_;
   IMPLEMENT_REFCOUNTING(WebClient);
 };
 }
 
 GuideBrowser::GuideBrowser(LocalData& data, CefRefPtr<CefRequestContext> context, HWND window,
-                           CefRefPtr<OffscreenView> surface, std::function<void()> opened, std::function<void()> closed)
+                           CefRefPtr<OffscreenView> surface, std::function<void()> opened, std::function<void()> closed,
+                           std::function<void(int)> zoom_changed)
     : data_(data), context_(context), window_(window), surface_(surface),
-      opened_(std::move(opened)), closed_(std::move(closed)) {}
+      opened_(std::move(opened)), closed_(std::move(closed)), zoom_changed_(std::move(zoom_changed)) {
+  try {
+    const auto saved = data_.ReadPreference(kGuideWebZoomKey, std::to_string(kDefaultGuideZoomPercent));
+    zoom_percent_ = ClampGuideZoomPercent(std::stoi(saved));
+  } catch (const std::exception&) {
+    zoom_percent_ = kDefaultGuideZoomPercent;
+  }
+  if (surface_) {
+    surface_->SetWebZoomHandler([this](int delta) { AdjustZoom(delta); });
+  }
+}
+
+void GuideBrowser::ApplyZoomToAllTabs() {
+  const double level = GuideZoomLevel(zoom_percent_);
+  auto apply = [&](Session& session) {
+    for (auto& tab : session.tabs) {
+      if (tab.browser) tab.browser->GetHost()->SetZoomLevel(level);
+    }
+  };
+  apply(transient_);
+  for (auto& [id, session] : sessions_) apply(session);
+}
+
+void GuideBrowser::SetZoomPercent(int percent) {
+  const int next = ClampGuideZoomPercent(percent);
+  const bool changed = next != zoom_percent_;
+  zoom_percent_ = next;
+  if (changed) {
+    try { data_.WritePreference(kGuideWebZoomKey, std::to_string(zoom_percent_)); }
+    catch (const std::exception&) { Log("web.zoom_save_failed"); }
+  }
+  ApplyZoomToAllTabs();
+  if (changed && zoom_changed_) zoom_changed_(zoom_percent_);
+}
+
+void GuideBrowser::AdjustZoom(int delta_percent) {
+  SetZoomPercent(zoom_percent_ + delta_percent);
+}
 
 GuideBrowser::Session* GuideBrowser::Current() {
   if (entry_.empty()) return &transient_;
@@ -331,6 +397,12 @@ void GuideBrowser::OpenTab(const std::string& url) {
   CreateTab(session->tabs.back());
 }
 
+void GuideBrowser::OpenSourceUrl(const std::string& url) {
+  if (!IsWebUrl(url)) throw std::runtime_error("此来源链接不能在内置浏览器中打开。");
+  if (auto* session = Current(); session && !session->loaded) Load(*session);
+  OpenTab(url);
+}
+
 void GuideBrowser::CloseTab(int id) {
   auto* session = Current();
   auto* tab = Find(id);
@@ -365,6 +437,7 @@ void GuideBrowser::CreateTab(Tab& tab) {
         found->browser = browser;
         browser->GetHost()->SetAudioMuted(true);
         browser->GetHost()->WasHidden(true);
+        browser->GetHost()->SetZoomLevel(GuideZoomLevel(zoom_percent_));
         Present();
       } else ClosePage(browser);
     }, [this, current]() {
@@ -389,7 +462,9 @@ void GuideBrowser::CreateTab(Tab& tab) {
       if (!current() || quitting_) return;
       try { OpenTab(url); }
       catch (const std::exception& reason) { state->error = reason.what(); }
-    }));
+    }, [this]() { return zoom_percent_; },
+    [this](int delta) { AdjustZoom(delta); },
+    [this]() { SetZoomPercent(kDefaultGuideZoomPercent); }));
   CefWindowInfo info;
   info.SetAsWindowless(window_); info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
   CefBrowserSettings settings; settings.windowless_frame_rate = 30;
@@ -420,6 +495,8 @@ std::string GuideBrowser::Status() {
   result->SetString("error", tab && tab->state ? tab->state->error : "");
   result->SetBool("canBack", tab && tab->browser && tab->browser->CanGoBack());
   result->SetBool("canForward", tab && tab->browser && tab->browser->CanGoForward());
+  result->SetInt("zoomPercent", zoom_percent_);
+  result->SetInt("defaultZoomPercent", kDefaultGuideZoomPercent);
   auto value = CefValue::Create(); value->SetDictionary(result);
   return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
 }
@@ -452,6 +529,14 @@ std::string GuideBrowser::Operation(const std::string& method, CefRefPtr<CefDict
         }
         CreateTab(*selected);
       }
+    } else if (action == "zoomIn") {
+      AdjustZoom(kGuideZoomStepPercent);
+    } else if (action == "zoomOut") {
+      AdjustZoom(-kGuideZoomStepPercent);
+    } else if (action == "zoomReset") {
+      SetZoomPercent(kDefaultGuideZoomPercent);
+    } else if (action == "zoomSet") {
+      SetZoomPercent(params->GetInt("percent"));
     } else if (!tab) {
       throw std::runtime_error("网页尚未打开。");
     } else if (action == "reload") {
@@ -467,6 +552,7 @@ std::string GuideBrowser::Operation(const std::string& method, CefRefPtr<CefDict
 
 void GuideBrowser::Shutdown() {
   quitting_ = true;
+  if (surface_) surface_->SetWebZoomHandler(nullptr);
   for (auto& [id, session] : sessions_) Save(id, session);
   ClosePages();
 }

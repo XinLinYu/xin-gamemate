@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 0.8.0 LANGUAGES C CXX)
+project(XinGameMate VERSION 0.9.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()
@@ -75,7 +75,7 @@ add_custom_target(gamemate_ui
 
 add_library(XinGameMate SHARED
   native/main.cpp native/runtime.cpp native/host_window.cpp native/shell_app.cpp native/game_library.cpp native/local_data.cpp
-  native/offscreen_view.cpp native/web_client.cpp native/overlay_session.cpp native/game_sessions.cpp native/steam_metadata.cpp native/vulkan_integration.cpp)
+  native/ai_models.cpp native/ai_chat.cpp native/offscreen_view.cpp native/web_client.cpp native/overlay_session.cpp native/game_sessions.cpp native/steam_metadata.cpp native/vulkan_integration.cpp)
 SET_LIBRARY_TARGET_PROPERTIES(XinGameMate)
 target_compile_definitions(XinGameMate PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_compile_options(XinGameMate PRIVATE /EHsc /permissive- /utf-8)
@@ -193,3 +193,19 @@ target_compile_options(companion_tests PRIVATE /EHsc /W4 /WX /utf-8)
 target_link_libraries(companion_tests PRIVATE ole32 uuid)
 add_test(NAME companion_windows COMMAND companion_tests)
 set_tests_properties(companion_windows PROPERTIES TIMEOUT 15)
+
+add_executable(ai_models_tests tests/ai_models_tests.cpp native/ai_models.cpp native/local_data.cpp native/runtime.cpp)
+target_include_directories(ai_models_tests PRIVATE native)
+target_compile_definitions(ai_models_tests PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_options(ai_models_tests PRIVATE /EHsc /W4 /WX /utf-8)
+target_link_libraries(ai_models_tests PRIVATE winsqlite3 crypt32 winhttp ole32 uuid)
+add_test(NAME ai_models COMMAND ai_models_tests)
+set_tests_properties(ai_models PROPERTIES TIMEOUT 30)
+
+add_executable(ai_chat_tests tests/ai_chat_tests.cpp native/ai_chat.cpp native/ai_models.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
+target_include_directories(ai_chat_tests PRIVATE native)
+target_compile_definitions(ai_chat_tests PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_options(ai_chat_tests PRIVATE /EHsc /W4 /WX /utf-8)
+target_link_libraries(ai_chat_tests PRIVATE winsqlite3 shell32 advapi32 crypt32 winhttp ole32 uuid)
+add_test(NAME ai_chat COMMAND ai_chat_tests)
+set_tests_properties(ai_chat PROPERTIES TIMEOUT 45)

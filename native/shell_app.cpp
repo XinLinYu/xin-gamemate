@@ -22,6 +22,8 @@
 #include "game_library.h"
 #include "steam_metadata.h"
 #include "local_data.h"
+#include "ai_models.h"
+#include "ai_chat.h"
 #include "frameless_dialog.h"
 #include "overlay_session.h"
 #include "vulkan_integration.h"
@@ -100,6 +102,117 @@ std::string EntriesJson(const std::vector<GameEntry>& entries) {
   return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
 }
 
+CefRefPtr<CefDictionaryValue> ModelConfigJson(const ModelConfig& config, const std::string& default_id) {
+  auto item = CefDictionaryValue::Create();
+  item->SetString("id", config.id);
+  item->SetString("name", config.name);
+  item->SetString("provider", config.provider);
+  item->SetString("model", config.model);
+  item->SetString("baseUrl", config.base_url);
+  item->SetInt("contextWindow", config.context_window);
+  item->SetInt("outputReserve", config.output_reserve);
+  item->SetString("verifyStatus", config.verify_status);
+  item->SetString("verifyMessage", config.verify_message);
+  item->SetString("verifiedAt", config.verified_at);
+  item->SetBool("hasCredential", config.has_credential);
+  item->SetBool("isDefault", !default_id.empty() && config.id == default_id);
+  item->SetBool("customBaseUrl", !IsOfficialProviderBaseUrl(config.provider, config.base_url));
+  return item;
+}
+
+std::string ModelsListJson(LocalData& data) {
+  const auto default_id = data.DefaultModelConfigId();
+  const auto items = data.ListModelConfigs();
+  auto list = CefListValue::Create();
+  for (size_t index = 0; index < items.size(); ++index) list->SetDictionary(index, ModelConfigJson(items[index], default_id));
+  auto root = CefDictionaryValue::Create();
+  root->SetString("defaultId", default_id);
+  root->SetList("items", list);
+  auto value = CefValue::Create();
+  value->SetDictionary(root);
+  return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+}
+
+std::string ProvidersCatalogJson() {
+  const auto& catalog = ProviderCatalog();
+  auto providers = CefListValue::Create();
+  for (size_t i = 0; i < catalog.size(); ++i) {
+    const auto& spec = catalog[i];
+    auto item = CefDictionaryValue::Create();
+    item->SetString("id", spec.id);
+    item->SetString("label", spec.label);
+    item->SetString("defaultBaseUrl", spec.default_base_url);
+    item->SetString("modelPlaceholder", spec.model_placeholder);
+    item->SetString("baseUrlHint", spec.base_url_hint);
+    item->SetString("webSearchNote", spec.web_search_note);
+    auto regions = CefListValue::Create();
+    for (size_t r = 0; r < spec.regions.size(); ++r) {
+      auto region = CefDictionaryValue::Create();
+      region->SetString("id", spec.regions[r].id);
+      region->SetString("label", spec.regions[r].label);
+      region->SetString("baseUrl", spec.regions[r].base_url);
+      regions->SetDictionary(r, region);
+    }
+    item->SetList("regions", regions);
+    auto models = CefListValue::Create();
+    for (size_t m = 0; m < spec.recommended_models.size(); ++m) {
+      auto preset = CefDictionaryValue::Create();
+      preset->SetString("id", spec.recommended_models[m].id);
+      preset->SetString("label", spec.recommended_models[m].label);
+      preset->SetInt("contextWindow", spec.recommended_models[m].context_window);
+      preset->SetInt("outputReserve", spec.recommended_models[m].output_reserve);
+      preset->SetString("note", spec.recommended_models[m].note);
+      models->SetDictionary(m, preset);
+    }
+    item->SetList("recommendedModels", models);
+    providers->SetDictionary(i, item);
+  }
+  auto value = CefValue::Create();
+  value->SetList(providers);
+  return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+}
+
+CefRefPtr<CefDictionaryValue> AiConversationJson(const AiConversation& conv, bool generating) {
+  auto item = CefDictionaryValue::Create();
+  item->SetString("id", conv.id);
+  item->SetString("gameId", conv.game_id);
+  item->SetString("title", conv.title);
+  item->SetString("modelConfigId", conv.model_config_id);
+  item->SetBool("hasSummary", !conv.summary.empty());
+  item->SetString("summaryThroughTurnId", conv.summary_through_turn_id);
+  item->SetString("createdAt", conv.created_at);
+  item->SetString("updatedAt", conv.updated_at);
+  item->SetInt("turnCount", conv.turn_count);
+  item->SetBool("generating", generating);
+  return item;
+}
+
+CefRefPtr<CefDictionaryValue> AiTurnJson(const AiTurn& turn) {
+  auto item = CefDictionaryValue::Create();
+  item->SetString("id", turn.id);
+  item->SetString("conversationId", turn.conversation_id);
+  item->SetString("gameId", turn.game_id);
+  item->SetString("question", turn.question);
+  item->SetString("answer", turn.answer);
+  item->SetString("reasoning", turn.reasoning);
+  auto sources = CefListValue::Create();
+  if (!turn.sources_json.empty()) {
+    const auto parsed = CefParseJSON(turn.sources_json, JSON_PARSER_RFC);
+    if (parsed && parsed->GetType() == VTYPE_LIST) sources = parsed->GetList()->Copy();
+  }
+  item->SetList("sources", sources);
+  item->SetString("status", turn.status);
+  item->SetString("stage", turn.stage);
+  item->SetString("errorCode", turn.error_code);
+  item->SetString("errorMessage", turn.error_message);
+  item->SetString("provider", turn.provider);
+  item->SetString("model", turn.model);
+  item->SetString("modelName", turn.model_name);
+  item->SetString("createdAt", turn.created_at);
+  item->SetString("updatedAt", turn.updated_at);
+  return item;
+}
+
 bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> request) {
   if (method.starts_with("records.")) {
     if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
@@ -121,9 +234,124 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
       if (method == "data.read") return params->GetSize() == 2;
       return params->GetSize() == 3 && params->GetType("value") == VTYPE_STRING && params->GetString("value").ToString().size() <= 49152;
     }
-    if (!IsDataKey(id)) return false;
+    if (!IsDataKey(id) || id.starts_with("model.")) return false;
     if (method != "credentials.save") return params->GetSize() == 1;
     return params->GetSize() == 2 && params->GetType("secret") == VTYPE_STRING && !params->GetString("secret").empty() && params->GetString("secret").ToString().size() <= 16384;
+  }
+  if (method.starts_with("models.")) {
+    if (method == "models.providers" || method == "models.list") return request->GetSize() == 2;
+    if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
+    const auto params = request->GetDictionary("params");
+    if (method == "models.remove" || method == "models.test") {
+      return params->GetSize() == 1 && params->GetType("id") == VTYPE_STRING && IsEntryId(params->GetString("id").ToString());
+    }
+    if (method == "models.setDefault") {
+      if (params->GetSize() != 1 || params->GetType("id") != VTYPE_STRING) return false;
+      const auto id = params->GetString("id").ToString();
+      return id.empty() || IsEntryId(id);
+    }
+    if (method == "models.save") {
+      size_t expected = 6;
+      if (params->GetType("name") != VTYPE_STRING || params->GetType("provider") != VTYPE_STRING ||
+          params->GetType("model") != VTYPE_STRING || params->GetType("baseUrl") != VTYPE_STRING ||
+          params->GetType("contextWindow") != VTYPE_INT || params->GetType("outputReserve") != VTYPE_INT) return false;
+      if (!IsModelProvider(params->GetString("provider").ToString())) return false;
+      if (params->GetString("name").ToString().size() > 160 || params->GetString("model").ToString().size() > 240 ||
+          params->GetString("baseUrl").ToString().size() > 512) return false;
+      if (params->HasKey("id")) {
+        ++expected;
+        if (params->GetType("id") != VTYPE_STRING) return false;
+        const auto id = params->GetString("id").ToString();
+        if (!id.empty() && !IsEntryId(id)) return false;
+      }
+      if (params->HasKey("secret")) {
+        ++expected;
+        if (params->GetType("secret") != VTYPE_STRING || params->GetString("secret").ToString().size() > 16384) return false;
+      }
+      if (params->HasKey("setDefault")) {
+        ++expected;
+        if (params->GetType("setDefault") != VTYPE_BOOL) return false;
+      }
+      return params->GetSize() == expected;
+    }
+    return false;
+  }
+  if (method.starts_with("ai.")) {
+    if (request->GetSize() != 3 || request->GetType("params") != VTYPE_DICTIONARY) return false;
+    const auto params = request->GetDictionary("params");
+    if (params->GetType("gameId") != VTYPE_STRING || !IsEntryId(params->GetString("gameId").ToString())) return false;
+    if (method == "ai.conversations") return params->GetSize() == 1;
+    if (method == "ai.turns" || method == "ai.stop" || method == "ai.deleteConversation") {
+      return params->GetSize() == 2 && params->GetType("conversationId") == VTYPE_STRING &&
+          IsEntryId(params->GetString("conversationId").ToString());
+    }
+    if (method == "ai.create") {
+      size_t expected = 1;
+      if (params->HasKey("title")) {
+        ++expected;
+        if (params->GetType("title") != VTYPE_STRING || params->GetString("title").ToString().size() > 240) return false;
+      }
+      if (params->HasKey("modelConfigId")) {
+        ++expected;
+        if (params->GetType("modelConfigId") != VTYPE_STRING) return false;
+        const auto mid = params->GetString("modelConfigId").ToString();
+        if (!mid.empty() && !IsEntryId(mid)) return false;
+      }
+      return params->GetSize() == expected;
+    }
+    if (method == "ai.rename") {
+      return params->GetSize() == 3 && params->GetType("conversationId") == VTYPE_STRING &&
+          IsEntryId(params->GetString("conversationId").ToString()) &&
+          params->GetType("title") == VTYPE_STRING && params->GetString("title").ToString().size() <= 240;
+    }
+    if (method == "ai.selectModel") {
+      if (params->GetSize() != 3 || params->GetType("conversationId") != VTYPE_STRING ||
+          !IsEntryId(params->GetString("conversationId").ToString()) ||
+          params->GetType("modelConfigId") != VTYPE_STRING) return false;
+      const auto mid = params->GetString("modelConfigId").ToString();
+      return mid.empty() || IsEntryId(mid);
+    }
+    if (method == "ai.send") {
+      size_t expected = 2;
+      if (params->GetType("question") != VTYPE_STRING) return false;
+      const auto q = params->GetString("question").ToString();
+      if (q.empty() || q.size() > 16000) return false;
+      if (params->HasKey("conversationId")) {
+        ++expected;
+        if (params->GetType("conversationId") != VTYPE_STRING) return false;
+        const auto cid = params->GetString("conversationId").ToString();
+        if (!cid.empty() && !IsEntryId(cid)) return false;
+      }
+      if (params->HasKey("modelConfigId")) {
+        ++expected;
+        if (params->GetType("modelConfigId") != VTYPE_STRING) return false;
+        const auto mid = params->GetString("modelConfigId").ToString();
+        if (!mid.empty() && !IsEntryId(mid)) return false;
+      }
+      return params->GetSize() == expected;
+    }
+    if (method == "ai.retry") {
+      size_t expected = 3;
+      if (params->GetType("conversationId") != VTYPE_STRING || !IsEntryId(params->GetString("conversationId").ToString()) ||
+          params->GetType("turnId") != VTYPE_STRING || !IsEntryId(params->GetString("turnId").ToString())) return false;
+      if (params->HasKey("modelConfigId")) {
+        ++expected;
+        if (params->GetType("modelConfigId") != VTYPE_STRING) return false;
+        const auto mid = params->GetString("modelConfigId").ToString();
+        if (!mid.empty() && !IsEntryId(mid)) return false;
+      }
+      if (params->HasKey("forceWebSearch")) {
+        ++expected;
+        if (params->GetType("forceWebSearch") != VTYPE_BOOL) return false;
+      }
+      return params->GetSize() == expected;
+    }
+    if (method == "ai.openSource") {
+      if (params->GetSize() != 2 || params->GetType("url") != VTYPE_STRING) return false;
+      const auto url = params->GetString("url").ToString();
+      return !url.empty() && url.size() <= 2048 && IsWebUrl(url);
+    }
+    return false;
   }
   if (method.starts_with("session.")) {
     if (method == "session.status" || method == "session.current" || method == "session.correct") return request->GetSize() == 2;
@@ -151,8 +379,13 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
       if (action == "select" || (action == "close" && count == 2)) {
         return bound && count == 2 && params->GetType("tabId") == VTYPE_INT && params->GetInt("tabId") > 0;
       }
+      if (action == "zoomSet") {
+        return count == 2 && params->GetType("percent") == VTYPE_INT &&
+            params->GetInt("percent") >= kMinGuideZoomPercent && params->GetInt("percent") <= kMaxGuideZoomPercent;
+      }
       return count == 1 && (action == "back" || action == "forward" || action == "reload" ||
-          action == "close" || action == "show" || action == "hide" || action == "retry");
+          action == "close" || action == "show" || action == "hide" || action == "retry" ||
+          action == "zoomIn" || action == "zoomOut" || action == "zoomReset");
     }
     if (method == "overlay.mode") return count == 1 && params->GetType("interactive") == VTYPE_BOOL;
     if (count != 4) return false;
@@ -314,6 +547,13 @@ class ShellClient final : public CefClient,
     if (owner_.surface() && (method == "library.scanSteam" || method == "library.pickManual" || method == "library.pickSteam" || method == "library.refreshSteam" || method == "library.import")) {
       Log("bridge.denied_import_context"); callback->Failure(403, "请从主界面导入游戏。"); return true;
     }
+    if (owner_.surface() && (method == "models.save" || method == "models.remove" || method == "models.setDefault" || method == "models.test")) {
+      Log("bridge.denied_models_context"); callback->Failure(403, "请从主界面管理大模型配置。"); return true;
+    }
+    if (!owner_.surface() && (method == "ai.create" || method == "ai.rename" || method == "ai.selectModel" ||
+        method == "ai.send" || method == "ai.retry" || method == "ai.stop" || method == "ai.openSource")) {
+      Log("bridge.denied_ai_context"); callback->Failure(403, "请从游戏内伴侣窗口发起或管理 AI 问答。"); return true;
+    }
     try {
     if (method == "app.info") {
       owner_.UiReady();
@@ -450,9 +690,11 @@ class ShellClient final : public CefClient,
       callback->Success(CefWriteJSON(value, JSON_WRITER_DEFAULT));
     } else if (method == "library.remove") {
       const auto id = dictionary->GetDictionary("params")->GetString("id").ToString();
+      app_.CancelAiForGame(id);
       library_->Remove(id);
       app_.ForgetCompanion(id);
       app_.RecordsChanged(id, true);
+      app_.AiChanged(id, "");
       callback->Success(EntriesJson(library_->List()));
     } else if (method.starts_with("session.")) {
       callback->Success(app_.SessionOperation(owner_, method, dictionary->GetDictionary("params")));
@@ -510,6 +752,113 @@ class ShellClient final : public CefClient,
         }
         callback->Success("{}");
       }
+    } else if (method.starts_with("models.")) {
+      if (method == "models.providers") {
+        callback->Success(ProvidersCatalogJson());
+      } else if (method == "models.list") {
+        callback->Success(ModelsListJson(library_->data()));
+      } else if (method == "models.save") {
+        const auto params = dictionary->GetDictionary("params");
+        ModelConfig input;
+        if (params->HasKey("id")) input.id = params->GetString("id").ToString();
+        input.name = params->GetString("name").ToString();
+        input.provider = params->GetString("provider").ToString();
+        input.model = params->GetString("model").ToString();
+        input.base_url = params->GetString("baseUrl").ToString();
+        input.context_window = params->GetInt("contextWindow");
+        input.output_reserve = params->GetInt("outputReserve");
+        std::string secret;
+        bool has_new_secret = false;
+        if (params->HasKey("secret")) {
+          secret = params->GetString("secret").ToString();
+          params->Remove("secret");
+          has_new_secret = !secret.empty();
+        }
+        struct Wipe { std::string& text; ~Wipe() { if (!text.empty()) SecureZeroMemory(text.data(), text.size()); } } wipe{secret};
+        const auto saved = library_->data().SaveModelConfig(
+            std::move(input),
+            has_new_secret ? std::optional<std::string_view>(secret) : std::nullopt,
+            app_.test_mode());
+        if (params->HasKey("setDefault") && params->GetBool("setDefault")) {
+          library_->data().SetDefaultModelConfigId(saved.id);
+        }
+        const auto default_id = library_->data().DefaultModelConfigId();
+        const auto items = library_->data().ListModelConfigs();
+        auto list = CefListValue::Create();
+        for (size_t index = 0; index < items.size(); ++index) list->SetDictionary(index, ModelConfigJson(items[index], default_id));
+        auto root = CefDictionaryValue::Create();
+        root->SetDictionary("saved", ModelConfigJson(saved, default_id));
+        root->SetString("defaultId", default_id);
+        root->SetList("items", list);
+        auto value = CefValue::Create();
+        value->SetDictionary(root);
+        callback->Success(CefWriteJSON(value, JSON_WRITER_DEFAULT));
+        app_.ModelsChanged();
+      } else if (method == "models.remove") {
+        const auto id = dictionary->GetDictionary("params")->GetString("id").ToString();
+        library_->data().RemoveModelConfig(id);
+        callback->Success(ModelsListJson(library_->data()));
+        app_.ModelsChanged();
+      } else if (method == "models.setDefault") {
+        const auto id = dictionary->GetDictionary("params")->GetString("id").ToString();
+        library_->data().SetDefaultModelConfigId(id);
+        callback->Success(ModelsListJson(library_->data()));
+        app_.ModelsChanged();
+      } else if (method == "models.test") {
+        const auto id = dictionary->GetDictionary("params")->GetString("id").ToString();
+        const auto runner = app_.AiRunner();
+        const auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        const auto app_cancelled = app_.ai_cancelled();
+        const bool allow_loopback = app_.test_mode();
+        launches_[query_id] = cancelled;
+        pending_[query_id] = callback;
+        callback = nullptr;
+        CefRefPtr<ShellClient> self = this;
+        if (!runner->PostTask(CefCreateClosureTask(base::BindOnce([](CefRefPtr<ShellClient> self,
+            std::shared_ptr<GameLibrary> library, int64_t query_id, std::string id,
+            std::shared_ptr<std::atomic<bool>> cancelled, std::shared_ptr<std::atomic<bool>> app_cancelled,
+            bool allow_loopback) {
+          std::string error;
+          ModelTestOutcome outcome;
+          if (cancelled->load() || app_cancelled->load()) {
+            outcome.stale = true;
+            outcome.probe = {"failed", "连接测试已取消。", {}};
+          } else {
+            try {
+              outcome = TestSavedModelConfig(library->data(), id, *cancelled, allow_loopback);
+            } catch (const std::exception& reason) {
+              error = reason.what();
+              Log("models.test_failed");
+            }
+          }
+          CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellClient> self, int64_t query_id,
+              ModelTestOutcome outcome, std::string error) {
+            self->launches_.erase(query_id);
+            auto pending = self->pending_.extract(query_id);
+            if (pending.empty()) return;
+            if (!error.empty()) { pending.mapped()->Failure(500, error); return; }
+            if (self->owner_.exiting()) { pending.mapped()->Failure(409, "程序正在退出。"); return; }
+            const auto default_id = self->library_->data().DefaultModelConfigId();
+            auto root = CefDictionaryValue::Create();
+            if (outcome.updated) root->SetDictionary("item", ModelConfigJson(*outcome.updated, default_id));
+            else root->SetNull("item");
+            root->SetString("status", outcome.probe.status);
+            root->SetString("message", outcome.probe.message);
+            root->SetInt("sourceCount", static_cast<int>(outcome.probe.sources.size()));
+            root->SetBool("stale", outcome.stale);
+            auto value = CefValue::Create();
+            value->SetDictionary(root);
+            pending.mapped()->Success(CefWriteJSON(value, JSON_WRITER_DEFAULT));
+            if (!outcome.stale) self->app_.ModelsChanged();
+          }, self, query_id, std::move(outcome), std::move(error)));
+        }, self, library_, query_id, id, cancelled, app_cancelled, allow_loopback)))) {
+          launches_.erase(query_id);
+          auto pending = pending_.extract(query_id);
+          if (!pending.empty()) pending.mapped()->Failure(500, "无法启动模型连接测试，请重试。");
+        }
+      }
+    } else if (method.starts_with("ai.")) {
+      callback->Success(app_.AiOperation(owner_, method, dictionary->GetDictionary("params")));
     } else if (method == "settings.get") {
       callback->Success(app_.SoftwareSettings());
     } else if (method.starts_with("browser.") || method.starts_with("overlay.") || method == "window.opacity" || method == "window.layout") {
@@ -586,6 +935,122 @@ void ShellApp::LibraryChanged(bool metadata_failed, bool metadata_complete) {
   if (window_) window_->LibraryChanged(metadata_failed, metadata_complete);
   if (companion_) companion_->LibraryChanged(metadata_failed, metadata_complete);
 }
+void ShellApp::ModelsChanged() {
+  if (window_) window_->ModelsChanged();
+  if (companion_) companion_->ModelsChanged();
+}
+void ShellApp::AiChanged(const std::string& game_id, const std::string& conversation_id) {
+  if (window_) window_->AiChanged(game_id, conversation_id);
+  if (companion_) companion_->AiChanged(game_id, conversation_id);
+}
+void ShellApp::CancelAiForGame(const std::string& game_id) {
+  if (ai_chat_) ai_chat_->CancelForGame(game_id);
+}
+std::string ShellApp::AiOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params) {
+  if (quitting_ || !ai_chat_) throw std::runtime_error("程序正在退出。");
+  const auto game_id = params->GetString("gameId").ToString();
+  const bool companion_call = owner.surface() && &owner == companion_.get();
+  if (method != "ai.conversations" && method != "ai.turns" && method != "ai.deleteConversation") {
+    if (!companion_call) throw std::runtime_error("请从游戏内伴侣窗口发起或管理 AI 问答。");
+    if (game_id != companion_id_) throw std::runtime_error("游戏条目已切换，请在当前游戏条目操作 AI 问答。");
+  } else if (companion_call && game_id != companion_id_) {
+    throw std::runtime_error("游戏条目已切换，请刷新后重试。");
+  }
+
+  auto value = CefValue::Create();
+  if (method == "ai.conversations") {
+    const auto conversations = library_->data().ListConversations(game_id);
+    auto list = CefListValue::Create();
+    for (size_t index = 0; index < conversations.size(); ++index) {
+      list->SetDictionary(index, AiConversationJson(conversations[index], ai_chat_->IsGenerating(conversations[index].id)));
+    }
+    value->SetList(list);
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.turns") {
+    const auto turns = library_->data().ListTurns(game_id, params->GetString("conversationId").ToString());
+    auto list = CefListValue::Create();
+    for (size_t index = 0; index < turns.size(); ++index) list->SetDictionary(index, AiTurnJson(turns[index]));
+    value->SetList(list);
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.create") {
+    std::string title = params->HasKey("title") ? params->GetString("title").ToString() : "";
+    std::string model_id = params->HasKey("modelConfigId") ? params->GetString("modelConfigId").ToString() : "";
+    if (model_id.empty()) model_id = library_->data().DefaultModelConfigId();
+    else if (!library_->data().FindModelConfig(model_id)) throw std::runtime_error("所选的模型配置已不存在。");
+    const auto created = library_->data().CreateConversation(game_id, std::move(title), model_id);
+    AiChanged(game_id, created.id);
+    value->SetDictionary(AiConversationJson(created, false));
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.rename") {
+    const auto conv_id = params->GetString("conversationId").ToString();
+    const auto updated = library_->data().RenameConversation(game_id, conv_id, params->GetString("title").ToString());
+    AiChanged(game_id, conv_id);
+    value->SetDictionary(AiConversationJson(updated, ai_chat_->IsGenerating(conv_id)));
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.selectModel") {
+    const auto conv_id = params->GetString("conversationId").ToString();
+    const auto model_id = params->GetString("modelConfigId").ToString();
+    if (!model_id.empty() && !library_->data().FindModelConfig(model_id)) {
+      throw std::runtime_error("所选的模型配置已不存在，请重新选择。");
+    }
+    library_->data().SetConversationModel(game_id, conv_id, model_id);
+    AiChanged(game_id, conv_id);
+    return "{}";
+  }
+  if (method == "ai.send") {
+    const auto entry = library_->Find(game_id);
+    const std::string conv_id = params->HasKey("conversationId") ? params->GetString("conversationId").ToString() : "";
+    const std::string model_id = params->HasKey("modelConfigId") ? params->GetString("modelConfigId").ToString() : "";
+    const auto result = ai_chat_->SendQuestion(entry, conv_id, params->GetString("question").ToString(), model_id);
+    auto root = CefDictionaryValue::Create();
+    root->SetDictionary("conversation", AiConversationJson(result.conversation, ai_chat_->IsGenerating(result.conversation.id)));
+    root->SetDictionary("turn", AiTurnJson(result.turn));
+    value->SetDictionary(root);
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.retry") {
+    const auto entry = library_->Find(game_id);
+    const auto conv_id = params->GetString("conversationId").ToString();
+    const auto turn_id = params->GetString("turnId").ToString();
+    const std::string model_id = params->HasKey("modelConfigId") ? params->GetString("modelConfigId").ToString() : "";
+    const bool force_web_search = params->HasKey("forceWebSearch") && params->GetBool("forceWebSearch");
+    const auto result = ai_chat_->RetryTurn(entry, conv_id, turn_id, model_id, force_web_search);
+    auto root = CefDictionaryValue::Create();
+    root->SetDictionary("conversation", AiConversationJson(result.conversation, ai_chat_->IsGenerating(result.conversation.id)));
+    root->SetDictionary("turn", AiTurnJson(result.turn));
+    value->SetDictionary(root);
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.stop") {
+    const auto conv_id = params->GetString("conversationId").ToString();
+    const bool stopped = ai_chat_->StopConversation(conv_id);
+    auto root = CefDictionaryValue::Create();
+    root->SetBool("stopped", stopped);
+    value->SetDictionary(root);
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.deleteConversation") {
+    const auto conv_id = params->GetString("conversationId").ToString();
+    ai_chat_->StopConversation(conv_id);
+    library_->data().RemoveConversation(game_id, conv_id);
+    AiChanged(game_id, conv_id);
+    return "{}";
+  }
+  if (method == "ai.openSource") {
+    const auto url = params->GetString("url").ToString();
+    if (!library_->data().HasVerifiedCitationUrl(game_id, url)) {
+      throw std::runtime_error("只能打开当前游戏 AI 回答中已验证的来源链接。");
+    }
+    if (!guide_) throw std::runtime_error("攻略网页尚未就绪，请重试。");
+    guide_->OpenSourceUrl(url);
+    return "{\"opened\":true}";
+  }
+  throw std::runtime_error("无法识别此 AI 操作。");
+}
 void ShellApp::StartMetadata(bool scan) {
   if (quitting_) return;
   if (metadata_running_) { metadata_pending_ = true; return; }
@@ -615,7 +1080,10 @@ void ShellApp::Configure(HINSTANCE instance, std::filesystem::path assets, std::
 }
 void ShellApp::ReleaseWindow() {
   *metadata_cancelled_ = true;
+  *ai_cancelled_ = true;
+  ai_chat_.reset();
   if (metadata_thread_) { metadata_thread_->Stop(); metadata_thread_ = nullptr; }
+  if (ai_thread_) { ai_thread_->Stop(); ai_thread_ = nullptr; }
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   if (launch_thread_) { launch_thread_->Stop(); launch_thread_ = nullptr; }
@@ -628,6 +1096,12 @@ CefRefPtr<CefTaskRunner> ShellApp::LaunchRunner() {
   if (!launch_thread_) throw std::runtime_error("无法创建游戏启动任务，请重试。");
   return launch_thread_->GetTaskRunner();
 }
+CefRefPtr<CefTaskRunner> ShellApp::AiRunner() {
+  CEF_REQUIRE_UI_THREAD();
+  if (!ai_thread_) ai_thread_ = CefThread::CreateThread("GameMate AI", TP_NORMAL, ML_TYPE_DEFAULT, true, COM_INIT_MODE_NONE);
+  if (!ai_thread_) throw std::runtime_error("无法创建模型测试任务，请重试。");
+  return ai_thread_->GetTaskRunner();
+}
 void ShellApp::PrepareGameLaunch() { if (vulkan_) vulkan_->Refresh(); }
 
 void ShellApp::OnContextInitialized() {
@@ -637,6 +1111,14 @@ void ShellApp::OnContextInitialized() {
     FramelessMessageBox(nullptr, CefString(reason.what()).ToWString().c_str(), L"Xin GameMate", MB_OK | MB_ICONERROR);
     CefQuitMessageLoop(); return;
   }
+  ai_chat_ = std::make_unique<AiChatService>(
+      library_->data(), test_mode_,
+      [this](const std::string& game_id, const std::string& conversation_id) {
+        CefRefPtr<ShellApp> app(this);
+        CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellApp> self, std::string g, std::string c) {
+          if (!self->quitting_) self->AiChanged(g, c);
+        }, app, game_id, conversation_id));
+      });
   window_ = std::make_unique<HostWindow>(library_, [this]() { RequestQuit(); }, [this]() { BrowserClosed(); });
   if (!window_->Create(instance_)) {
     FramelessMessageBox(nullptr, L"主窗口创建失败，请查看 host.log。", L"Xin GameMate", MB_OK);
@@ -733,7 +1215,8 @@ bool ShellApp::EnsureCompanion(const std::string& url) {
     CefRequestContextSettings web_settings;
     CefString(&web_settings.cache_path) = (data_ / L"cef" / L"web").wstring();
     guide_ = std::make_unique<GuideBrowser>(library_->data(), CefRequestContext::CreateContext(web_settings, nullptr),
-        companion_->handle(), companion_->surface(), [this]() { ++browser_count_; }, [this]() { BrowserClosed(); });
+        companion_->handle(), companion_->surface(), [this]() { ++browser_count_; }, [this]() { BrowserClosed(); },
+        [this](int percent) { if (companion_ && !quitting_) companion_->BrowserZoomChanged(percent); });
     companion_->SetHideHandler([this]() {
       companion_hidden_ = true;
       if (!companion_id_.empty()) companion_visibility_[companion_id_].hidden = true;
@@ -764,6 +1247,7 @@ bool ShellApp::EnsureCompanion(const std::string& url) {
 }
 
 void ShellApp::ForgetCompanion(const std::string& id) {
+  CancelAiForGame(id);
   sessions_->Forget(id);
   companion_visibility_.erase(id);
   active_target_.reset();
@@ -1057,6 +1541,8 @@ void ShellApp::RequestQuit() {
   if (companion_) { try { companion_->SavePlacement(); } catch (const std::exception&) { Log("companion.settings_exit_save_failed"); } }
   quitting_ = true;
   *metadata_cancelled_ = true;
+  *ai_cancelled_ = true;
+  if (ai_chat_) ai_chat_->Shutdown();
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   pending_token_.clear(); pending_target_.reset(); active_target_.reset();

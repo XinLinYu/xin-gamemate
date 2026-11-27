@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Compass, Download, Filter, FolderOpen, LayoutGrid, List, Play, Search, Settings } from 'lucide-react';
+import { Compass, Download, Filter, FolderOpen, LayoutGrid, List, Play, Search, Settings, SlidersHorizontal } from 'lucide-react';
 import type { GameEntry, Preferences } from './host';
 import { monogramInitial } from './ambientColor';
 
 type PaletteEntry =
   | { id: string; group: 'games'; label: string; game: GameEntry; running: boolean }
-  | { id: string; group: 'actions'; label: string; meta: string; icon: 'steam' | 'manual' | 'view' | 'settings' | 'guide'; run: () => void }
+  | { id: string; group: 'actions'; label: string; meta: string; icon: 'steam' | 'manual' | 'view' | 'models' | 'settings' | 'guide'; run: () => void }
   | { id: string; group: 'filters'; label: string; meta: string; run: () => void };
 
 export function CommandPalette({
@@ -18,6 +18,7 @@ export function CommandPalette({
   onScanSteam,
   onPickManual,
   onToggleView,
+  onOpenModels,
   onOpenSettings,
   onReplayOnboarding,
   onSetFilter,
@@ -31,6 +32,7 @@ export function CommandPalette({
   onScanSteam: () => void;
   onPickManual: () => void;
   onToggleView: () => void;
+  onOpenModels: () => void;
   onOpenSettings: () => void;
   onReplayOnboarding: () => void;
   onSetFilter: (filter: 'all' | GameEntry['source']) => void;
@@ -61,6 +63,7 @@ export function CommandPalette({
       { id: 'act-steam', group: 'actions' as const, label: '从 Steam 扫描导入游戏', meta: '导入', icon: 'steam' as const, run: onScanSteam },
       { id: 'act-manual', group: 'actions' as const, label: '手动添加本机游戏', meta: '导入', icon: 'manual' as const, run: onPickManual },
       { id: 'act-view', group: 'actions' as const, label: view === 'grid' ? '切换为紧凑列表视图' : '切换为封面网格视图', meta: '视图', icon: 'view' as const, run: onToggleView },
+      { id: 'act-models', group: 'actions' as const, label: '打开大模型 API 配置', meta: '模型', icon: 'models' as const, run: onOpenModels },
       { id: 'act-settings', group: 'actions' as const, label: '打开软件设置', meta: '设置', icon: 'settings' as const, run: onOpenSettings },
       { id: 'act-guide', group: 'actions' as const, label: '重温首次使用引导', meta: '引导', icon: 'guide' as const, run: onReplayOnboarding },
     ].filter(item => match(item.label) || match(item.meta));
@@ -72,7 +75,7 @@ export function CommandPalette({
     ].filter(item => match(item.label) || match(item.meta));
 
     return [...gameItems, ...actionItems, ...filterItems];
-  }, [games, runningIds, query, view, onScanSteam, onPickManual, onToggleView, onOpenSettings, onReplayOnboarding, onSetFilter]);
+  }, [games, runningIds, query, view, onScanSteam, onPickManual, onToggleView, onOpenModels, onOpenSettings, onReplayOnboarding, onSetFilter]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -151,7 +154,7 @@ export function CommandPalette({
                     <Play size={11} />打开
                   </button>
                 </> : item.group === 'actions' ? <>
-                  {item.icon === 'steam' ? <Download size={15} /> : item.icon === 'manual' ? <FolderOpen size={15} /> : item.icon === 'view' ? (view === 'grid' ? <List size={15} /> : <LayoutGrid size={15} />) : item.icon === 'settings' ? <Settings size={15} /> : <Compass size={15} />}
+                  {item.icon === 'steam' ? <Download size={15} /> : item.icon === 'manual' ? <FolderOpen size={15} /> : item.icon === 'view' ? (view === 'grid' ? <List size={15} /> : <LayoutGrid size={15} />) : item.icon === 'models' ? <SlidersHorizontal size={15} /> : item.icon === 'settings' ? <Settings size={15} /> : <Compass size={15} />}
                   <span className="cmd-item-label">{item.label}</span>
                   <span className="cmd-item-meta">{item.meta}</span>
                 </> : <>

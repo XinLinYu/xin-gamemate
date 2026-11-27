@@ -12,18 +12,30 @@ namespace gamemate {
 class LocalData;
 struct WebState;
 inline constexpr char kGuideSessionKey[] = "browser.guide-session";
+inline constexpr char kGuideWebZoomKey[] = "guideWebZoomPercent";
+inline constexpr int kDefaultGuideZoomPercent = 90;
+inline constexpr int kMinGuideZoomPercent = 60;
+inline constexpr int kMaxGuideZoomPercent = 150;
+inline constexpr int kGuideZoomStepPercent = 10;
 bool IsWebUrl(const std::string& url);
 std::string SearchUrl(const std::string& source, const std::string& query);
+int ClampGuideZoomPercent(int percent);
+double GuideZoomLevel(int percent);
 
 // CEF UI thread only. One entry's pages are live; other entries keep only their
 // guide session. The request context belongs to the app, not to an entry.
 class GuideBrowser {
  public:
   GuideBrowser(LocalData& data, CefRefPtr<CefRequestContext> context, HWND window,
-               CefRefPtr<OffscreenView> surface, std::function<void()> opened, std::function<void()> closed);
+               CefRefPtr<OffscreenView> surface, std::function<void()> opened, std::function<void()> closed,
+               std::function<void(int)> zoom_changed = nullptr);
   void SetEntry(const std::string& id);
   void ForgetEntry(const std::string& id);
   void SetVisible(bool visible, bool input_blocked);
+  void OpenSourceUrl(const std::string& url);
+  void SetZoomPercent(int percent);
+  void AdjustZoom(int delta_percent);
+  int zoom_percent() const { return zoom_percent_; }
   void Shutdown();
   std::string Operation(const std::string& method, CefRefPtr<CefDictionaryValue> params);
 
@@ -46,6 +58,7 @@ class GuideBrowser {
   Tab* Find(int id);
   void Load(Session& session);
   void Save(const std::string& id, Session& session);
+  void ApplyZoomToAllTabs();
   std::string Status();
   void OpenTab(const std::string& url);
   void CloseTab(int id);
@@ -58,11 +71,13 @@ class GuideBrowser {
   HWND window_;
   CefRefPtr<OffscreenView> surface_;
   std::function<void()> opened_, closed_;
+  std::function<void(int)> zoom_changed_;
   Session transient_{{}, 0, true};
   std::map<std::string, Session> sessions_;
   std::string entry_;
   int next_id_ = 0;
   int presented_ = 0;
+  int zoom_percent_ = kDefaultGuideZoomPercent;
   bool companion_visible_ = false, page_visible_ = false, input_blocked_ = false;
   bool quitting_ = false;
 };

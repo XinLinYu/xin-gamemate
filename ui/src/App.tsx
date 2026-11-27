@@ -5,6 +5,7 @@ import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp,
 import { callHost, HostError } from './host';
 import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, OverlayStatus, Preferences, SessionStatus, SteamStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
+import { CompanionAi } from './CompanionAi';
 import { ShortcutSettings } from './ShortcutSettings';
 import { GameRecords } from './GameRecords';
 import { GameMenu } from './GameMenu';
@@ -13,6 +14,7 @@ import { Onboarding } from './Onboarding';
 import { CommandPalette } from './CommandPalette';
 import { TheaterView } from './TheaterView';
 import type { LaunchState } from './TheaterView';
+import { ModelConfigs } from './ModelConfigs';
 import { getUiPreferences, updateUiPreferences, useResolvedTheme, useUiPreferences } from './theme';
 import type { CompanionThemeMode, MainThemeMode } from './theme';
 import { monogramInitial, monogramTone, useAmbientRgb } from './ambientColor';
@@ -208,7 +210,7 @@ function LibraryApp() {
   const [notice, publishNotice] = useFeedback();
   const setError = useCallback((message: string) => { if (message) publishNotice(''); publishError(message); }, [publishError, publishNotice]);
   const setNotice = useCallback((message: string) => { if (message) publishError(''); publishNotice(message); }, [publishError, publishNotice]);
-  const [page, setPage] = useState<'library' | 'settings'>('library');
+  const [page, setPage] = useState<'library' | 'models' | 'settings'>('library');
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -752,7 +754,7 @@ function LibraryApp() {
               onAction={action => { void manageGame(game, action); }} />)}
           </section>}
         </div>
-      </>) : <div className="settings-page">
+      </>) : page === 'models' ? <ModelConfigs ready={ready} onError={setError} onNotice={setNotice} /> : <div className="settings-page">
         <h1>设置</h1>
         <section className="settings-group">
           <h2>外观与显示</h2>
@@ -831,7 +833,9 @@ function LibraryApp() {
         onClick={() => { setPage('library'); setActiveGame(null); }}>
         <Gamepad2 size={16} /><span>游戏库</span>
       </button>
-      <button type="button" className="dock-item" title="模型配置 · 即将开放" disabled>
+      <button type="button" className={'dock-item' + (page === 'models' ? ' active' : '')} aria-current={page === 'models' ? 'page' : undefined} title="模型配置"
+        disabled={!ready}
+        onClick={() => { setPage('models'); setActiveGame(null); }}>
         <SlidersHorizontal size={15} /><span>模型配置</span>
       </button>
       <span className="dock-sep" aria-hidden="true" />
@@ -851,6 +855,7 @@ function LibraryApp() {
       onScanSteam={() => { void scanSteam(); }}
       onPickManual={() => { void pickManual(); }}
       onToggleView={() => { void savePreference('view', preferences.view === 'grid' ? 'list' : 'grid'); }}
+      onOpenModels={() => { setPage('models'); setActiveGame(null); }}
       onOpenSettings={() => { setPage('settings'); setActiveGame(null); }}
       onReplayOnboarding={() => setShowOnboarding(true)}
       onSetFilter={next => { setPage('library'); setActiveGame(null); setFilter(next); }}
@@ -1254,7 +1259,7 @@ function Companion({ gameId }: { gameId: string }) {
   </div>;
 
   return <>
-    <div className="companion-backdrop" aria-hidden="true" />
+    {!collapsed && <div className="companion-backdrop" aria-hidden="true" />}
     <main className={'companion-shell' + (collapsed ? ' is-collapsed' : '') + (companionMode ? ' is-passive' : '')}
       aria-label={game ? game.name + '的游戏伴侣' : '游戏伴侣'} aria-hidden={collapsed || undefined} inert={collapsed}>
       <div className="companion-drag" aria-hidden="true" />
@@ -1274,11 +1279,7 @@ function Companion({ gameId }: { gameId: string }) {
             <GameRecords key={game.id} gameId={game.id} passive={companionMode} />
           </div>
           <CompanionBrowser key={game.id} entryId={game.id} gameName={game.name} active={searching} navBar={searching ? navBar : null} windowActions={searching ? windowActions : null} />
-          {page === 'ai' && <section className="companion-ai" aria-label="AI 问答">
-            <Sparkles size={24} className="companion-ai-icon" />
-            <h3>AI 游戏问答即将上线</h3>
-            <p>后续将结合你的游戏待办、备忘录与实时攻略为你解答。</p>
-          </section>}
+          <CompanionAi key={'ai-' + game.id} gameId={game.id} gameName={game.name} active={page === 'ai'} passive={companionMode} onOpenSearch={() => changePage('search')} />
         </>}
       </div>
 

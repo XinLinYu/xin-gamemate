@@ -15,6 +15,7 @@ class GameLibrary;
 class GuideBrowser;
 class OverlaySession;
 class VulkanIntegration;
+class AiChatService;
 
 class ShellApp final : public CefApp,
                        public CefBrowserProcessHandler,
@@ -28,8 +29,15 @@ class ShellApp final : public CefApp,
   void ForgetCompanion(const std::string& id);
   void RecordsChanged(const std::string& id, bool removed = false);
   void LibraryChanged(bool metadata_failed = false, bool metadata_complete = false);
+  void ModelsChanged();
+  void AiChanged(const std::string& game_id, const std::string& conversation_id = "");
+  std::string AiOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
+  void CancelAiForGame(const std::string& game_id);
   void StartMetadata(bool scan = false);
   CefRefPtr<CefTaskRunner> LaunchRunner();
+  CefRefPtr<CefTaskRunner> AiRunner();
+  bool test_mode() const { return test_mode_; }
+  std::shared_ptr<std::atomic<bool>> ai_cancelled() const { return ai_cancelled_; }
   void PrepareGameLaunch();
   std::string CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   std::string SessionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
@@ -68,10 +76,13 @@ class ShellApp final : public CefApp,
   std::unique_ptr<GuideBrowser> guide_;
   std::unique_ptr<OverlaySession> overlay_;
   std::shared_ptr<VulkanIntegration> vulkan_;
+  std::unique_ptr<AiChatService> ai_chat_;
   bool web_companion_visible_ = false;
   CefRefPtr<CefThread> launch_thread_;
   CefRefPtr<CefThread> metadata_thread_;
+  CefRefPtr<CefThread> ai_thread_;
   std::shared_ptr<std::atomic<bool>> metadata_cancelled_ = std::make_shared<std::atomic<bool>>(false);
+  std::shared_ptr<std::atomic<bool>> ai_cancelled_ = std::make_shared<std::atomic<bool>>(false);
   bool metadata_running_ = false, metadata_pending_ = false;
   int browser_count_ = 0;
   bool quitting_ = false;
