@@ -2,7 +2,7 @@
   "name": "xin-gamemate-ui",
   "description": "Xin GameMate — Windows 11 游戏内伴侣工具",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",

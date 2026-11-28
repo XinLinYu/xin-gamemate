@@ -55,6 +55,7 @@ class HostWindow {
   void AiChanged(const std::string& game_id, const std::string& conversation_id = "");
   void BrowserZoomChanged(int percent);
   void UpdateChanged();
+  bool ShowTrayNotification(const std::wstring& title, const std::wstring& body);
   void ShowLoadFailure(int code);
   void UiLoading();
   void UiReady();

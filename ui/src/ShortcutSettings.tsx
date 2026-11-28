@@ -86,7 +86,7 @@ export function ShortcutList({ disabled }: { disabled: boolean }) {
   return <>
     {error && <Toast key={error.id} tone="error" message={error.message} onDismiss={() => setError('')} />}
     <div className="settings-list">
-      <ShortcutRow label="唤出／收起伴侣" value={settings?.toggleShortcut ?? 'Ctrl+Alt+Space'} loaded={!!settings} available={settings?.toggleAvailable ?? true} error={settings?.toggleError ?? ''} disabled={disabled || !settings} save={value => save('toggleShortcut', value)} />
+      <ShortcutRow label="唤出／收起伴侣" value={settings?.toggleShortcut ?? 'Ctrl+Alt+0'} loaded={!!settings} available={settings?.toggleAvailable ?? true} error={settings?.toggleError ?? ''} disabled={disabled || !settings} save={value => save('toggleShortcut', value)} />
       <ShortcutRow label="操作／陪伴模式" value={settings?.modeShortcut ?? 'Ctrl+Alt+M'} loaded={!!settings} available={settings?.modeAvailable ?? true} error={settings?.modeError ?? ''} disabled={disabled || !settings} save={value => save('modeShortcut', value)} />
     </div>
   </>;

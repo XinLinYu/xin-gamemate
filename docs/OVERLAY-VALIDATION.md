@@ -11,6 +11,13 @@
 
 Vulkan 配置位于本机资料目录下的 `vulkan/`。启用范围只包含已导入、实际识别或玩家确认过的程序，不扫描安装目录下所有 exe 作为注入白名单。已有可写用户配置采用定向合并并保留原文备份，删除条目时撤销自己的启用段；无法安全合并时，游戏详情显示原因，DXGI 功能不因此停止。设置与生命周期取舍见 [ADR 0008](adr/0008-scoped-vulkan-loader-layer.md)。
 
+## 2026-11-28：`v1.1.0` 权限不匹配诊断、游戏内快捷键可靠触发与 TSF／第三方中文输入法兼容
+
+- **提权游戏与提权 Steam 识别**：普通权限下通过 `PROCESS_QUERY_LIMITED_INFORMATION` 与 `TokenElevation` 精准区分“宿主非管理员而目标进程提权（`privilege_mismatch`）”与“非提权但拒绝访问（`protected_process`）”，避免游戏加速器以管理员启动 Steam 后出现全量游戏静默无入口且 `host.log` 无记录的黑洞。
+- **按需会话级提权与跨完整性兼容**：保留默认免提权启动，提供玩家主动触发的「以管理员身份重启」（经 `--gamemate-wait-pid` 等待旧宿主完整退出后再初始化 CEF，UAC 取消时旧宿主无损保留）。覆盖画面通道（`Shared`）与截图通道（`CaptureFrame`）显式配置当前用户＋管理员 DACL 与 Medium 完整性 SACL，使管理员模式宿主同时兼容普通权限与提权 DX11／DX12 游戏；为 `XinGameMate.GracefulQuit` 放行 UIPI 过滤，确保普通权限升级器仍能优雅通知提权宿主退出。界面与设置页诚实标注提权 Vulkan 游戏仍受 Loader 忽略 `HKCU` 限制，详见 [ADR 0015](adr/0015-privilege-mismatch-and-opt-in-elevation.md)。
+- **游戏内快捷键可靠触发与双重切换修复**：修复自动显示悬浮入口后首次按唤出快捷键时 `ShellApp::RevealForeground` 展开后又被 `OverlaySession::Toggle` 立刻收起的双重切换缺陷；同时将配置的唤出／模式切换热键同步到共享通道，在覆盖组件中通过 `WindowProc`、`GetRawInputData` 与前台异步键态边缘检测协同触发并做双向 260ms 去重，防止游戏 RawInput／DirectInput／钩子拦截导致系统 `WM_HOTKEY` 无响应，并补充结构化热键诊断日志。
+- **TSF 引擎（UE4／UE5 等）与第三方中文输入法兼容**：解决 Unreal Engine 等同时启用 TSF 并把焦点停驻在空禁用文档管理器（`GUID_COMPARTMENT_EMPTYCONTEXT`）的游戏导致微软拼音与第三方 TSF 中文输入法无法组词的问题——在严守 [ADR 0007](adr/0007-overlay-ime-candidates.md) 不改游戏 COM apartment、不强制 UI-less 的前提下，仅在伴侣可编辑区获得输入期间借用 Windows Cicero 为 `overlay_ime` 创建的可编辑 `ITfDocumentMgr` 焦点，结束编辑或切回游戏时原样恢复游戏原 `ITfDocumentMgr`；并补齐 `WM_IME_REQUEST`（`IMR_QUERYCHARPOSITION`）屏幕坐标响应、`WM_IME_SELECT`／`WM_INPUTLANGCHANGE` 路由、`WM_IME_CHAR` 上屏兜底与按需保留第三方原生候选 UI。
+
 ## 2026-11-27：`v1.0-2` 兼容阶段 1（DX12 晚接入、多覆盖层共存与 Agility SDK）
 
 - **多 vtable 槽位分派与热补丁链共存**：`overlay_hook.cpp` 改为 8 槽位去重分派，覆盖 DX11／DX12 的 `CreateSwapChain`、`CreateSwapChainForHwnd`、`CreateSwapChainForComposition` 及 `CreateDXGIFactory2` 现代工厂；当目标入口已被 Steam `gameoverlayrenderer64.dll` 等前置覆盖层以 `EB F9` 热补丁挂钩导致 `MH_ERROR_UNSUPPORTED_FUNCTION` 时，安全沿跳转链（`EB` / `E9` / `FF 25`）串联挂钩。同步支持子窗口视口（`GetAncestor(..., GA_ROOT)`）与无 `OutputWindow` 的 DirectComposition 交换链（`overlay_renderer.h` `ResolveSwapChainTarget`）。
@@ -71,10 +78,10 @@ ctest --preset windows-x64
 ## 当前使用入口
 
 1. 在主界面添加或导入游戏，并从该条目点击“打开游戏”，或通过原有 Steam／快捷方式启动；启动请求不提前展开伴侣。
-2. 实际游戏进入前台且匹配到条目后，显示关联的悬浮入口。点击入口或按 `Ctrl+Alt+Space` 展开；该快捷键之后用于唤出／收起。切出游戏临时隐藏入口和伴侣，切回恢复原状态，退出游戏后不留下桌面入口。
+2. 实际游戏进入前台且匹配到条目后，显示关联的悬浮入口。点击入口或按 `Ctrl+Alt+0` 展开；该快捷键之后用于唤出／收起。切出游戏临时隐藏入口和伴侣，切回恢复原状态，退出游戏后不留下桌面入口。
 3. 在操作模式使用键鼠操作伴侣和网页；右上角左侧的 Lucide 模式按钮或 `Ctrl+Alt+M` 可进入陪伴模式，将输入交回游戏。按该组合可恢复操作。
 4. 搜索页提供预设搜索来源、游戏名关联和基础网页导航，用于验证本模块的网页链路。文件下载、外部应用唤起和宿主接口访问受到限制。
-5. 右上角最小化按钮将伴侣收为约 44 DIP 的悬浮图标，点击图标或按 `Ctrl+Alt+Space` 恢复原页面。收起会暂停媒体并保留网页，图标以外的输入交回游戏。用户侧不再提供单独断开覆盖入口；彻底退出软件时仍结束接入并清理资源。
+5. 右上角最小化按钮将伴侣收为约 44 DIP 的悬浮图标，点击图标或按 `Ctrl+Alt+0` 恢复原页面。收起会暂停媒体并保留网页，图标以外的输入交回游戏。用户侧不再提供单独断开覆盖入口；彻底退出软件时仍结束接入并清理资源。
 
 接入前沿用实际游戏识别与安装匹配校验：Steam 条目按安装目录边界匹配，手动条目匹配已导入程序或已确认的安装关系，快捷方式先解析目标。启动请求和启动器不作为实际游戏运行的证明；识别与纠正规则见[游戏识别与游玩会话](GAME-SESSIONS.md)。两组快捷键可在设置中自定义；被占用时显示错误，不显示为已生效。
 

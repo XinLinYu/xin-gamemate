@@ -7,7 +7,7 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "1.0.0";
+inline constexpr char kVersion[] = "1.1.0";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));
@@ -60,7 +60,7 @@ inline std::optional<std::string> AssetPath(std::string_view url) {
 }
 
 inline bool IsAllowedMethod(std::string_view method) {
-  return method == "app.info" || method == "app.openLicenses" || method == "app.openLogs" || method == "window.hide" ||
+  return method == "app.info" || method == "app.openLicenses" || method == "app.openLogs" || method == "app.relaunchElevated" || method == "window.hide" ||
          method == "window.show" || method == "window.minimize" || method == "window.toggleMaximize" ||
          method == "window.close" || method == "window.resolveClose" || method == "app.quit" || method == "library.list" ||
          method == "window.opacity" || method == "window.layout" ||

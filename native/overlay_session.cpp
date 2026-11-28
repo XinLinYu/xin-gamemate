@@ -2,11 +2,13 @@
 
 #include <tlhelp32.h>
 #include <objbase.h>
+#include <cstddef>
 #include <stdexcept>
 #include "include/cef_parser.h"
 #include "game_library.h"
 #include "game_sessions.h"
 #include "host_window.h"
+#include "process_privilege.h"
 #include "runtime.h"
 
 namespace gamemate {
@@ -44,15 +46,36 @@ OverlaySession::OverlaySession(HINSTANCE instance, bool test_mode, std::shared_p
   for (size_t index = 0; index < shortcut_values_.size(); ++index) {
     shortcut_values_[index] = library_->Preference(index == 0 ? "toggleShortcut" : "modeShortcut", shortcut_values_[index]);
     const auto shortcut = ParseShortcut(shortcut_values_[index]);
+    parsed_shortcuts_[index] = shortcut;
     shortcut_available_[index] = shortcut && RegisterHotKey(window_, shortcut_ids_[index], shortcut->modifiers | MOD_NOREPEAT, shortcut->key);
     if (!shortcut_available_[index]) { shortcut_errors_[index] = "快捷键未能注册，请在设置中更换组合或释放占用后重试。"; Log("companion.hotkey_failed", GetLastError()); }
   }
   hotkeys_ = shortcut_available_[0] && shortcut_available_[1];
+  Log("companion.hotkeys_registered", (shortcut_available_[0] ? 1 : 0) | (shortcut_available_[1] ? 2 : 0));
+  if (!test_mode_) {
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x06;
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = window_;
+    raw_input_registered_ = RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE;
+    Log(raw_input_registered_ ? "companion.raw_input_ready" : "companion.raw_input_failed",
+        raw_input_registered_ ? 0 : static_cast<int>(GetLastError()));
+  }
   SetTimer(window_, 1, 16, nullptr);
 }
 OverlaySession::~OverlaySession() {
   Stop();
   if (surface_) { surface_->SetFrameSink({}); surface_->SetImeSink({}); }
+  if (raw_input_registered_) {
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x06;
+    rid.dwFlags = RIDEV_REMOVE;
+    rid.hwndTarget = nullptr;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    raw_input_registered_ = false;
+  }
   if (window_) { KillTimer(window_, 1); for (const auto id : shortcut_ids_) UnregisterHotKey(window_, id); DestroyWindow(window_); }
   UnregisterClassW(kClass, GetModuleHandleW(nullptr));
 }
@@ -77,9 +100,60 @@ void OverlaySession::SetShortcut(const std::string& key, const std::string& valu
   try { library_->SetPreference(key, value); }
   catch (...) { UnregisterHotKey(window_, next_id); throw; }
   if (shortcut_available_[index]) UnregisterHotKey(window_, shortcut_ids_[index]);
-  shortcut_ids_[index] = next_id; shortcut_values_[index] = value; shortcut_available_[index] = true; shortcut_errors_[index].clear();
+  shortcut_ids_[index] = next_id; shortcut_values_[index] = value; parsed_shortcuts_[index] = shortcut;
+  shortcut_available_[index] = true; shortcut_errors_[index].clear();
+  raw_tracker_.toggle_down = false; raw_tracker_.mode_down = false;
   hotkeys_ = shortcut_available_[0] && shortcut_available_[1];
+  SyncShortcutsToShared();
   Log("companion.hotkey_changed");
+}
+void OverlaySession::SyncShortcutsToShared() {
+  if (!shared_) return;
+  const auto& toggle = parsed_shortcuts_[0];
+  const auto& mode = parsed_shortcuts_[1];
+  InterlockedExchange(&shared_->toggle_modifiers, toggle ? static_cast<LONG>(toggle->modifiers) : 0);
+  InterlockedExchange(&shared_->toggle_vk, toggle ? static_cast<LONG>(toggle->key) : 0);
+  InterlockedExchange(&shared_->mode_modifiers, mode ? static_cast<LONG>(mode->modifiers) : 0);
+  InterlockedExchange(&shared_->mode_vk, mode ? static_cast<LONG>(mode->key) : 0);
+}
+void OverlaySession::HandleRawInput(HRAWINPUT handle) {
+  if (!handle) return;
+  UINT size = 0;
+  if (GetRawInputData(handle, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size < sizeof(RAWINPUTHEADER) || size > 256) return;
+  alignas(RAWINPUT) unsigned char buffer[256]{};
+  if (GetRawInputData(handle, RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) != size) return;
+  const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer);
+  if (raw->header.dwType != RIM_TYPEKEYBOARD || size < offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD)) return;
+  const auto& kb = raw->data.keyboard;
+  const int matched = raw_tracker_.Process(kb.VKey, kb.MakeCode, kb.Flags, parsed_shortcuts_[0], parsed_shortcuts_[1]);
+  if (matched == 0) return;
+  const HWND foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+  const bool attached_foreground =
+      shared_ && overlay::Read(shared_->alive) && foreground == reinterpret_cast<HWND>(shared_->target_window);
+  const bool companion_foreground = desktop_ && foreground == desktop_;
+  const bool relevant = attached_foreground || companion_foreground || (foreground && raw_target_check_ && raw_target_check_(foreground));
+  if (!relevant) return;
+  if (matched == 1) HandleToggleHotkey("raw_input");
+  else if (matched == 2) HandleModeHotkey("raw_input");
+}
+void OverlaySession::HandleToggleHotkey(const char* source) {
+  const ULONGLONG now = GetTickCount64();
+  if (last_toggle_hotkey_tick_ && now - last_toggle_hotkey_tick_ < 260) return;
+  last_toggle_hotkey_tick_ = now;
+  const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+  Log(std::string("companion.hotkey_toggle source=") + source);
+  reveal_target_.reset();
+  try { if (!reveal_requested_ || reveal_requested_(foreground)) Toggle(foreground); }
+  catch (const std::exception& reason) { std::lock_guard lock(mutex_); error_ = reason.what(); Log("session.reveal_failed"); }
+}
+void OverlaySession::HandleModeHotkey(const char* source) {
+  const ULONGLONG now = GetTickCount64();
+  if (last_mode_hotkey_tick_ && now - last_mode_hotkey_tick_ < 260) return;
+  last_mode_hotkey_tick_ = now;
+  if (visible_ && foreground_ && !collapsed_) {
+    Log(std::string("companion.hotkey_mode source=") + source);
+    SetMode(!interactive_);
+  }
 }
 void OverlaySession::Select(HostWindow& desktop, const GameEntry& entry) {
   if (selected_id_ != entry.id) { selected_id_ = entry.id; diagnostics_ = {}; if (!shared_ || !overlay::Read(shared_->alive)) { attempted_target_.reset(); transient_retries_ = 0; retry_after_ = 0; } }
@@ -250,7 +324,8 @@ void OverlaySession::Connect(const GameProcess& captured) {
   }
   GUID guid{}; CoCreateGuid(&guid); wchar_t token[40]{}; StringFromGUID2(guid, token, 40);
   const std::wstring name = L"Local\\XinGameMate.Overlay." + std::wstring(token);
-  mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(overlay::Shared), name.c_str());
+  CrossIntegrityMappingSecurity mapping_security;
+  mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, mapping_security.get(), PAGE_READWRITE, 0, sizeof(overlay::Shared), name.c_str());
   shared_ = mapping_ ? static_cast<overlay::Shared*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlay::Shared))) : nullptr;
   if (!shared_) { const DWORD code = GetLastError(); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = "无法创建覆盖画面通道。"; failure_stage_ = "frame_channel"; failure_code_ = code; LogState("overlay.attach_failed", code); return; }
   new (shared_) overlay::Shared;
@@ -264,6 +339,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   }
   shared_->entry_size = MulDiv(44, GetDpiForWindow(desktop_), 96);
   shared_->host_pid = GetCurrentProcessId(); shared_->target_window = reinterpret_cast<uint64_t>(foreground);
+  SyncShortcutsToShared();
   surface_->SetFrameSink([this](const void* pixels, int width, int height) { PublishFrame(pixels, width, height); });
   attach_started_ = GetTickCount64();
   poll_tick_ = attach_started_; presentation_wait_ = 0;
@@ -283,7 +359,14 @@ void OverlaySession::Connect(const GameProcess& captured) {
 void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint64_t created) {
   DWORD pid = 0; GetWindowThreadProcessId(target, &pid);
   process_ = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
-  if (!process_) throw AttachFailure("open_process", GetLastError(), "无法取得游戏接入权限。请保持游戏原有保护设置；可在主界面查看接入诊断。");
+  if (!process_) {
+    const DWORD code = GetLastError();
+    if (code == ERROR_ACCESS_DENIED && !IsCurrentProcessElevated() && IsPidElevated(pid).value_or(false)) {
+      throw AttachFailure("privilege_mismatch", code,
+                          "当前游戏正以管理员权限运行，普通权限的 Xin GameMate 无法接入。请以普通权限重启 Steam／游戏，或在主界面点击「以管理员身份重启」。");
+    }
+    throw AttachFailure("open_process", code, "无法取得游戏接入权限（可能受系统或反作弊保护限制）。请保持游戏原有保护设置；可在主界面查看接入诊断。");
+  }
   FILETIME started{}, ended{}, kernel_time{}, user_time{};
   if (!GetProcessTimes(process_, &started, &ended, &kernel_time, &user_time)) throw AttachFailure("process_identity", GetLastError(), "无法确认游戏进程身份，请重新唤出。");
   if (((static_cast<uint64_t>(started.dwHighDateTime) << 32) | started.dwLowDateTime) != created) throw AttachFailure("process_identity", ERROR_INVALID_HANDLE, "原游戏进程已变化，请重新唤出。");
@@ -344,7 +427,8 @@ CapturedGameFrame OverlaySession::CaptureGameFrame(HWND fallback_window) {
     wchar_t token[40]{};
     if (SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid, token, 40) >= 38) {
       const std::wstring map_name = L"Local\\XinGameMate.Capture." + std::wstring(token);
-      HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+      CrossIntegrityMappingSecurity cap_security;
+      HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, cap_security.get(), PAGE_READWRITE, 0,
                                           static_cast<DWORD>(sizeof(overlay::CaptureFrame)), map_name.c_str());
       auto* cap_view = cap_map
           ? static_cast<overlay::CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlay::CaptureFrame)))
@@ -466,6 +550,11 @@ void OverlaySession::Poll() {
   const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
   if (foreground != last_foreground_) {
     last_foreground_ = foreground;
+    raw_tracker_.ReconcileReleased(
+        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0,
+        (GetAsyncKeyState(VK_MENU) & 0x8000) != 0,
+        (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0,
+        ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0);
     if (foreground_changed_) foreground_changed_(foreground);
   }
   if (!shared_) {
@@ -551,6 +640,8 @@ void OverlaySession::Poll() {
   if (ime_error != last_ime_error_) { last_ime_error_ = ime_error; if (ime_error) Log("overlay.ime_failed", ime_error); }
   for (unsigned count = 0; count < overlay::kInputCapacity && overlay::Pop(*shared_, input); ++count) {
     if (input.message == overlay::kExpand) { if (collapsed_ && overlay::Read(shared_->visible)) RequestCollapse(false); }
+    else if (input.message == overlay::kHotkeyToggle) HandleToggleHotkey("overlay");
+    else if (input.message == overlay::kHotkeyMode) HandleModeHotkey("overlay");
     else if (host_ && host_->HandleOverlayInput(input)) {}
     else surface_->SendInput(input);
   }
@@ -599,6 +690,8 @@ std::string OverlaySession::Status() {
   result->SetInt("imeDeferredAssociations", shared_ ? overlay::Read(shared_->ime_deferred_associations) : 0);
   result->SetInt("imeAssociateFlags", shared_ ? overlay::Read(shared_->ime_associate_flags) : 0);
   result->SetInt("imeTsfState", shared_ ? overlay::Read(shared_->ime_tsf_state) : 0);
+  result->SetBool("imeTsfBorrowed", shared_ && overlay::Read(shared_->ime_tsf_borrowed) != 0);
+  result->SetInt("imeTsfReassociations", shared_ ? overlay::Read(shared_->ime_tsf_reassociations) : 0);
   result->SetInt("imeCandidateEvents", shared_ ? overlay::Read(shared_->ime_candidate_events) : 0);
   result->SetInt("imeCandidateBytes", shared_ ? overlay::Read(shared_->ime_candidate_bytes) : 0);
   overlay::Candidates candidates;
@@ -640,13 +733,12 @@ LRESULT CALLBACK OverlaySession::WindowProc(HWND window, UINT message, WPARAM wp
   if (!self) return DefWindowProcW(window, message, wparam, lparam);
   try {
   if (message == WM_HOTKEY) {
-    if (wparam == self->shortcut_ids_[0]) {
-      const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
-      self->reveal_target_.reset();
-      try { if (!self->reveal_requested_ || self->reveal_requested_(foreground)) self->Toggle(foreground); }
-      catch (const std::exception& reason) { std::lock_guard lock(self->mutex_); self->error_ = reason.what(); Log("session.reveal_failed"); }
-    }
-    else if (wparam == self->shortcut_ids_[1] && self->visible_ && self->foreground_ && !self->collapsed_) self->SetMode(!self->interactive_);
+    if (wparam == self->shortcut_ids_[0]) self->HandleToggleHotkey("wm_hotkey");
+    else if (wparam == self->shortcut_ids_[1]) self->HandleModeHotkey("wm_hotkey");
+    return 0;
+  }
+  if (message == WM_INPUT) {
+    self->HandleRawInput(reinterpret_cast<HRAWINPUT>(lparam));
     return 0;
   }
   if (message == WM_APP + 66 && self->MatchesTarget(reinterpret_cast<HWND>(lparam), true)) { self->Toggle(reinterpret_cast<HWND>(lparam), true); return 0; }

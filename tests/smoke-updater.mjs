@@ -38,8 +38,8 @@ const server = http.createServer((req, res) => {
     if (serverMode === 'up_to_date') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        tag_name: 'v1.0.0',
-        name: 'Xin GameMate v1.0.0',
+        tag_name: 'v1.1.0',
+        name: 'Xin GameMate v1.1.0',
         draft: false,
         prerelease: false,
         body: 'Current release',
@@ -239,7 +239,7 @@ try {
     const badLinks = m.querySelectorAll('a[href]').length;
     const installBtn = m.querySelector('.update-install-cta');
     return {
-      hasVersions: text.includes('v1.0.0') && text.includes('v1.2.0'),
+      hasVersions: text.includes('v1.1.0') && text.includes('v1.2.0'),
       hasShaBadge: text.includes('SHA-256 已校验'),
       hasNotes: text.includes('支持启动自动检查更新') && text.includes('安装程序支持智能覆盖升级'),
       hasPolicyNote: text.includes('默认执行覆盖升级') && text.includes('随时取消'),

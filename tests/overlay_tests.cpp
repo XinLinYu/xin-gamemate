@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <imm.h>
+#include <msctf.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
@@ -477,6 +478,53 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     SendMessageW(graphics.window, ime, 7, 0);
     ImmAssociateContext(graphics.window, initial_context);
     Check(repaired, "a game clearing its input context during editing cannot leave IME falsely active");
+    if (!twelve) {
+      // Simulate Unreal Engine 4/5 TSF disabled document manager + third-party IME positioning & WM_IME_CHAR.
+      const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+      {
+        ComPtr<ITfThreadMgr> tm;
+        TfClientId client_id = TF_CLIENTID_NULL;
+        ComPtr<ITfDocumentMgr> ue_disabled_doc;
+        if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&tm))) && tm &&
+            SUCCEEDED(tm->Activate(&client_id)) && SUCCEEDED(tm->CreateDocumentMgr(&ue_disabled_doc)) && ue_disabled_doc) {
+          const HIMC saved_himc = ImmAssociateContext(graphics.window, nullptr);
+          ComPtr<ITfDocumentMgr> prev_assoc;
+          tm->AssociateFocus(graphics.window, ue_disabled_doc.Get(), &prev_assoc);
+          tm->SetFocus(ue_disabled_doc.Get());
+          mapping.data->ime_x = 120; mapping.data->ime_y = 64;
+          InterlockedExchange(&mapping.data->ime_requested, 1);
+          SendMessageW(graphics.window, ime, 7, 0);
+          ComPtr<ITfDocumentMgr> active_doc;
+          tm->GetFocus(&active_doc);
+          Check(Read(mapping.data->ime_tsf_borrowed) == 1 && active_doc && active_doc.Get() != ue_disabled_doc.Get(),
+                "TSF-disabled engine (UE4/UE5 style) receives a live Cicero TSF document manager during companion editing");
+          IMECHARPOSITION pos{}; pos.dwSize = sizeof(pos);
+          const LRESULT pos_ok = SendMessageW(graphics.window, WM_IME_REQUEST, IMR_QUERYCHARPOSITION, reinterpret_cast<LPARAM>(&pos));
+          POINT expected_pt{mapping.data->left + 120, mapping.data->top + 64};
+          ClientToScreen(graphics.window, &expected_pt);
+          Check(pos_ok != 0 && pos.pt.x == expected_pt.x && pos.pt.y == expected_pt.y && pos.cLineHeight > 0,
+                "third-party IME IMR_QUERYCHARPOSITION receives screen-space companion caret coordinates");
+          Input drained;
+          while (Pop(*mapping.data, drained)) {}
+          SendMessageW(graphics.window, WM_IME_CHAR, L'\u4E2D', 1);
+          Input committed{};
+          Check(Pop(*mapping.data, committed) && committed.message == kImeCommit && committed.length == 1 && committed.text[0] == L'\u4E2D',
+                "third-party IME WM_IME_CHAR commits directly to companion instead of leaking to the game");
+          InterlockedExchange(&mapping.data->ime_requested, 0);
+          SendMessageW(graphics.window, ime, 7, 0);
+          ComPtr<ITfDocumentMgr> restored_doc;
+          tm->GetFocus(&restored_doc);
+          Check(Read(mapping.data->ime_tsf_borrowed) == 0 && restored_doc.Get() == ue_disabled_doc.Get(),
+                "ending companion editing restores the game's original TSF disabled document manager");
+          ComPtr<ITfDocumentMgr> unused;
+          tm->AssociateFocus(graphics.window, prev_assoc.Get(), &unused);
+          if (prev_assoc) tm->SetFocus(prev_assoc.Get());
+          ImmAssociateContext(graphics.window, saved_himc);
+          tm->Deactivate();
+        }
+      }
+      if (SUCCEEDED(com_hr)) CoUninitialize();
+    }
     Candidates candidates; candidates.count = 2; candidates.selected = 0;
     wcscpy_s(candidates.text[0], L"中文"); wcscpy_s(candidates.text[1], L"输入法");
     Check(MeasureCandidates(candidates, GetDpiForWindow(graphics.window)), "native candidate fixture uses the same font sizing as the UI");

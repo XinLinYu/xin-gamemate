@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include "ai_attachments.h"
+#include "companion_settings.h"
 #include "offscreen_view.h"
 #include "game_sessions.h"
 
@@ -39,6 +40,7 @@ class OverlaySession {
   void SetShortcut(const std::string& key, const std::string& value);
   void SetRevealHandler(std::function<bool(HWND)> handler) { reveal_requested_ = std::move(handler); }
   void SetForegroundHandler(std::function<void(HWND)> handler) { foreground_changed_ = std::move(handler); }
+  void SetRawTargetCheck(std::function<bool(HWND)> handler) { raw_target_check_ = std::move(handler); }
   void SetConfirmedTargets(std::vector<std::filesystem::path> paths) { confirmed_targets_ = std::move(paths); }
   void SetRevealTarget(const GameProcess& target) { reveal_target_ = target; }
   // Thread-safe clean game-frame capture: uses pre-overlay backbuffer when attached, falling back to window capture.
@@ -55,13 +57,22 @@ class OverlaySession {
   void LogState(const char* event, int error = 0);
   void PublishFrame(const void* pixels, int width, int height);
   void RequestCollapse(bool collapsed);
+  void SyncShortcutsToShared();
+  void HandleRawInput(HRAWINPUT handle);
+  void HandleToggleHotkey(const char* source);
+  void HandleModeHotkey(const char* source);
   HWND window_ = nullptr, desktop_ = nullptr;
   HostWindow* host_ = nullptr;
   std::shared_ptr<GameLibrary> library_;
-  std::array<std::string, 2> shortcut_values_{"Ctrl+Alt+Space", "Ctrl+Alt+M"};
+  std::array<std::string, 2> shortcut_values_{"Ctrl+Alt+0", "Ctrl+Alt+M"};
+  std::array<std::optional<Shortcut>, 2> parsed_shortcuts_{};
   std::array<int, 2> shortcut_ids_{1, 2};
   std::array<bool, 2> shortcut_available_{false, false};
   std::array<std::string, 2> shortcut_errors_;
+  RawHotkeyTracker raw_tracker_{};
+  bool raw_input_registered_ = false;
+  ULONGLONG last_toggle_hotkey_tick_ = 0;
+  ULONGLONG last_mode_hotkey_tick_ = 0;
   CefRefPtr<OffscreenView> surface_;
   HANDLE mapping_ = nullptr, process_ = nullptr, remote_thread_ = nullptr;
   void* remote_parameter_ = nullptr;
@@ -96,6 +107,7 @@ class OverlaySession {
   std::function<void(bool)> collapse_requested_;
   std::function<bool(HWND)> reveal_requested_;
   std::function<void(HWND)> foreground_changed_;
+  std::function<bool(HWND)> raw_target_check_;
   std::optional<GameProcess> reveal_target_;
 };
 }

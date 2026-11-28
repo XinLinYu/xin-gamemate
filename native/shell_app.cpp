@@ -30,6 +30,7 @@
 #include "vulkan_integration.h"
 #include "web_client.h"
 #include "app_updater.h"
+#include "process_privilege.h"
 
 namespace gamemate {
 namespace {
@@ -679,8 +680,8 @@ class ShellClient final : public CefClient,
     if (owner_.surface() && (method == "models.save" || method == "models.remove" || method == "models.setDefault" || method == "models.test")) {
       Log("bridge.denied_models_context"); callback->Failure(403, "请从主界面管理大模型配置。"); return true;
     }
-    if (owner_.surface() && (method == "app.openLicenses" || method == "app.openLogs")) {
-      Log("bridge.denied_about_context"); callback->Failure(403, "请从主界面设置中查看开源许可或诊断日志。"); return true;
+    if (owner_.surface() && (method == "app.openLicenses" || method == "app.openLogs" || method == "app.relaunchElevated")) {
+      Log("bridge.denied_about_context"); callback->Failure(403, "请从主界面执行此系统操作。"); return true;
     }
     if (owner_.surface() && method.starts_with("update.")) {
       Log("bridge.denied_update_context"); callback->Failure(403, "请从主界面检查或安装软件更新。"); return true;
@@ -700,9 +701,76 @@ class ShellClient final : public CefClient,
       result->SetBool("trayAvailable", owner_.tray_available());
       result->SetBool("windowVisible", IsWindowVisible(owner_.handle()) != FALSE);
       result->SetBool("maximized", owner_.maximized());
+      result->SetBool("elevated", IsCurrentProcessElevated());
       auto output = CefValue::Create();
       output->SetDictionary(result);
       callback->Success(CefWriteJSON(output, JSON_WRITER_DEFAULT));
+    } else if (method == "app.relaunchElevated") {
+      if (IsCurrentProcessElevated()) {
+        callback->Success("{\"relaunching\":false,\"alreadyElevated\":true,\"cancelled\":false}");
+      } else if (app_.test_mode()) {
+        callback->Success("{\"relaunching\":false,\"alreadyElevated\":false,\"cancelled\":true}");
+      } else {
+        const auto runner = app_.LaunchRunner();
+        const DWORD current_pid = GetCurrentProcessId();
+        const HWND owner_hwnd = owner_.handle();
+        pending_[query_id] = callback;
+        callback = nullptr;
+        CefRefPtr<ShellClient> self = this;
+        if (!runner->PostTask(CefCreateClosureTask(base::BindOnce([](CefRefPtr<ShellClient> self,
+            HWND owner_hwnd, DWORD current_pid, int64_t query_id) {
+          wchar_t exe[32768]{};
+          const DWORD len = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+          bool dispatched = false;
+          bool cancelled = false;
+          std::string error;
+          if (!len || len >= std::size(exe)) {
+            error = "无法确定程序路径，请手动右键 Xin GameMate 选择「以管理员身份运行」。";
+          } else {
+            const std::wstring params = L"--do-not-de-elevate --gamemate-wait-pid=" + std::to_wstring(current_pid);
+            SHELLEXECUTEINFOW req{sizeof(req)};
+            req.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+            req.hwnd = owner_hwnd;
+            req.lpVerb = L"runas";
+            req.lpFile = exe;
+            req.lpParameters = params.c_str();
+            req.nShow = SW_SHOWNORMAL;
+            if (ShellExecuteExW(&req)) {
+              dispatched = true;
+              Log("app.relaunch_elevated_dispatched");
+            } else {
+              const DWORD code = GetLastError();
+              if (code == ERROR_CANCELLED) {
+                cancelled = true;
+                Log("app.relaunch_elevated_cancelled");
+              } else {
+                Log("app.relaunch_elevated_failed", static_cast<int>(code));
+                error = "无法以管理员身份重启，请检查系统权限设置或手动右键程序选择「以管理员身份运行」。";
+              }
+            }
+          }
+          CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellClient> self, int64_t query_id,
+              bool dispatched, bool cancelled, std::string error) {
+            auto pending = self->pending_.extract(query_id);
+            if (!pending.empty()) {
+              if (!error.empty()) pending.mapped()->Failure(500, error);
+              else {
+                auto res = CefDictionaryValue::Create();
+                res->SetBool("relaunching", dispatched);
+                res->SetBool("alreadyElevated", false);
+                res->SetBool("cancelled", cancelled);
+                auto val = CefValue::Create();
+                val->SetDictionary(res);
+                pending.mapped()->Success(CefWriteJSON(val, JSON_WRITER_DEFAULT));
+              }
+            }
+            if (dispatched) self->app_.ScheduleQuitAfterRelaunch();
+          }, self, query_id, dispatched, cancelled, std::move(error)));
+        }, self, owner_hwnd, current_pid, query_id)))) {
+          auto pending = pending_.extract(query_id);
+          if (!pending.empty()) pending.mapped()->Failure(500, "无法发起管理员重启，请重试。");
+        }
+      }
     } else if (method == "app.openLicenses" || method == "app.openLogs") {
       std::error_code ec;
       const auto directory = method == "app.openLicenses" ? (app_.assets_dir().parent_path() / L"licenses") : (app_.data_dir() / L"logs");
@@ -1232,6 +1300,32 @@ std::string ShellApp::InstallReadyUpdate() {
   value->SetDictionary(result);
   return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
 }
+void ShellApp::ScheduleQuitAfterRelaunch() {
+  if (quitting_) return;
+  CefRefPtr<ShellApp> app(this);
+  CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<ShellApp> self) {
+    if (!self->quitting_) self->RequestQuit();
+  }, app), 120);
+}
+void ShellApp::NotifyPrivilegeMismatch(const std::string& entry_id, DWORD pid) {
+  if (quitting_ || test_mode_ || !window_ || !pid) return;
+  const auto key = std::make_pair(entry_id, pid);
+  if (privilege_notified_.contains(key)) return;
+  if (privilege_notified_.size() >= 64) privilege_notified_.erase(privilege_notified_.begin());
+  privilege_notified_.insert(key);
+  std::wstring display = L"当前游戏";
+  if (!entry_id.empty() && library_) {
+    try {
+      const auto entry = library_->Find(entry_id);
+      const auto wide = CefString(entry.name).ToWString();
+      if (!wide.empty()) display = L"「" + wide + L"」";
+    } catch (...) {}
+  }
+  const std::wstring body = display + L"正以管理员权限运行，普通权限的 Xin GameMate 无法显示悬浮入口。请以普通权限重启 Steam／游戏，或在主界面点击「以管理员身份重启」。";
+  if (window_->ShowTrayNotification(L"游戏权限不匹配 · 伴侣暂未接入", body)) {
+    Log("session.privilege_notified", static_cast<int>(pid));
+  }
+}
 void ShellApp::CancelAiForGame(const std::string& game_id) {
   if (ai_chat_) ai_chat_->CancelForGame(game_id);
   if (drafts_) drafts_->ClearForGame(game_id);
@@ -1493,10 +1587,17 @@ void ShellApp::OnContextInitialized() {
     companion_hidden_ = false; CollapseCompanion(collapsed);
   });
   sessions_ = std::make_shared<GameSessions>(library_);
+  sessions_->SetDetectAmbientSteam(!test_mode_);
   vulkan_ = std::make_shared<VulkanIntegration>(library_, sessions_, data_, test_mode_);
   session_poll_alive_ = std::make_shared<std::atomic<bool>>(true);
   overlay_->SetRevealHandler([this](HWND target) { return RevealForeground(target); });
   overlay_->SetForegroundHandler([this](HWND foreground) { UpdateForeground(foreground); });
+  overlay_->SetRawTargetCheck([this](HWND target) {
+    if (quitting_ || !sessions_) return false;
+    const auto captured = GameSessions::Capture(target);
+    if (!captured || GameSessions::IsPlatformClient(*captured)) return false;
+    return !sessions_->Match(*captured, false).empty();
+  });
   PollSessions();
   window_->SetTrayHandler([this](const std::string& action) { TrayCompanion(action); });
   if (EnsureCompanion(std::string(kUiUrl) + "#entry")) {
@@ -1615,6 +1716,7 @@ void ShellApp::ForgetCompanion(const std::string& id) {
   CancelAiForGame(id);
   sessions_->Forget(id);
   companion_visibility_.erase(id);
+  std::erase_if(privilege_notified_, [&](const auto& item) { return item.first == id; });
   active_target_.reset();
   pending_token_.clear(); pending_target_.reset(); association_previous_id_.clear();
   if (companion_) companion_->SetAssociation("");
@@ -1639,7 +1741,12 @@ void ShellApp::PollSessions() {
                                         std::shared_ptr<std::atomic<bool>> alive) {
       if (!alive->load() || self->quitting_) return;
       bool current_exited = false;
-      for (const auto& session : sessions->States()) if (session.id == self->companion_id_) current_exited = session.status == "exited";
+      for (const auto& session : sessions->States()) {
+        if (session.id == self->companion_id_) current_exited = session.status == "exited";
+        if (session.access_status == "privilege_mismatch" && session.access_pid) {
+          self->NotifyPrivilegeMismatch(session.id, session.access_pid);
+        }
+      }
       if (current_exited && self->active_target_ && sessions->error().empty() && self->companion_) {
         self->active_target_.reset();
         self->companion_->SetGameVisible(false);
@@ -1702,13 +1809,27 @@ bool ShellApp::RevealForeground(HWND window) {
     return false;
   }
   if (GameSessions::IsPlatformClient(*target)) return false;
+  const auto access = sessions_->CheckAccess(*target);
+  if (access.access_status == "privilege_mismatch") {
+    Log("overlay.privilege_mismatch entry=" + access.entry_id + " pid=" + std::to_string(target->pid),
+        static_cast<int>(access.error ? access.error : ERROR_ACCESS_DENIED));
+    NotifyPrivilegeMismatch(access.entry_id, target->pid);
+    throw std::runtime_error("当前游戏正以管理员权限运行，普通权限的 Xin GameMate 无法接入。请以普通权限重启 Steam／游戏，或在主界面点击「以管理员身份重启」。");
+  }
+  if (access.access_status == "protected_process") {
+    Log("overlay.access_denied entry=" + access.entry_id + " pid=" + std::to_string(target->pid),
+        static_cast<int>(access.error ? access.error : ERROR_ACCESS_DENIED));
+    throw std::runtime_error("当前游戏进程拒绝访问（可能受系统或反作弊保护限制），暂无法接入游戏内伴侣。");
+  }
   const auto matches = sessions_->Match(*target);
   if (matches.size() == 1) {
-    bool first = true;
-    for (const auto& session : sessions_->States()) if (session.id == matches[0]) first = session.first_reveal;
-    if (companion_ && companion_id_ == matches[0] && !first) { active_target_ = target; overlay_->SetRevealTarget(*target); return true; }
+    if (companion_ && companion_id_ == matches[0]) {
+      active_target_ = target;
+      overlay_->SetRevealTarget(*target);
+      return true;
+    }
     active_target_ = target;
-    if (!OpenCompanion(matches[0])) throw std::runtime_error("无法打开游戏伴侣，请重新唤出。");
+    if (!OpenCompanion(matches[0], false)) throw std::runtime_error("无法打开游戏伴侣，请重新唤出。");
     overlay_->SetRevealTarget(*target);
     return true;
   }
@@ -1758,6 +1879,8 @@ std::string ShellApp::SessionOperation(HostWindow& owner, const std::string& met
     auto entries = CefListValue::Create();
     for (const auto& session : sessions_->States()) {
       auto item = CefDictionaryValue::Create(); item->SetString("id", session.id); item->SetString("status", scan_error.empty() ? session.status : "unconfirmed");
+      item->SetString("accessStatus", scan_error.empty() ? session.access_status : "ok");
+      item->SetInt("accessError", scan_error.empty() ? static_cast<int>(session.access_error) : 0);
       item->SetInt("processes", static_cast<int>(session.processes)); item->SetInt("generation", static_cast<int>(session.generation));
       item->SetBool("firstReveal", session.first_reveal); item->SetString("page", session.page);
       entries->SetDictionary(entries->GetSize(), item);
@@ -1766,6 +1889,8 @@ std::string ShellApp::SessionOperation(HostWindow& owner, const std::string& met
     result->SetString("currentId", companion_id_);
     result->SetString("associationToken", pending_token_);
     result->SetBool("canCorrect", (active_target_ && GameSessions::IsCurrent(*active_target_)) || (!companion_id_.empty() && sessions_->TargetFor(companion_id_).has_value()));
+    result->SetBool("steamElevated", sessions_->steam_elevated());
+    result->SetBool("hostElevated", GameSessions::HostElevated());
   } else {
     if (&owner != companion_.get()) throw std::runtime_error("请从游戏伴侣中关联当前游戏。");
     if (method == "session.current") {
@@ -1778,7 +1903,7 @@ std::string ShellApp::SessionOperation(HostWindow& owner, const std::string& met
     } else if (method == "session.correct") {
       auto target = active_target_;
       if (!target || !GameSessions::IsCurrent(*target)) target = sessions_->TargetFor(companion_id_);
-      if (!target) throw std::runtime_error("请切回实际游戏，按 " + library_->Preference("toggleShortcut", "Ctrl+Alt+Space") + " 唤出后再关联。");
+      if (!target) throw std::runtime_error("请切回实际游戏，按 " + library_->Preference("toggleShortcut", "Ctrl+Alt+0") + " 唤出后再关联。");
       BeginAssociation(*target);
       result->SetString("token", pending_token_);
     } else {
@@ -1926,6 +2051,15 @@ bool ShellApp::OnAlreadyRunningAppRelaunch(CefRefPtr<CefCommandLine>, const CefS
   CEF_REQUIRE_UI_THREAD();
   if (window_) window_->Show();
   return true;
+}
+
+void ShellApp::OnBeforeCommandLineProcessing(const CefString& process_type,
+                                             CefRefPtr<CefCommandLine> command_line) {
+  if (process_type.empty() && IsCurrentProcessElevated() && command_line) {
+    // Chromium 138+ auto-de-elevates elevated browser processes (exit code 38) unless opted out.
+    // Appending here preserves command_line_args_disabled = true while honoring explicit elevation.
+    command_line->AppendSwitch("do-not-de-elevate");
+  }
 }
 
 void ShellApp::OnWebKitInitialized() {

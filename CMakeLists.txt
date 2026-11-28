@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 1.0.0 LANGUAGES C CXX)
+project(XinGameMate VERSION 1.1.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()
@@ -81,7 +81,7 @@ SET_LIBRARY_TARGET_PROPERTIES(XinGameMate)
 target_compile_definitions(XinGameMate PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_compile_options(XinGameMate PRIVATE /EHsc /permissive- /utf-8)
 target_link_options(XinGameMate PRIVATE /IGNORE:4199)
-target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 oleaut32 windowscodecs dwmapi winsqlite3 imm32 crypt32 winhttp bcrypt)
+target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 oleaut32 windowscodecs dwmapi winsqlite3 imm32 crypt32 winhttp bcrypt advapi32)
 set_target_properties(XinGameMate PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
@@ -104,7 +104,7 @@ add_custom_target(gamemate_runtime ALL
   COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -NonInteractive -File "${CMAKE_SOURCE_DIR}/scripts/set-app-icon.ps1"
           -ExecutablePath "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.exe" -IconPath "${CMAKE_SOURCE_DIR}/native/resources/xingamemate.ico"
           -ProductName "Xin GameMate" -CompanyName "Xinlindeyu" -FileDescription "Xin GameMate"
-          -FileVersion "1.0.0.0" -ProductVersion "1.0.0" -OriginalFilename "XinGameMate.exe"
+          -FileVersion "1.1.0.0" -ProductVersion "1.1.0" -OriginalFilename "XinGameMate.exe"
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/ui/dist" "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CEF_RESOURCE_DIR}" "$<TARGET_FILE_DIR:XinGameMate>"
@@ -168,7 +168,7 @@ add_executable(overlay_tests tests/overlay_tests.cpp native/overlay_renderer.cpp
 target_include_directories(overlay_tests PRIVATE native)
 target_compile_definitions(overlay_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(overlay_tests PRIVATE /EHsc /utf-8)
-target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi d3dcompiler imm32)
+target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi d3dcompiler imm32 advapi32 ole32 oleaut32)
 add_dependencies(overlay_tests gamemate_overlay)
 add_test(NAME native_overlay_protocol COMMAND overlay_tests --protocol-only)
 set_tests_properties(native_overlay_protocol PROPERTIES TIMEOUT 15)

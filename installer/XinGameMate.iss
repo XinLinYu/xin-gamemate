@@ -6,7 +6,7 @@
 ; explicit user confirmation and cancel option).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
 #endif
 #ifndef CleanUninstallBelowVersion
   #define CleanUninstallBelowVersion "1.0.0"
@@ -46,11 +46,11 @@ CloseApplications=no
 RestartApplications=no
 DirExistsWarning=no
 UsePreviousAppDir=yes
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion=1.1.0.0
 VersionInfoTextVersion={#MyAppVersion}
 VersionInfoCompany=Xinlindeyu
 VersionInfoProductName=Xin GameMate
-VersionInfoProductVersion=1.0.0.0
+VersionInfoProductVersion=1.1.0.0
 VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoDescription=Xin GameMate 安装程序
 
@@ -623,6 +623,24 @@ begin
   begin
     Result := '检测到仍有正在运行的游戏占用 XinGameMate.Overlay.dll，安装已取消。请先关闭游戏后重试。';
     Exit;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir, Params: string;
+  ResultCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    // Grant read+execute only to AppContainer/LPAC SIDs on the binary install folder
+    // (never user data) so Chromium sandboxed utility processes do not hit 0x5 on %LOCALAPPDATA%\Programs.
+    AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+    if (Length(AppDir) > 3) and DirExists(AppDir) then
+    begin
+      Params := '"' + AppDir + '" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /C /Q';
+      Exec(ExpandConstant('{sys}\icacls.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
   end;
 end;
 

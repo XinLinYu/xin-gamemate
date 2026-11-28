@@ -115,9 +115,39 @@ int main(int argc, char** argv) {
   } else check(false, "native file picker can be created");
   picker.Reset();
   if (SUCCEEDED(com)) CoUninitialize();
-  for (const char* shortcut : {"Ctrl+Alt+Space", "Ctrl+Alt+M", "Shift+F2", "Win+Ctrl+9", "Alt+PageDown", "Ctrl+ArrowLeft", "Ctrl+F24"}) check(ParseShortcut(shortcut).has_value(), shortcut);
+  for (const char* shortcut : {"Ctrl+Alt+0", "Ctrl+Alt+Space", "Ctrl+Alt+M", "Shift+F2", "Win+Ctrl+9", "Alt+PageDown", "Ctrl+ArrowLeft", "Ctrl+F24"}) check(ParseShortcut(shortcut).has_value(), shortcut);
   for (const char* shortcut : {"", "A", "Ctrl", "Ctrl+Ctrl+A", "Ctrl+Alt+", "Ctrl+F12", "Ctrl+F25", "Ctrl+F01", "Meta+A", "Ctrl+é", "Ctrl+Space+M"}) check(!ParseShortcut(shortcut), shortcut);
-  check(SameShortcut(*ParseShortcut("Ctrl+Alt+Space"), *ParseShortcut("Alt+Ctrl+Space")), "modifier order has no effect on identity");
+  check(SameShortcut(*ParseShortcut("Ctrl+Alt+0"), *ParseShortcut("Alt+Ctrl+0")), "modifier order has no effect on identity");
+  {
+    const auto toggle = ParseShortcut("Ctrl+Alt+0");
+    const auto mode = ParseShortcut("Ctrl+Alt+M");
+    RawHotkeyTracker tracker;
+    // Bare '0' never triggers.
+    check(tracker.Process('0', 0x0B, RI_KEY_MAKE, toggle, mode) == 0, "bare 0 does not trigger toggle");
+    check(tracker.Process('0', 0x0B, RI_KEY_BREAK, toggle, mode) == 0, "0 release resets latch");
+    // Left Ctrl + Left Alt + 0 triggers once, suppresses auto-repeat, resets on release.
+    check(tracker.Process(VK_CONTROL, 0x1D, RI_KEY_MAKE, toggle, mode) == 0, "left ctrl down");
+    check(tracker.Process(VK_MENU, 0x38, RI_KEY_MAKE, toggle, mode) == 0, "left alt down");
+    check(tracker.Process('0', 0x0B, RI_KEY_MAKE, toggle, mode) == 1, "Ctrl+Alt+0 raw input triggers toggle");
+    check(tracker.Process('0', 0x0B, RI_KEY_MAKE, toggle, mode) == 0, "held Ctrl+Alt+0 repeat is deduplicated");
+    check(tracker.Process('0', 0x0B, RI_KEY_BREAK, toggle, mode) == 0, "0 release clears repeat latch");
+    check(tracker.Process('M', 0x32, RI_KEY_MAKE, toggle, mode) == 2, "Ctrl+Alt+M raw input triggers mode toggle");
+    check(tracker.Process('M', 0x32, RI_KEY_BREAK, toggle, mode) == 0, "M release clears latch");
+    // Extra Shift modifier prevents false match.
+    check(tracker.Process(VK_SHIFT, 0x2A, RI_KEY_MAKE, toggle, mode) == 0, "left shift down");
+    check(tracker.Process('0', 0x0B, RI_KEY_MAKE, toggle, mode) == 0, "Ctrl+Alt+Shift+0 does not match Ctrl+Alt+0");
+    check(tracker.Process('0', 0x0B, RI_KEY_BREAK, toggle, mode) == 0, "0 break after extra shift");
+    check(tracker.Process(VK_SHIFT, 0x2A, RI_KEY_BREAK, toggle, mode) == 0, "left shift up");
+    // Right Ctrl held while Left Ctrl released keeps Ctrl active.
+    check(tracker.Process(VK_CONTROL, 0x1D, RI_KEY_MAKE | RI_KEY_E0, toggle, mode) == 0, "right ctrl down");
+    check(tracker.Process(VK_CONTROL, 0x1D, RI_KEY_BREAK, toggle, mode) == 0, "left ctrl up keeps right ctrl");
+    check(tracker.Process('0', 0x0B, RI_KEY_MAKE, toggle, mode) == 1, "Right Ctrl + Left Alt + 0 triggers toggle");
+    check(tracker.Process('0', 0x0B, RI_KEY_BREAK, toggle, mode) == 0, "0 up");
+    // ReconcileReleased clears missed modifier keyups after UAC/desktop switch.
+    tracker.ReconcileReleased(false, false, false, false);
+    check(tracker.Modifiers() == 0 && tracker.Process('0', 0x0B, RI_KEY_MAKE, toggle, mode) == 0,
+          "reconciling released modifiers prevents stuck shortcut state");
+  }
   const RECT work{-1920, 0, 0, 1080};
   auto bounds = FitCompanionBounds({5000, -5000, 5640, -4520}, work);
   check(bounds.left == -640 && bounds.top == 0 && bounds.right == 0 && bounds.bottom == 480, "missing monitor restores inside nearest work area");

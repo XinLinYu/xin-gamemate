@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, Copy, FolderOpen, LoaderCircle, NotebookPen, Pencil, Pin, PinOff, Play, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowLeft, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, Copy, FolderOpen, LoaderCircle, NotebookPen, Pencil, Pin, PinOff, Play, ShieldAlert, Sparkles, Trash2 } from 'lucide-react';
 import { callHost } from './host';
 import type { GameDetails, GameEntry, OverlayStatus, PlaySession } from './host';
 import { GameRecords } from './GameRecords';
@@ -17,6 +17,7 @@ const overlayStages: Record<string, string> = {
   presentation_queue: '等待渲染队列',
   first_frame: '等待首帧',
   render: '画面绘制',
+  privilege_mismatch: '权限不匹配',
   open_process: '进程访问权限',
   process_identity: '进程识别',
   architecture: '程序架构检查',
@@ -47,6 +48,10 @@ export function TheaterView({
   runtime,
   runtimeError,
   overlay,
+  hostElevated,
+  steamElevated,
+  relaunchingElevated,
+  onRelaunchElevated,
   onBack,
   onOpen,
   onAction,
@@ -57,6 +62,10 @@ export function TheaterView({
   runtime?: PlaySession;
   runtimeError: string;
   overlay: OverlayStatus | null;
+  hostElevated: boolean;
+  steamElevated: boolean;
+  relaunchingElevated: boolean;
+  onRelaunchElevated: () => void;
   onBack: () => void;
   onOpen: () => void;
   onAction: (action: GameAction) => void;
@@ -122,8 +131,19 @@ export function TheaterView({
     copyTimer.current = window.setTimeout(() => setCopied(false), 1600);
   }
 
+  const isPrivilegeMismatch = runtime?.accessStatus === 'privilege_mismatch' || connection?.failureStage === 'privilege_mismatch';
+  const isProtectedProcess = !isPrivilegeMismatch && runtime?.accessStatus === 'protected_process';
+  const isSteamPrivilegeRisk = !hostElevated && steamElevated && game.source === 'steam' && runtime?.status !== 'running';
   const launchLabel = opening ? '正在发送' : launch?.status === 'requested' ? '已发出' : launch?.status === 'failed' ? '发送失败' : '未发送';
-  const runtimeLabel = runtime?.status === 'running' ? '运行中' : runtime?.status === 'exited' ? '已退出' : '未运行';
+  const runtimeLabel = runtime?.status === 'running'
+    ? '运行中'
+    : isPrivilegeMismatch
+      ? '权限受限（管理员运行中）'
+      : isProtectedProcess
+        ? '访问受保护'
+        : runtime?.status === 'exited'
+          ? '已退出'
+          : '未运行';
 
   return <section className="theater-view game-details-modal" aria-label="游戏详情">
     <header className="theater-hero">
@@ -157,6 +177,8 @@ export function TheaterView({
               <span>·</span>
               <CompatibilityBadge status={details?.compatibility ?? game.compatibility} />
               {runtime?.status === 'running' && <><span>·</span><span className="running-badge"><span className="live-dot" />运行中</span></>}
+              {runtime?.status !== 'running' && isPrivilegeMismatch && <><span>·</span><span className="access-badge mismatch"><ShieldAlert size={11} aria-hidden="true" />权限受限</span></>}
+              {runtime?.status !== 'running' && isProtectedProcess && <><span>·</span><span className="access-badge protected"><ShieldAlert size={11} aria-hidden="true" />访问受保护</span></>}
             </div>
             <h1>{game.name}</h1>
           </div>
@@ -196,16 +218,69 @@ export function TheaterView({
           </section>}
         </div>
 
-        {connection && <section aria-label="伴侣接入状态">
+        {(connection || isPrivilegeMismatch || isProtectedProcess || isSteamPrivilegeRisk) && <section aria-label="伴侣接入状态">
           <h2 className="flat-section-label">游戏内伴侣</h2>
           <dl className="flat-facts">
             <div className="flat-fact-row">
               <dt>接入状态</dt>
-              <dd>{connection.phase === 'attached' ? '已显示' : connection.phase === 'attaching' ? '正在连接' : connection.phase === 'waiting' ? '等待游戏画面' : connection.phase === 'failed' ? '暂未显示' : '未接入'}</dd>
+              <dd>
+                {isPrivilegeMismatch
+                  ? '未接入（权限不匹配）'
+                  : isProtectedProcess
+                    ? '未接入（进程受保护）'
+                    : connection?.phase === 'attached'
+                      ? '已显示'
+                      : connection?.phase === 'attaching'
+                        ? '正在连接'
+                        : connection?.phase === 'waiting'
+                          ? '等待游戏画面'
+                          : connection?.phase === 'failed'
+                            ? '暂未显示'
+                            : isSteamPrivilegeRisk
+                              ? '待处理（Steam 处于管理员权限）'
+                              : '未接入'}
+              </dd>
             </div>
-            {connection.api > 0 && <div className="flat-fact-row"><dt>图形接口</dt><dd>{connection.api === 100 ? 'Vulkan' : 'DirectX ' + connection.api}</dd></div>}
+            {connection && connection.api > 0 && <div className="flat-fact-row"><dt>图形接口</dt><dd>{connection.api === 100 ? 'Vulkan' : 'DirectX ' + connection.api}</dd></div>}
           </dl>
-          {(connection.phase === 'failed' || connection.phase === 'waiting') && <>
+          {(isPrivilegeMismatch || isSteamPrivilegeRisk) && <div className="privilege-detail-box" role="alert">
+            <p className="dialog-error">
+              <ShieldAlert size={15} />
+              {isPrivilegeMismatch
+                ? '检测到这款游戏正以管理员权限运行，普通权限的 Xin GameMate 无法读取画面或显示悬浮入口。'
+                : '检测到当前 Steam 正以管理员权限运行（常见于加速器以管理员拉起 Steam），由此启动的本作将无法显示游戏内悬浮入口。'}
+            </p>
+            <p className="privilege-vulkan-note">
+              优先建议以普通权限重启 Steam／游戏（DX11／DX12／Vulkan 全部可用）；如必须以管理员运行，也可临时提升 Xin GameMate 权限（支持 DX11／DX12，提权运行的 Vulkan 游戏受系统 Loader 限制仍需普通权限）。
+            </p>
+            {!hostElevated && <div className="privilege-inline-actions">
+              <button type="button" className="primary-button" disabled={relaunchingElevated} onClick={onRelaunchElevated}>
+                {relaunchingElevated ? <LoaderCircle size={14} className="spin" /> : <ShieldAlert size={14} />}
+                <span>{relaunchingElevated ? '等待授权…' : '以管理员身份重启 Xin GameMate'}</span>
+              </button>
+            </div>}
+            {isPrivilegeMismatch && <details className="tech-diagnostics">
+              <summary><ChevronDown size={13} />技术诊断信息</summary>
+              <div className="tech-diagnostics-body">
+                阶段：权限不匹配<br />
+                代码：0x{((runtime?.accessError || connection?.failureCode || 5) >>> 0).toString(16).toUpperCase()}
+              </div>
+            </details>}
+          </div>}
+          {isProtectedProcess && <div className="privilege-detail-box" role="alert">
+            <p className="dialog-error">
+              <CircleAlert size={15} />
+              当前游戏进程拒绝读取模块（非提权原因，可能受系统或反作弊保护限制），暂无法显示游戏内悬浮入口。请保持游戏原有保护设置。
+            </p>
+            <details className="tech-diagnostics">
+              <summary><ChevronDown size={13} />技术诊断信息</summary>
+              <div className="tech-diagnostics-body">
+                阶段：进程访问权限<br />
+                代码：0x{((runtime?.accessError || 5) >>> 0).toString(16).toUpperCase()}
+              </div>
+            </details>
+          </div>}
+          {!isPrivilegeMismatch && !isProtectedProcess && connection && (connection.phase === 'failed' || connection.phase === 'waiting') && <>
             <p className={connection.phase === 'failed' ? 'dialog-error' : 'theater-note'} style={{ marginTop: 10 }} role={connection.phase === 'failed' ? 'alert' : 'status'}>
               {connection.phase === 'failed' && <CircleAlert size={15} />}
               {connection.phase === 'waiting' ? '尚未检测到游戏画面，进入主界面后会自动出现；也可切回游戏按 ' + connection.toggleShortcut + ' 重试。' : (connection.error || '游戏内伴侣暂未显示，切回游戏按 ' + connection.toggleShortcut + ' 重试。')}

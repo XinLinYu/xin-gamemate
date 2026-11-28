@@ -8,7 +8,7 @@
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 7;
+constexpr uint32_t kProtocol = 8;
 constexpr int kMaxWidth = 2048;
 constexpr int kMaxHeight = 1536;
 constexpr int kCaptureMaxEdge = 1920;
@@ -20,6 +20,8 @@ constexpr UINT kImeCancel = WM_APP + 43;
 constexpr UINT kCaptureLost = WM_APP + 44;
 constexpr UINT kExpand = WM_APP + 45;
 constexpr UINT kMoveEntry = WM_APP + 46;
+constexpr UINT kHotkeyToggle = WM_APP + 47;
+constexpr UINT kHotkeyMode = WM_APP + 48;
 constexpr unsigned kCandidateCapacity = 9;
 struct Candidates {
   unsigned count = 0, selected = UINT_MAX;
@@ -89,8 +91,14 @@ struct Shared {
   volatile LONG ime_deferred_associations = 0;
   volatile LONG ime_associate_flags = 0;
   volatile LONG ime_tsf_state = 0;
+  volatile LONG ime_tsf_borrowed = 0;
+  volatile LONG ime_tsf_reassociations = 0;
   volatile LONG ime_candidate_events = 0;
   volatile LONG ime_candidate_bytes = 0;
+  volatile LONG toggle_modifiers = 0;
+  volatile LONG toggle_vk = 0;
+  volatile LONG mode_modifiers = 0;
+  volatile LONG mode_vk = 0;
   volatile LONG candidate_lock = 0;
   volatile LONG candidate_frame = 0;
   volatile LONG capture_request = 0;

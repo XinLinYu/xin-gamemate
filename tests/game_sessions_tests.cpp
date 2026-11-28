@@ -7,6 +7,7 @@
 #include "game_sessions.h"
 #include "game_library.h"
 #include "local_data.h"
+#include "process_privilege.h"
 
 namespace {
 HWND Window(DWORD pid) {
@@ -140,6 +141,29 @@ int wmain(int argc, wchar_t** argv) {
       outside.executable = std::filesystem::path(std::filesystem::path(argv[1]).parent_path().wstring() + L"-other") / std::filesystem::path(argv[1]).filename();
       check(steam_sessions.Match(outside).empty(), "Steam directory prefix cannot match a sibling installation");
       check(steam_library->Find(steam_candidate.id).launch == "steam://run/4242", "running detection preserves the normal Steam launch entry");
+    }
+    check(gamemate::ClassifyAccessDenied(false, true) == gamemate::AccessStatus::PrivilegeMismatch, "non-elevated host + elevated target classifies as privilege_mismatch");
+    check(gamemate::ClassifyAccessDenied(false, false) == gamemate::AccessStatus::ProtectedProcess, "non-elevated host + non-elevated denied target classifies as protected_process");
+    check(gamemate::ClassifyAccessDenied(false, std::nullopt) == gamemate::AccessStatus::ProtectedProcess, "unreadable token defaults to protected_process instead of guessing elevation");
+    check(gamemate::ClassifyAccessDenied(true, true) == gamemate::AccessStatus::ProtectedProcess, "elevated host + elevated denied target classifies as protected_process");
+    check(gamemate::ClassifyAccessDenied(true, false) == gamemate::AccessStatus::ProtectedProcess, "elevated host + non-elevated denied target classifies as protected_process");
+    check(std::string(gamemate::AccessStatusName(gamemate::AccessStatus::PrivilegeMismatch)) == "privilege_mismatch", "privilege_mismatch wire name");
+    check(std::string(gamemate::AccessStatusName(gamemate::AccessStatus::ProtectedProcess)) == "protected_process", "protected_process wire name");
+    check(gamemate::IsPidElevated(GetCurrentProcessId()).has_value(), "current process token elevation is readable");
+    check(gamemate::IsPidElevated(GetCurrentProcessId()).value() == gamemate::IsCurrentProcessElevated(), "PID elevation probe agrees with current process elevation");
+    sessions.Refresh();
+    check(state(added.id).access_status == "ok" && state(added.id).access_error == 0, "accessible running fixture reports ok access_status");
+    check(sessions.CheckAccess(*current).access_status == "ok", "CheckAccess reports ok on accessible owned fixture");
+    {
+      gamemate::CrossIntegrityMappingSecurity security;
+      check(security.get() != nullptr, "cross-integrity shared-memory security descriptor builds cleanly");
+      const std::wstring map_name = L"Local\\XinGameMate.SecTest." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+      HANDLE created = CreateFileMappingW(INVALID_HANDLE_VALUE, security.get(), PAGE_READWRITE, 0, 4096, map_name.c_str());
+      check(created != nullptr, "CreateFileMappingW succeeds with Medium-integrity SACL + User/Admin DACL");
+      HANDLE opened = created ? OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, map_name.c_str()) : nullptr;
+      check(opened != nullptr, "OpenFileMappingW(FILE_MAP_ALL_ACCESS) succeeds on cross-integrity mapping");
+      if (opened) CloseHandle(opened);
+      if (created) CloseHandle(created);
     }
     sessions.Stop();
     std::cout << checks << " game session checks passed\n";

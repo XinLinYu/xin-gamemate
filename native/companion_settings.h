@@ -122,4 +122,75 @@ inline std::optional<Shortcut> ParseShortcut(std::string_view value) {
   return result.modifiers && result.key ? std::optional(result) : std::nullopt;
 }
 inline bool SameShortcut(const Shortcut& first, const Shortcut& second) { return first.key == second.key && first.modifiers == second.modifiers; }
+
+struct RawHotkeyTracker {
+  bool lctrl = false, rctrl = false;
+  bool lalt = false, ralt = false;
+  bool lshift = false, rshift = false;
+  bool lwin = false, rwin = false;
+  bool toggle_down = false, mode_down = false;
+
+  UINT Modifiers() const {
+    UINT mods = 0;
+    if (lctrl || rctrl) mods |= MOD_CONTROL;
+    if (lalt || ralt) mods |= MOD_ALT;
+    if (lshift || rshift) mods |= MOD_SHIFT;
+    if (lwin || rwin) mods |= MOD_WIN;
+    return mods;
+  }
+
+  void Reset() {
+    lctrl = rctrl = lalt = ralt = lshift = rshift = lwin = rwin = false;
+    toggle_down = mode_down = false;
+  }
+
+  void ReconcileReleased(bool ctrl_down, bool alt_down, bool shift_down, bool win_down) {
+    if (!ctrl_down) { lctrl = false; rctrl = false; }
+    if (!alt_down) { lalt = false; ralt = false; }
+    if (!shift_down) { lshift = false; rshift = false; }
+    if (!win_down) { lwin = false; rwin = false; }
+  }
+
+  // Returns: 0 = none, 1 = toggle shortcut triggered, 2 = mode shortcut triggered.
+  int Process(USHORT vkey, USHORT make_code, USHORT flags,
+              const std::optional<Shortcut>& toggle,
+              const std::optional<Shortcut>& mode) {
+    if (vkey == 0 || vkey >= 255) return 0;
+    const bool up = (flags & RI_KEY_BREAK) != 0;
+    const bool e0 = (flags & RI_KEY_E0) != 0;
+    if (vkey == VK_CONTROL) { (e0 ? rctrl : lctrl) = !up; return 0; }
+    if (vkey == VK_LCONTROL) { lctrl = !up; return 0; }
+    if (vkey == VK_RCONTROL) { rctrl = !up; return 0; }
+    if (vkey == VK_MENU) { (e0 ? ralt : lalt) = !up; return 0; }
+    if (vkey == VK_LMENU) { lalt = !up; return 0; }
+    if (vkey == VK_RMENU) { ralt = !up; return 0; }
+    if (vkey == VK_SHIFT) {
+      const bool right = make_code == 0x36;
+      (right ? rshift : lshift) = !up;
+      return 0;
+    }
+    if (vkey == VK_LSHIFT) { lshift = !up; return 0; }
+    if (vkey == VK_RSHIFT) { rshift = !up; return 0; }
+    if (vkey == VK_LWIN) { lwin = !up; return 0; }
+    if (vkey == VK_RWIN) { rwin = !up; return 0; }
+
+    if (up) {
+      if (toggle && vkey == toggle->key) toggle_down = false;
+      if (mode && vkey == mode->key) mode_down = false;
+      return 0;
+    }
+    const UINT mods = Modifiers();
+    if (toggle && vkey == toggle->key) {
+      const bool fire = !toggle_down && mods == toggle->modifiers;
+      toggle_down = true;
+      return fire ? 1 : 0;
+    }
+    if (mode && vkey == mode->key) {
+      const bool fire = !mode_down && mods == mode->modifiers;
+      mode_down = true;
+      return fire ? 2 : 0;
+    }
+    return 0;
+  }
+};
 }  // namespace gamemate

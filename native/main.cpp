@@ -6,6 +6,7 @@
 #include "shell_app.h"
 #include "runtime.h"
 #include "frameless_dialog.h"
+#include "process_privilege.h"
 #include "vulkan_cleanup.h"
 
 namespace {
@@ -17,6 +18,19 @@ struct ScopedHandle {
   HANDLE handle = nullptr;
   ~ScopedHandle() { if (handle) CloseHandle(handle); }
 };
+void WaitForPreviousInstance(const std::string& pid_text) {
+  if (pid_text.empty() || pid_text.size() > 10) return;
+  DWORD pid = 0;
+  for (unsigned char c : pid_text) {
+    if (c < '0' || c > '9') return;
+    pid = pid * 10 + (c - '0');
+  }
+  if (pid <= 4 || pid == GetCurrentProcessId()) return;
+  HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!previous) return;
+  WaitForSingleObject(previous, 15000);
+  CloseHandle(previous);
+}
 int RunMain(HINSTANCE instance, void* sandbox_info) {
   CefMainArgs args(instance);
   CefRefPtr<gamemate::ShellApp> app = new gamemate::ShellApp;
@@ -61,6 +75,9 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
     data = std::filesystem::path(command->GetSwitchValue("gamemate-data-dir").ToWString());
     if (!data.is_absolute()) return 1;
   }
+  if (command->HasSwitch("gamemate-wait-pid")) {
+    WaitForPreviousInstance(command->GetSwitchValue("gamemate-wait-pid").ToString());
+  }
   ScopedHandle instance_mutex;
   if (!test_mode) instance_mutex.handle = CreateMutexW(nullptr, FALSE, L"Local\\XinGameMate.Instance");
   std::error_code error;
@@ -71,6 +88,7 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   }
   gamemate::SetLogFile(data / L"logs" / L"host.log");
   gamemate::Log("app.starting");
+  if (gamemate::IsCurrentProcessElevated()) gamemate::Log("app.elevated");
   std::string update_url_override;
   bool update_dry_run = false;
   if (test_mode) {

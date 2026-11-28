@@ -81,7 +81,7 @@ try {
   check('main window cannot adjust companion opacity', !(await main.call('window.opacity', { id: fixture.first, opacity: 50 })).ok);
   if (phase === 'save') {
     const original = (await main.call('settings.get')).data;
-    check('two defaults retain the established combinations', original.toggleShortcut === 'Ctrl+Alt+Space' && original.modeShortcut === 'Ctrl+Alt+M');
+    check('two defaults retain the established combinations', original.toggleShortcut === 'Ctrl+Alt+0' && original.modeShortcut === 'Ctrl+Alt+M');
     const free = ['F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F13'].map(key => 'Ctrl+Alt+' + key).filter(key => run('--probe', key).status === 0);
     check('isolated checks have three available test combinations', free.length >= 3);
     fixture.toggle = free[0]; fixture.mode = free[1]; fixture.conflict = free[2];

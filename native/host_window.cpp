@@ -95,6 +95,10 @@ bool HostWindow::Create(HINSTANCE instance) {
   }
   taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
   graceful_quit_ = RegisterWindowMessageW(L"XinGameMate.GracefulQuit");
+  if (!companion_ && graceful_quit_) {
+    // Allow a standard-privilege installer/uninstaller to gracefully close an elevated session.
+    ChangeWindowMessageFilterEx(hwnd_, graceful_quit_, MSGFLT_ALLOW, nullptr);
+  }
   if (!companion_) AddTray();
   if (!companion_) Show();
   Log("window.created");
@@ -126,6 +130,18 @@ void HostWindow::RemoveTray() {
   data.uID = 1;
   Shell_NotifyIconW(NIM_DELETE, &data);
   tray_available_ = false;
+}
+
+bool HostWindow::ShowTrayNotification(const std::wstring& title, const std::wstring& body) {
+  if (companion_ || !tray_available_ || !hwnd_ || exiting_) return false;
+  NOTIFYICONDATAW data{sizeof(data)};
+  data.hWnd = hwnd_;
+  data.uID = 1;
+  data.uFlags = NIF_INFO;
+  data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+  wcsncpy_s(data.szInfoTitle, title.c_str(), _TRUNCATE);
+  wcsncpy_s(data.szInfo, body.c_str(), _TRUNCATE);
+  return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
 }
 
 void HostWindow::TrayCommand(UINT command) {

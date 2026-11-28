@@ -1,8 +1,8 @@
 # Xin GameMate 技术设计
 
-状态：已正式发布 `v1.0.0`（详见 [v1.0.0 正式版发布说明](RELEASE-V1.0.md)）；工程版本与宿主边界见[工程基础说明](ENGINEERING-FOUNDATION.md)，存储实现见[本机数据说明](LOCAL-DATA.md)，运行识别见[游戏识别与游玩会话](GAME-SESSIONS.md)，记录业务见[游戏记录](GAME-RECORDS.md)，大模型配置与统一 AI 问答见[大模型 API 管理](AI-MODELS.md)与[统一 AI 问答](AI-CHAT.md)。
+状态：已推进至 `v1.1.0`（详见 [v1.1.0 发布说明](RELEASE-V1.1.0.md)，首个正式版见 [v1.0.0 发布说明](RELEASE-V1.0.md)）；工程版本与宿主边界见[工程基础说明](ENGINEERING-FOUNDATION.md)，存储实现见[本机数据说明](LOCAL-DATA.md)，运行识别见[游戏识别与游玩会话](GAME-SESSIONS.md)，记录业务见[游戏记录](GAME-RECORDS.md)，大模型配置与统一 AI 问答见[大模型 API 管理](AI-MODELS.md)与[统一 AI 问答](AI-CHAT.md)。
 
-开发顺序、里程碑切分与用户人工验收矩阵统一记录在[开发待办清单](DEVELOPMENT-PLAN.md)。DXGI 队列、窗口线程与跨进程边界见 [ADR 0005](adr/0005-native-overlay-frame-channel.md)，按已确认程序启用的 Vulkan Layer 见 [ADR 0008](adr/0008-scoped-vulkan-loader-layer.md)，统一 AI 联网门控与上下文直答见 [ADR 0010](adr/0010-provider-builtin-web-search-and-citation-gating.md) 与 [ADR 0011](adr/0011-allow-uninvoked-context-answers-and-realtime-streaming.md)，截图提问与安装交付架构分别见 [ADR 0012](adr/0012-screenshot-question-capture-storage-and-window.md) 与 [ADR 0013](adr/0013-inno-setup-user-scope-installer.md)，启动自动检查升级、SHA-256 后台下载校验及智能覆盖／必要卸载安装策略见 [ADR 0014](adr/0014-auto-update-and-smart-installer-upgrade.md)。
+开发顺序、里程碑切分与用户人工验收矩阵统一记录在[开发待办清单](DEVELOPMENT-PLAN.md)。DXGI 队列、窗口线程与跨进程边界见 [ADR 0005](adr/0005-native-overlay-frame-channel.md)，按已确认程序启用的 Vulkan Layer 见 [ADR 0008](adr/0008-scoped-vulkan-loader-layer.md)，统一 AI 联网门控与上下文直答见 [ADR 0010](adr/0010-provider-builtin-web-search-and-citation-gating.md) 与 [ADR 0011](adr/0011-allow-uninvoked-context-answers-and-realtime-streaming.md)，截图提问与安装交付架构分别见 [ADR 0012](adr/0012-screenshot-question-capture-storage-and-window.md) 与 [ADR 0013](adr/0013-inno-setup-user-scope-installer.md)，启动自动检查升级、SHA-256 后台下载校验及智能覆盖／必要卸载安装策略见 [ADR 0014](adr/0014-auto-update-and-smart-installer-upgrade.md)，权限不匹配显式诊断与按需会话级提权重启见 [ADR 0015](adr/0015-privilege-mismatch-and-opt-in-elevation.md)。
 
 ## 1. 已确认技术组合
 

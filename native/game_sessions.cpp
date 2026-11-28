@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 #include "game_library.h"
+#include "process_privilege.h"
 #include "runtime.h"
 
 namespace gamemate {
@@ -17,13 +18,19 @@ uint64_t Created(HANDLE process) {
   if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
   return (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
 }
-bool Graphics(DWORD pid) {
+enum class GraphicsProbe { Found, NotFound, AccessDenied };
+GraphicsProbe ProbeGraphics(DWORD pid, DWORD& out_error) {
+  out_error = 0;
   HANDLE snapshot = INVALID_HANDLE_VALUE;
   for (unsigned attempt = 0; attempt < 3; ++attempt) {
     snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snapshot != INVALID_HANDLE_VALUE || GetLastError() != ERROR_BAD_LENGTH) break;
+    if (snapshot != INVALID_HANDLE_VALUE) break;
+    out_error = GetLastError();
+    if (out_error != ERROR_BAD_LENGTH) break;
   }
-  if (snapshot == INVALID_HANDLE_VALUE) return false;
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    return out_error == ERROR_ACCESS_DENIED ? GraphicsProbe::AccessDenied : GraphicsProbe::NotFound;
+  }
   MODULEENTRY32W module{sizeof(module)};
   bool result = false;
   if (Module32FirstW(snapshot, &module)) do {
@@ -32,7 +39,27 @@ bool Graphics(DWORD pid) {
     }
     if (result) break;
   } while (Module32NextW(snapshot, &module));
-  CloseHandle(snapshot); return result;
+  CloseHandle(snapshot);
+  return result ? GraphicsProbe::Found : GraphicsProbe::NotFound;
+}
+bool DetectElevatedSteam() {
+  if (IsCurrentProcessElevated()) return false;
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return false;
+  PROCESSENTRY32W entry{sizeof(entry)};
+  bool elevated = false;
+  if (Process32FirstW(snapshot, &entry)) {
+    do {
+      if (_wcsicmp(entry.szExeFile, L"steam.exe") == 0) {
+        if (IsPidElevated(entry.th32ProcessID).value_or(false)) {
+          elevated = true;
+          break;
+        }
+      }
+    } while (Process32NextW(snapshot, &entry));
+  }
+  CloseHandle(snapshot);
+  return elevated;
 }
 bool PlatformClient(const std::filesystem::path& path) {
   return IsPlatformProgram(path);
@@ -117,8 +144,14 @@ void GameSessions::Refresh() {
     const auto entries = library_->List();
     const auto rules = Rules(*library_);
     const auto bindings = library_->ProcessBindings();
+    const bool host_elevated = IsCurrentProcessElevated();
+    bool has_steam_entries = false;
     std::set<std::string> valid, uncertain;
-    for (const auto& entry : entries) valid.insert(entry.id);
+    for (const auto& entry : entries) {
+      valid.insert(entry.id);
+      if (entry.source == "steam") has_steam_entries = true;
+    }
+    const bool elevated_steam = detect_ambient_steam_.load() && !host_elevated && has_steam_entries && DetectElevatedSteam();
     std::map<std::pair<DWORD, uint64_t>, GameProcess> windows;
     if (!EnumWindows([](HWND window, LPARAM context) -> BOOL {
       if (!IsWindowVisible(window) || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
@@ -128,7 +161,17 @@ void GameSessions::Refresh() {
       }
       return TRUE;
     }, reinterpret_cast<LPARAM>(&windows))) throw std::runtime_error("暂时无法检查游戏窗口，请稍后重试。");
+    struct RestrictedInfo {
+      AccessStatus status = AccessStatus::Ok;
+      DWORD error = 0;
+      DWORD pid = 0;
+    };
+    std::map<std::string, RestrictedInfo> restricted;
     std::lock_guard state(state_mutex_);
+    if (steam_elevated_ != elevated_steam) {
+      steam_elevated_ = elevated_steam;
+      Log(elevated_steam ? "session.steam_elevated" : "session.steam_normal");
+    }
     std::map<std::string, unsigned> surviving;
     for (auto it = tracked_.begin(); it != tracked_.end();) {
       const auto wait = WaitForSingleObject(it->second.handle, 0);
@@ -138,7 +181,29 @@ void GameSessions::Refresh() {
     for (auto& [stamp, target] : windows) {
       const auto previous = tracked_.find(stamp);
       if (previous != tracked_.end()) target.graphical = previous->second.target.graphical;
-      if (!target.graphical && !MatchRules(target, rules, bindings, false).empty()) target.graphical = Graphics(target.pid);
+      const auto path_matches = MatchRules(target, rules, bindings, false);
+      if (!target.graphical && !path_matches.empty()) {
+        DWORD probe_error = 0;
+        const auto probe = ProbeGraphics(target.pid, probe_error);
+        if (probe == GraphicsProbe::Found) {
+          target.graphical = true;
+        } else if (probe == GraphicsProbe::AccessDenied) {
+          if (!target.launcher && path_matches.size() == 1) {
+            const auto status = ClassifyAccessDenied(host_elevated, IsPidElevated(target.pid));
+            auto& slot = restricted[path_matches[0]];
+            if (slot.status != AccessStatus::PrivilegeMismatch) {
+              slot = {status, probe_error, target.pid};
+            }
+          }
+          if (previous != tracked_.end()) uncertain.insert(previous->second.id);
+          continue;
+        } else if (!host_elevated && !target.launcher && path_matches.size() == 1 && IsPidElevated(target.pid).value_or(false)) {
+          auto& slot = restricted[path_matches[0]];
+          slot = {AccessStatus::PrivilegeMismatch, ERROR_ACCESS_DENIED, target.pid};
+          if (previous != tracked_.end()) uncertain.insert(previous->second.id);
+          continue;
+        }
+      }
       const auto matches = MatchRules(target, rules, bindings, true);
       if (matches.size() != 1) {
         if (previous != tracked_.end()) uncertain.insert(previous->second.id);
@@ -154,12 +219,33 @@ void GameSessions::Refresh() {
       auto& session = states_[entry.id]; session.id = entry.id;
       unsigned count = 0;
       for (const auto& [stamp, process] : tracked_) if (process.id == entry.id) ++count;
-      if (uncertain.contains(entry.id)) session.status = "unconfirmed";
-      else if (count) {
+      const auto restricted_it = restricted.find(entry.id);
+      if (uncertain.contains(entry.id)) {
+        session.status = "unconfirmed";
+      } else if (count) {
         if (!surviving[entry.id]) { session.first_reveal = true; session.page = "records"; ++session.generation; Log("session.started"); }
         session.status = "running";
+      } else if (session.processes) {
+        session.status = "exited"; session.first_reveal = true; session.page = "records"; ++session.generation; Log("session.ended");
       }
-      else if (session.processes) { session.status = "exited"; session.first_reveal = true; session.page = "records"; ++session.generation; Log("session.ended"); }
+      if (!count && restricted_it != restricted.end()) {
+        if (session.status == "exited") session.status = "unconfirmed";
+        const std::string next_access = AccessStatusName(restricted_it->second.status);
+        if (session.access_status != next_access || session.access_pid != restricted_it->second.pid) {
+          Log(std::string(restricted_it->second.status == AccessStatus::PrivilegeMismatch
+                              ? "session.privilege_mismatch"
+                              : "session.access_denied") +
+                  " entry=" + entry.id + " pid=" + std::to_string(restricted_it->second.pid),
+              static_cast<int>(restricted_it->second.error));
+        }
+        session.access_status = next_access;
+        session.access_error = restricted_it->second.error;
+        session.access_pid = restricted_it->second.pid;
+      } else {
+        session.access_status = "ok";
+        session.access_error = 0;
+        session.access_pid = 0;
+      }
       session.processes = count;
     }
     if (!error_.empty()) Log("session.scan_recovered");
@@ -178,6 +264,25 @@ std::vector<PlaySession> GameSessions::States() {
   return result;
 }
 std::string GameSessions::error() { std::lock_guard lock(state_mutex_); return error_; }
+bool GameSessions::steam_elevated() { std::lock_guard lock(state_mutex_); return steam_elevated_; }
+bool GameSessions::HostElevated() { return IsCurrentProcessElevated(); }
+TargetAccessCheck GameSessions::CheckAccess(const GameProcess& target) {
+  if (PlatformClient(target.executable)) return {};
+  const auto path_matches = MatchRules(target, Rules(*library_), library_->ProcessBindings(), false);
+  if (path_matches.empty()) return {};
+  const std::string entry_id = path_matches.size() == 1 ? path_matches[0] : std::string{};
+  const bool host_elevated = IsCurrentProcessElevated();
+  const auto target_elevated = IsPidElevated(target.pid);
+  if (!host_elevated && target_elevated.value_or(false)) {
+    return {entry_id, AccessStatusName(AccessStatus::PrivilegeMismatch), ERROR_ACCESS_DENIED};
+  }
+  DWORD probe_error = 0;
+  if (ProbeGraphics(target.pid, probe_error) == GraphicsProbe::AccessDenied) {
+    const auto status = ClassifyAccessDenied(host_elevated, target_elevated);
+    return {entry_id, AccessStatusName(status), probe_error};
+  }
+  return {};
+}
 PlaySession GameSessions::Reveal(const std::string& id) {
   library_->Find(id);
   std::lock_guard lock(state_mutex_);
@@ -201,7 +306,13 @@ void GameSessions::Forget(const std::string& id) {
 }
 std::vector<std::string> GameSessions::Match(const GameProcess& target, bool require_graphics) {
   auto observed = target;
-  if (require_graphics) observed.graphical = Graphics(target.pid);
+  if (require_graphics) {
+    if (!IsCurrentProcessElevated() && IsPidElevated(target.pid).value_or(false)) return {};
+    DWORD probe_error = 0;
+    const auto probe = ProbeGraphics(target.pid, probe_error);
+    if (probe == GraphicsProbe::AccessDenied) return {};
+    observed.graphical = probe == GraphicsProbe::Found;
+  }
   return MatchRules(observed, Rules(*library_), library_->ProcessBindings(), require_graphics);
 }
 void GameSessions::Bind(const GameProcess& target, const std::string& id) {

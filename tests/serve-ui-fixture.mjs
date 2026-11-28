@@ -40,7 +40,7 @@ const server = createServer(async (request, response) => {
       const { method, params } = await body(request);
       calls.push(method);
       if (['library.pickManual', 'library.scanSteam', 'library.import'].includes(method) || (method === 'library.get' && url.searchParams.has('holdDetails')) || (method === 'library.open' && url.searchParams.has('holdLaunch'))) { pending.push({ method, response }); return; }
-      if (method === 'app.info') reply(response, { version: '1.0.0', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
+      if (method === 'app.info') reply(response, { version: '1.1.0', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
       else if (method === 'library.list') reply(response, url.searchParams.has('empty') ? [] : games.map((game, index) => ({ ...game, compatibility: index === 0 && url.searchParams.has('unsupported') ? 'unsupported' : 'unverified' })));
       else if (method === 'library.get') {
         const game = games.find(item => item.id === params.id);
@@ -51,7 +51,7 @@ const server = createServer(async (request, response) => {
       else if (method === 'library.open') reply(response, { launchRequested: true, companionVisible: false });
       else if (method === 'settings.get') reply(response, preferences);
       else if (method === 'session.status') reply(response, { entries: games.map(game => ({ id: game.id, status: 'unconfirmed', processes: 0, generation: 0, firstReveal: true, page: 'records' })), currentId: '', error: '', canCorrect: false });
-      else if (method === 'overlay.status') reply(response, { entryId: url.searchParams.has('overlayFailed') ? games[0].id : '', phase: url.searchParams.has('overlayFailed') ? 'failed' : 'idle', error: '覆盖组件已加载，但未绘制伴侣。', failureStage: 'presentation_entry', failureCode: 258, presentCalls: 0, queueSource: 0, queuePending: false, api: 0, presents: 0, toggleShortcut: 'Ctrl+Alt+Space' });
+      else if (method === 'overlay.status') reply(response, { entryId: url.searchParams.has('overlayFailed') ? games[0].id : '', phase: url.searchParams.has('overlayFailed') ? 'failed' : 'idle', error: '覆盖组件已加载，但未绘制伴侣。', failureStage: 'presentation_entry', failureCode: 258, presentCalls: 0, queueSource: 0, queuePending: false, api: 0, presents: 0, toggleShortcut: 'Ctrl+Alt+0' });
       else if (method === 'settings.set') { preferences[params.key] = params.value; reply(response, null); }
       else reply(response, null, '此隔离界面不执行游戏或系统操作。');
       return;

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode, Ref } from 'react';
 import { flushSync } from 'react-dom';
-import { ArrowUpCircle, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Compass, Download, FileText, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, Pin, Play, Plus, RefreshCw, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowUpCircle, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Compass, Download, FileText, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, Pin, Play, Plus, RefreshCw, Search, Settings, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
 import { callHost, HostError } from './host';
-import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, OverlayStatus, Preferences, SessionStatus, SteamStatus, UpdateInstallResponse, UpdateStatus } from './host';
+import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, OverlayStatus, Preferences, RelaunchElevatedResponse, SessionAccessStatus, SessionStatus, SteamStatus, UpdateInstallResponse, UpdateStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
 import { CompanionAi } from './CompanionAi';
 import { SafeMarkdown } from './SafeMarkdown';
@@ -129,6 +129,7 @@ function GameCard({
   game,
   view,
   running,
+  accessStatus = 'ok',
   opening,
   disabled,
   onFocusGame,
@@ -139,6 +140,7 @@ function GameCard({
   game: GameEntry;
   view: Preferences['view'];
   running: boolean;
+  accessStatus?: SessionAccessStatus;
   opening: boolean;
   disabled: boolean;
   onFocusGame: () => void;
@@ -146,6 +148,8 @@ function GameCard({
   onDetails: () => void;
   onAction: (action: GameAction) => void;
 }) {
+  const restricted = !running && accessStatus === 'privilege_mismatch';
+  const protectedProc = !running && accessStatus === 'protected_process';
   if (view === 'list') {
     return <article className="game-card" aria-label={game.name} onMouseEnter={onFocusGame}>
       <div className="poster-frame">
@@ -162,6 +166,8 @@ function GameCard({
           <span className="game-source">{sourceName(game.source)}</span>
           <CompatibilityBadge status={game.compatibility} />
           {running && <span className="running-badge"><span className="live-dot" />运行中</span>}
+          {restricted && <span className="access-badge mismatch"><ShieldAlert size={11} aria-hidden="true" />权限受限</span>}
+          {protectedProc && <span className="access-badge protected"><ShieldAlert size={11} aria-hidden="true" />访问受保护</span>}
         </div>
       </div>
       <div className="games-list-actions">
@@ -180,8 +186,10 @@ function GameCard({
         <GameArtwork game={game} />
         <span className="poster-sheen" aria-hidden="true" />
       </button>
-      {(game.pinned || running) && <div className="poster-badges" aria-hidden="true">
+      {(game.pinned || running || restricted || protectedProc) && <div className="poster-badges" aria-hidden="true">
         {running && <span className="poster-tag running"><span className="live-dot" />运行中</span>}
+        {restricted && <span className="poster-tag restricted"><ShieldAlert size={10} aria-hidden="true" />权限受限</span>}
+        {protectedProc && <span className="poster-tag protected"><ShieldAlert size={10} aria-hidden="true" />访问受保护</span>}
         {game.pinned && <span className="poster-tag">置顶</span>}
       </div>}
       <GameMenu game={game} disabled={disabled} onAction={onAction} />
@@ -200,6 +208,8 @@ function GameCard({
         <span className="game-source">{sourceName(game.source)}</span>
         <CompatibilityBadge status={game.compatibility} />
         {running && <span className="running-badge"><span className="live-dot" />运行中</span>}
+        {restricted && <span className="access-badge mismatch"><ShieldAlert size={11} aria-hidden="true" />权限受限</span>}
+        {protectedProc && <span className="access-badge protected"><ShieldAlert size={11} aria-hidden="true" />访问受保护</span>}
       </div>
     </div>
   </article>;
@@ -225,7 +235,7 @@ function LibraryApp() {
   const [suggestionIndex, setSuggestionIndex] = useState(-1);
   const [filter, setFilter] = useState<'all' | GameEntry['source']>('all');
   const [saving, setSaving] = useState(false);
-  const [openingId, setOpeningId] = useState('');
+  const [openingIds, setOpeningIds] = useState<string[]>([]);
   const [activeGame, setActiveGame] = useState<GameEntry | null>(null);
   const [hoveredGameId, setHoveredGameId] = useState('');
   const [launches, setLaunches] = useState<Record<string, LaunchState>>({});
@@ -254,6 +264,7 @@ function LibraryApp() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateDialogError, setUpdateDialogError] = useFeedback();
+  const [relaunchingElevated, setRelaunchingElevated] = useState(false);
 
   const shellRef = useRef<HTMLDivElement>(null);
   const addModal = useRef<ModalHandle>(null);
@@ -439,8 +450,8 @@ function LibraryApp() {
   }
 
   async function openGame(game: GameEntry) {
-    if (openingId) return;
-    setOpeningId(game.id);
+    if (openingIds.includes(game.id)) return;
+    setOpeningIds(previous => (previous.includes(game.id) ? previous : [...previous, game.id]));
     setError('');
     try {
       const result = await callHost<{ launchRequested: boolean; message?: string }>('library.open', { id: game.id });
@@ -451,7 +462,7 @@ function LibraryApp() {
       setLaunches(previous => ({ ...previous, [game.id]: { status: 'failed', message } }));
       setError(message);
     } finally {
-      setOpeningId('');
+      setOpeningIds(previous => previous.filter(id => id !== game.id));
     }
   }
 
@@ -600,6 +611,19 @@ function LibraryApp() {
     () => new Set(sessions.entries.filter(session => session.status === 'running').map(session => session.id)),
     [sessions.entries],
   );
+  const accessByGame = useMemo(() => {
+    const map = new Map<string, SessionAccessStatus>();
+    for (const session of sessions.entries) {
+      if (session.accessStatus && session.accessStatus !== 'ok') map.set(session.id, session.accessStatus);
+    }
+    return map;
+  }, [sessions.entries]);
+  const hostElevated = !!(info?.elevated || sessions.hostElevated);
+  const mismatchGames = useMemo(
+    () => games.filter(game => accessByGame.get(game.id) === 'privilege_mismatch'),
+    [games, accessByGame],
+  );
+  const showPrivilegeBanner = !!info && !loading && !hostElevated && (mismatchGames.length > 0 || !!sessions.steamElevated);
   const normalizedSearch = search.trim().toLocaleLowerCase();
   const visible = games.filter(game => (filter === 'all' || game.source === filter) && game.name.toLocaleLowerCase().includes(normalizedSearch));
   const suggestions = visible.slice(0, 6);
@@ -661,6 +685,26 @@ function LibraryApp() {
     }
   }
 
+  async function relaunchElevated() {
+    if (!ready || relaunchingElevated) return;
+    setRelaunchingElevated(true);
+    setError('');
+    try {
+      const res = await callHost<RelaunchElevatedResponse>('app.relaunchElevated');
+      if (res.alreadyElevated) {
+        setNotice('当前已在管理员模式下运行');
+      } else if (res.cancelled) {
+        setNotice('已取消管理员重启，软件保持普通权限运行');
+      } else if (res.relaunching) {
+        setNotice('正在以管理员身份重启 Xin GameMate…');
+      }
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setRelaunchingElevated(false);
+    }
+  }
+
   const showDockUpdate = update?.status === 'downloading' || update?.status === 'ready' || update?.status === 'installing';
 
   return <div ref={shellRef} className={'app-shell' + (showOnboarding ? ' is-onboarding' : '')} data-host-state={loading ? 'loading' : info ? 'ready' : 'error'}>
@@ -670,6 +714,7 @@ function LibraryApp() {
       <div className="topbar-brand">
         <img className="brand-icon" src={appLogo} width={28} height={28} alt="" />
         <span className="brand-name">Xin GameMate</span>
+        {hostElevated && <span className="admin-mode-badge" title="当前会话临时以管理员模式运行，支持提权及普通权限的 DX11／DX12 游戏；彻底退出后下次正常启动自动恢复普通权限。"><ShieldCheck size={12} aria-hidden="true" />管理员模式</span>}
       </div>
 
       <div className="topbar-right">
@@ -758,11 +803,15 @@ function LibraryApp() {
     /> : <main id="main" className="main-content">
       {page === 'library' ? (activeGame ? <TheaterView
         game={activeGame}
-        opening={openingId === activeGame.id}
+        opening={openingIds.includes(activeGame.id)}
         launch={launches[activeGame.id]}
         runtime={sessions.entries.find(session => session.id === activeGame.id)}
         runtimeError={sessions.error}
         overlay={overlay}
+        hostElevated={hostElevated}
+        steamElevated={!!sessions.steamElevated}
+        relaunchingElevated={relaunchingElevated}
+        onRelaunchElevated={() => { void relaunchElevated(); }}
         onBack={() => { restoreFocusGame.current = activeGame.name; setActiveGame(null); }}
         onOpen={() => { void openGame(activeGame); }}
         onAction={action => { void manageGame(activeGame, action); }}
@@ -783,6 +832,26 @@ function LibraryApp() {
               metadataFailed && <button type="button" className="metadata-progress metadata-retry" title="部分游戏封面暂未同步，点击重试" onClick={() => { setMetadataFailed(false); setRefreshing(true); void callHost('library.refreshSteam').catch(() => { setRefreshing(false); setMetadataFailed(true); }); }}><CircleAlert size={13} />部分资料未同步，点击重试</button>}
           </div>
         </header>
+
+        {showPrivilegeBanner && <section className="privilege-banner" role="status" aria-label="权限不匹配提示">
+          <div className="privilege-banner-icon" aria-hidden="true"><ShieldAlert size={18} /></div>
+          <div className="privilege-banner-body">
+            <strong>
+              {mismatchGames.length > 0
+                ? `检测到「${mismatchGames[0].name}」${mismatchGames.length > 1 ? `等 ${mismatchGames.length} 款游戏` : ''}正以管理员权限运行，悬浮入口暂无法显示`
+                : '检测到当前 Steam 正以管理员权限运行，由其启动的游戏将无法显示悬浮入口'}
+            </strong>
+            <p>
+              优先建议以普通权限重启 Steam／游戏（DX11／DX12／Vulkan 全部可用）；如因加速器或游戏本身必须管理员运行，也可临时以管理员身份重启 Xin GameMate（支持 DX11／DX12，提权运行的 Vulkan 游戏受系统限制仍需普通权限）。
+            </p>
+          </div>
+          <div className="privilege-banner-actions">
+            <button type="button" className="primary-button" disabled={relaunchingElevated} onClick={() => { void relaunchElevated(); }}>
+              {relaunchingElevated ? <LoaderCircle size={14} className="spin" /> : <ShieldAlert size={14} />}
+              <span>{relaunchingElevated ? '等待授权…' : '以管理员身份重启'}</span>
+            </button>
+          </div>
+        </section>}
 
         <div className="library-results">
           {loading ? <div className="games-grid" aria-label="正在载入游戏库" aria-busy="true">
@@ -810,14 +879,18 @@ function LibraryApp() {
             <p>试试其他关键词，或清除筛选查看全部游戏。</p>
             <button type="button" className="secondary-button" onClick={() => { setSearch(''); setFilter('all'); }}>显示全部</button>
           </section> : <section className={preferences.view === 'grid' ? 'games-grid' : 'games-list'} aria-label="游戏列表">
-            {visible.map(game => <GameCard key={game.id} game={game} view={preferences.view}
-              running={runningIds.has(game.id)}
-              opening={openingId === game.id}
-              disabled={!!openingId}
-              onFocusGame={() => setHoveredGameId(game.id)}
-              onOpen={() => { void openGame(game); }}
-              onDetails={() => setActiveGame(game)}
-              onAction={action => { void manageGame(game, action); }} />)}
+            {visible.map(game => {
+              const opening = openingIds.includes(game.id);
+              return <GameCard key={game.id} game={game} view={preferences.view}
+                running={runningIds.has(game.id)}
+                accessStatus={accessByGame.get(game.id) ?? 'ok'}
+                opening={opening}
+                disabled={opening}
+                onFocusGame={() => setHoveredGameId(game.id)}
+                onOpen={() => { void openGame(game); }}
+                onDetails={() => setActiveGame(game)}
+                onAction={action => { void manageGame(game, action); }} />;
+            })}
           </section>}
         </div>
       </>) : page === 'models' ? <ModelConfigs ready={ready} onError={setError} onNotice={setNotice} /> : <div className="settings-page">
@@ -866,6 +939,30 @@ function LibraryApp() {
         </section>
 
         <ShortcutSettings disabled={!ready || saving} />
+
+        <section className="settings-group">
+          <h2>运行权限</h2>
+          <div className="settings-list">
+            <div className="setting-row">
+              <div>
+                <label>{hostElevated ? '当前运行在管理员模式（仅限本次会话）' : '当前运行在普通用户权限（默认推荐）'}</label>
+                <p>
+                  {hostElevated
+                    ? '当前支持已提权及普通权限的 DX11／DX12 游戏；提权运行的 Vulkan 游戏受系统安全机制限制仍需以普通权限运行。彻底退出软件后，下次正常启动会自动恢复普通权限。'
+                    : '优先建议以普通权限运行 Steam 与游戏（DX11／DX12／Vulkan 全部可用）。如使用加速器以管理员拉起 Steam 或游戏必须提权运行，可临时以管理员身份重启本软件（支持 DX11／DX12，不修改快捷方式）。'}
+                </p>
+              </div>
+              {hostElevated ? (
+                <span className="admin-mode-badge"><ShieldCheck size={12} aria-hidden="true" />管理员模式</span>
+              ) : (
+                <button type="button" className="secondary-button" disabled={!ready || relaunchingElevated} onClick={() => { void relaunchElevated(); }}>
+                  {relaunchingElevated ? <LoaderCircle size={14} className="spin" /> : <ShieldAlert size={14} />}
+                  <span>{relaunchingElevated ? '等待授权…' : '以管理员身份重启'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
 
         <section className="settings-group">
           <h2>使用引导</h2>
@@ -1413,7 +1510,7 @@ function Companion({ gameId }: { gameId: string }) {
   }
 
   const companionMode = overlay?.interactive === false;
-  const toggleShortcut = overlay?.toggleShortcut ?? 'Ctrl+Alt+Space';
+  const toggleShortcut = overlay?.toggleShortcut ?? 'Ctrl+Alt+0';
   const modeShortcut = overlay?.modeShortcut ?? 'Ctrl+Alt+M';
   const toggleHint = toggleShortcut + (overlay?.toggleAvailable ? '' : '（不可用）');
   const modeHint = modeShortcut + (overlay?.modeAvailable ? '' : '（不可用）');

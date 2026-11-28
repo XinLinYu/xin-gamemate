@@ -17,6 +17,7 @@ class ImeCandidates final : public ITfUIElementSink {
   bool Select(unsigned row);
   bool UsesOverlay() const;
   bool NativeUiRequired() const { return native_ui_; }
+  void ResetNativeUi() { native_ui_ = false; native_element_ = UINT_MAX; }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override;
   ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&references_); }
   ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&references_); }

@@ -4,6 +4,13 @@ export interface HostInfo {
   trayAvailable: boolean;
   windowVisible: boolean;
   maximized: boolean;
+  elevated?: boolean;
+}
+
+export interface RelaunchElevatedResponse {
+  relaunching: boolean;
+  alreadyElevated: boolean;
+  cancelled: boolean;
 }
 
 export interface GameEntry {
@@ -23,9 +30,13 @@ export interface GameDetails extends GameEntry {
 }
 export interface SteamStatus { entries: GameEntry[]; issues: string[]; }
 
+export type SessionAccessStatus = 'ok' | 'privilege_mismatch' | 'protected_process';
+
 export interface PlaySession {
   id: string;
   status: 'unconfirmed' | 'running' | 'exited';
+  accessStatus?: SessionAccessStatus;
+  accessError?: number;
   processes: number;
   generation: number;
   firstReveal: boolean;
@@ -52,6 +63,8 @@ export interface SessionStatus {
   error: string;
   canCorrect: boolean;
   associationToken?: string;
+  steamElevated?: boolean;
+  hostElevated?: boolean;
 }
 
 export interface AssociationCandidate {
@@ -228,7 +241,7 @@ export interface UpdateInstallResponse {
   installerName: string;
 }
 
-type HostMethod = 'app.info' | 'app.openLicenses' | 'app.openLogs' | 'window.hide' | 'window.show' | 'app.quit' |
+type HostMethod = 'app.info' | 'app.openLicenses' | 'app.openLogs' | 'app.relaunchElevated' | 'window.hide' | 'window.show' | 'app.quit' |
   'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
   'window.opacity' | 'window.layout' |
   'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
@@ -285,7 +298,7 @@ export function callHost<T = void>(method: HostMethod, params?: Record<string, u
       return;
     }
     let id = 0;
-    const timer = method === 'library.pickManual' || method === 'library.pickSteam' || method === 'library.open' ? undefined : window.setTimeout(() => {
+    const timer = method === 'library.pickManual' || method === 'library.pickSteam' || method === 'library.open' || method === 'app.relaunchElevated' ? undefined : window.setTimeout(() => {
       window.gamemateQueryCancel?.(id);
       reject(new Error('响应超时，请稍后重试。'));
     }, method === 'library.scanSteam' ? 60000 : method === 'models.test' ? 45000 :

@@ -38,6 +38,7 @@ class ShellApp final : public CefApp,
   std::string UpdateStatusJson() const;
   void TriggerUpdateCheck(bool manual);
   std::string InstallReadyUpdate();
+  void ScheduleQuitAfterRelaunch();
   std::string AiOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   void ValidateCompanionAiTarget(HostWindow& owner, const std::string& game_id) const;
   HWND CaptureTargetWindow() const;
@@ -56,6 +57,7 @@ class ShellApp final : public CefApp,
   std::string SessionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
   std::string SoftwareSettings();
   void SetSoftwareSetting(const std::string& key, const std::string& value);
+  void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override;
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
   CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
   void OnContextInitialized() override;
@@ -116,6 +118,8 @@ class ShellApp final : public CefApp,
   void SetWebVisible(bool visible);
   void CollapseCompanion(bool collapsed);
   void TrayCompanion(const std::string& action);
+  void NotifyPrivilegeMismatch(const std::string& entry_id, DWORD pid);
+  std::set<std::pair<std::string, DWORD>> privilege_notified_;
   CefRefPtr<CefMessageRouterRendererSide> renderer_router_;
   std::set<int> trusted_browsers_;
   IMPLEMENT_REFCOUNTING(ShellApp);

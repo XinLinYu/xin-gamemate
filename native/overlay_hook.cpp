@@ -84,10 +84,17 @@ UINT (WINAPI* original_raw_buffer)(PRAWINPUT, PUINT, UINT) = nullptr;
 WNDPROC original_window_proc = nullptr;
 HWND target_window = nullptr;
 HIMC game_ime = nullptr, overlay_ime = nullptr;
-bool ime_borrowed = false, ime_changing = false, ime_caret_owned = false, ime_caret_saved = false;
+ComPtr<ITfDocumentMgr> overlay_tsf_doc;
+ComPtr<ITfDocumentMgr> game_tsf_assoc;
+ComPtr<ITfDocumentMgr> game_tsf_focus;
+bool ime_borrowed = false, tsf_borrowed = false, ime_changing = false, ime_caret_owned = false, ime_caret_saved = false;
 POINT game_caret{};
 ImeCandidates ime_candidates;
 bool candidate_pressed = false;
+std::atomic<bool> hotkey_toggle_down{false}, hotkey_mode_down{false};
+std::atomic<bool> hotkey_toggle_swallowed{false}, hotkey_mode_swallowed{false};
+std::atomic<uint64_t> hotkey_toggle_tick{0}, hotkey_mode_tick{0};
+bool poll_toggle_vk_was_down = false, poll_mode_vk_was_down = false;
 thread_local bool system_keyboard_state = false;
 struct SystemKeyboardScope {
   bool previous;
@@ -171,6 +178,16 @@ bool Expanded(Shared* shared) {
   return shared && Read(shared->alive) && Read(shared->visible) && !Read(shared->collapsed) && Read(shared->interactive) && Read(shared->presents) > 0 && !Read(shared->render_error) && GetForegroundWindow() == target_window;
 }
 bool Interacting(Shared* shared) { return Expanded(shared) && keyboard_owned.load(); }
+void PositionImeWindowsOnly(HWND window, Shared& shared) {
+  if (!overlay_ime) return;
+  RECT client{}; GetClientRect(window, &client);
+  const POINT point{std::clamp(shared.left + Read(shared.ime_x), 0L, std::max(0L, client.right - 1)),
+      std::clamp(shared.top + Read(shared.ime_y), 0L, std::max(0L, client.bottom - 1))};
+  COMPOSITIONFORM composition{}; composition.dwStyle = CFS_POINT; composition.ptCurrentPos = point;
+  ImmSetCompositionWindow(overlay_ime, &composition);
+  CANDIDATEFORM candidate{}; candidate.dwStyle = CFS_CANDIDATEPOS; candidate.ptCurrentPos = point;
+  ImmSetCandidateWindow(overlay_ime, &candidate);
+}
 void PositionIme(HWND window, Shared& shared) {
   // Overlay-rendered candidates use the CEF caret coordinates directly.
   // Touch the game's system caret only for a provider's native-UI fallback.
@@ -183,11 +200,62 @@ void PositionIme(HWND window, Shared& shared) {
   RECT client{}; GetClientRect(window, &client);
   const POINT point{std::clamp(shared.left + Read(shared.ime_x), 0L, std::max(0L, client.right - 1)),
       std::clamp(shared.top + Read(shared.ime_y), 0L, std::max(0L, client.bottom - 1))};
-  COMPOSITIONFORM composition{}; composition.dwStyle = CFS_POINT; composition.ptCurrentPos = point;
-  ImmSetCompositionWindow(overlay_ime, &composition);
-  CANDIDATEFORM candidate{}; candidate.dwStyle = CFS_CANDIDATEPOS; candidate.ptCurrentPos = point;
-  ImmSetCandidateWindow(overlay_ime, &candidate);
+  PositionImeWindowsOnly(window, shared);
   if (ime_caret_owned || ime_caret_saved) SetCaretPos(point.x, point.y);
+}
+ComPtr<ITfThreadMgr> GetThreadTsfManager() {
+  HMODULE msctf = GetModuleHandleW(L"msctf.dll");
+  if (!msctf) return nullptr;
+  using GetManager = HRESULT (WINAPI*)(ITfThreadMgr**);
+  const auto fn = reinterpret_cast<GetManager>(GetProcAddress(msctf, "TF_GetThreadMgr"));
+  ComPtr<ITfThreadMgr> tm;
+  if (!fn || FAILED(fn(&tm))) return nullptr;
+  return tm;
+}
+bool ReadTsfCompartmentFlag(ITfContext* ctx, REFGUID guid) {
+  if (!ctx) return false;
+  ComPtr<ITfCompartmentMgr> mgr;
+  if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(&mgr))) || !mgr) return false;
+  ComPtr<ITfCompartment> comp;
+  if (FAILED(mgr->GetCompartment(guid, &comp)) || !comp) return false;
+  VARIANT val{}; VariantInit(&val);
+  const HRESULT hr = comp->GetValue(&val);
+  const bool set = SUCCEEDED(hr) && val.vt == VT_I4 && val.lVal != 0;
+  VariantClear(&val);
+  return set;
+}
+bool IsTsfDocDisabled(ITfDocumentMgr* doc) {
+  if (!doc) return true;
+  ComPtr<ITfContext> top;
+  if (FAILED(doc->GetTop(&top)) || !top) return true;
+  return ReadTsfCompartmentFlag(top.Get(), GUID_COMPARTMENT_EMPTYCONTEXT) ||
+      ReadTsfCompartmentFlag(top.Get(), GUID_COMPARTMENT_KEYBOARD_DISABLED);
+}
+std::vector<ComPtr<ITfDocumentMgr>> ListTsfDocs(ITfThreadMgr* tm) {
+  std::vector<ComPtr<ITfDocumentMgr>> docs;
+  if (!tm) return docs;
+  ComPtr<IEnumTfDocumentMgrs> enumerator;
+  if (FAILED(tm->EnumDocumentMgrs(&enumerator)) || !enumerator) return docs;
+  ComPtr<ITfDocumentMgr> doc;
+  ULONG fetched = 0;
+  while (enumerator->Next(1, &doc, &fetched) == S_OK && fetched == 1) {
+    docs.push_back(doc);
+    doc.Reset();
+  }
+  return docs;
+}
+void RestoreTsfFocus(HWND window) {
+  if (tsf_borrowed) {
+    tsf_borrowed = false;
+    if (auto tm = GetThreadTsfManager()) {
+      ComPtr<ITfDocumentMgr> unused;
+      tm->AssociateFocus(window, game_tsf_assoc.Get(), &unused);
+      if (game_tsf_focus) tm->SetFocus(game_tsf_focus.Get());
+    }
+    game_tsf_assoc.Reset();
+    game_tsf_focus.Reset();
+  }
+  if (auto* shared = shared_state.load()) InterlockedExchange(&shared->ime_tsf_borrowed, 0);
 }
 void UpdateIme(HWND window, bool enabled) {
   if (ime_changing) return;
@@ -196,32 +264,96 @@ void UpdateIme(HWND window, bool enabled) {
   auto* shared = shared_state.load();
   auto context = ImmGetContext(window);
   if (context) ImmReleaseContext(window, context);
-  if (enabled && (!ime_borrowed || context != overlay_ime)) {
-    const bool created = !overlay_ime;
-    if (created) overlay_ime = ImmCreateContext();
-    if (overlay_ime) {
-      const bool first = !ime_borrowed;
-      const auto previous = ImmAssociateContext(window, overlay_ime);
-      if (previous != overlay_ime) game_ime = previous;
-      else if (shared) InterlockedIncrement(&shared->ime_previous_self);
-      context = ImmGetContext(window);
-      ime_borrowed = context == overlay_ime;
-      if (context) ImmReleaseContext(window, context);
-      if (shared && !first && ime_borrowed) InterlockedIncrement(&shared->ime_reassociations);
-      if (created) {
-        DWORD conversion = IME_CMODE_ALPHANUMERIC, sentence = 0;
-        if (game_ime && ImmGetOpenStatus(game_ime)) ImmGetConversionStatus(game_ime, &conversion, &sentence);
-        // The private text endpoint must be open for the input service to
-        // receive its switching keys. A disabled game starts in English;
-        // opening the service does not force Chinese conversion mode.
-        ImmSetConversionStatus(overlay_ime, conversion, sentence);
-        ImmSetOpenStatus(overlay_ime, TRUE);
+  if (enabled) {
+    const bool need_imm_assoc = !ime_borrowed || context != overlay_ime;
+    bool created = false;
+    bool just_leased_tsf = false;
+    std::vector<ITfDocumentMgr*> docs_before;
+    if (need_imm_assoc) {
+      if (auto tm_before = GetThreadTsfManager()) {
+        for (const auto& doc : ListTsfDocs(tm_before.Get())) docs_before.push_back(doc.Get());
+      }
+      created = !overlay_ime;
+      if (created) overlay_ime = ImmCreateContext();
+      if (overlay_ime) {
+        const bool first = !ime_borrowed;
+        const auto previous = ImmAssociateContext(window, overlay_ime);
+        if (previous != overlay_ime) game_ime = previous;
+        else if (shared) InterlockedIncrement(&shared->ime_previous_self);
+        context = ImmGetContext(window);
+        ime_borrowed = context == overlay_ime;
+        if (context) ImmReleaseContext(window, context);
+        if (shared && !first && ime_borrowed) InterlockedIncrement(&shared->ime_reassociations);
+        if (ime_borrowed && created) {
+          DWORD conversion = IME_CMODE_ALPHANUMERIC, sentence = 0;
+          if (game_ime && ImmGetOpenStatus(game_ime)) ImmGetConversionStatus(game_ime, &conversion, &sentence);
+          // The private text endpoint must be open for the input service to
+          // receive its switching keys. A disabled game starts in English;
+          // opening the service does not force Chinese conversion mode.
+          ImmSetConversionStatus(overlay_ime, conversion, sentence);
+          ImmSetOpenStatus(overlay_ime, TRUE);
+        }
+      }
+      if (shared) InterlockedExchange(&shared->ime_error, ime_borrowed ? 0 : ERROR_NOT_SUPPORTED);
+    }
+    // TSF-aware engines (e.g. Unreal Engine 4/5) park thread TSF focus on an empty
+    // disabled ITfDocumentMgr. Even after ImmAssociateContext, Cicero creates a live
+    // IMM32-bridged ITfDocumentMgr without stealing focus from the game's disabled doc.
+    // Lease TSF focus onto that Cicero doc while the companion owns text input so both
+    // Microsoft Pinyin and third-party TSF Chinese IMEs compose normally.
+    if (ime_borrowed) {
+      if (auto tm = GetThreadTsfManager()) {
+        const auto docs_after = ListTsfDocs(tm.Get());
+        if (need_imm_assoc) {
+          for (const auto& doc : docs_after) {
+            if (std::find(docs_before.begin(), docs_before.end(), doc.Get()) == docs_before.end() &&
+                !IsTsfDocDisabled(doc.Get())) {
+              overlay_tsf_doc = doc;
+              break;
+            }
+          }
+        }
+        ComPtr<ITfDocumentMgr> cur_focus;
+        tm->GetFocus(&cur_focus);
+        if (!overlay_tsf_doc || IsTsfDocDisabled(overlay_tsf_doc.Get())) {
+          if (cur_focus && !IsTsfDocDisabled(cur_focus.Get())) {
+            overlay_tsf_doc = cur_focus;
+          } else {
+            for (const auto& doc : docs_after) {
+              if (doc.Get() != cur_focus.Get() && !IsTsfDocDisabled(doc.Get())) {
+                overlay_tsf_doc = doc;
+                break;
+              }
+            }
+          }
+        }
+        if (overlay_tsf_doc && cur_focus.Get() != overlay_tsf_doc.Get() &&
+            (tsf_borrowed || IsTsfDocDisabled(cur_focus.Get()))) {
+          if (!tsf_borrowed) {
+            game_tsf_focus = cur_focus;
+            ComPtr<ITfDocumentMgr> prev_assoc;
+            tm->AssociateFocus(window, overlay_tsf_doc.Get(), &prev_assoc);
+            game_tsf_assoc = prev_assoc;
+            tm->SetFocus(overlay_tsf_doc.Get());
+            tsf_borrowed = true;
+            just_leased_tsf = true;
+          } else {
+            ComPtr<ITfDocumentMgr> unused;
+            tm->AssociateFocus(window, overlay_tsf_doc.Get(), &unused);
+            tm->SetFocus(overlay_tsf_doc.Get());
+            if (shared) InterlockedIncrement(&shared->ime_tsf_reassociations);
+          }
+        }
+        if (shared) InterlockedExchange(&shared->ime_tsf_borrowed, tsf_borrowed ? 1 : 0);
       }
     }
-    if (shared) InterlockedExchange(&shared->ime_error, ime_borrowed ? 0 : ERROR_NOT_SUPPORTED);
-  } else if (!enabled && ime_borrowed) {
+    if (ime_borrowed && overlay_ime && just_leased_tsf && !ImmGetOpenStatus(overlay_ime)) {
+      ImmSetOpenStatus(overlay_ime, TRUE);
+    }
+  } else if (ime_borrowed || tsf_borrowed) {
     ime_candidates.Detach(); candidate_pressed = false;
-    ImmNotifyIME(overlay_ime, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    if (overlay_ime) ImmNotifyIME(overlay_ime, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    RestoreTsfFocus(window);
     ime_borrowed = false;
     // A game may replace its context while our lease is ending. Restore only
     // our own association, never overwrite a newer game-owned context.
@@ -305,6 +437,75 @@ uint32_t Modifiers() {
   if (state(VK_NUMLOCK) & 1) flags |= 1u << 8;
   return flags;
 }
+UINT CurrentAsyncModifiers() {
+  const auto down = [](int key) {
+    return ((original_async_key ? original_async_key(key) : GetAsyncKeyState(key)) & 0x8000) != 0;
+  };
+  UINT mods = 0;
+  if (down(VK_CONTROL)) mods |= MOD_CONTROL;
+  if (down(VK_MENU)) mods |= MOD_ALT;
+  if (down(VK_SHIFT)) mods |= MOD_SHIFT;
+  if (down(VK_LWIN) || down(VK_RWIN)) mods |= MOD_WIN;
+  return mods;
+}
+bool MatchOverlayHotkey(Shared* shared, int vk, UINT mods, UINT& out_message) {
+  if (!shared || !vk || !mods || !Read(shared->alive) || Read(shared->presents) <= 0 || Read(shared->render_error) ||
+      GetForegroundWindow() != target_window) return false;
+  const LONG toggle_vk = Read(shared->toggle_vk);
+  const LONG toggle_mods = Read(shared->toggle_modifiers);
+  if (toggle_vk > 0 && toggle_mods > 0 && vk == toggle_vk && static_cast<LONG>(mods) == toggle_mods) {
+    out_message = kHotkeyToggle;
+    return true;
+  }
+  const LONG mode_vk = Read(shared->mode_vk);
+  const LONG mode_mods = Read(shared->mode_modifiers);
+  if (mode_vk > 0 && mode_mods > 0 && vk == mode_vk && static_cast<LONG>(mods) == mode_mods) {
+    out_message = kHotkeyMode;
+    return true;
+  }
+  return false;
+}
+void FireOverlayHotkey(Shared* shared, UINT message) {
+  if (!shared) return;
+  auto& down_latch = message == kHotkeyToggle ? hotkey_toggle_down : hotkey_mode_down;
+  auto& last_tick = message == kHotkeyToggle ? hotkey_toggle_tick : hotkey_mode_tick;
+  if (down_latch.exchange(true)) return;
+  const uint64_t now = GetTickCount64();
+  const uint64_t previous = last_tick.load();
+  if (previous && now - previous < 200) return;
+  last_tick.store(now);
+  Input input;
+  input.message = message;
+  Push(*shared, input);
+}
+void ResetHotkeyLatches() {
+  hotkey_toggle_down = false; hotkey_mode_down = false;
+  hotkey_toggle_swallowed = false; hotkey_mode_swallowed = false;
+  poll_toggle_vk_was_down = false; poll_mode_vk_was_down = false;
+}
+void PollOverlayHotkeys(Shared* shared) {
+  if (!shared || !Read(shared->alive) || Read(shared->presents) <= 0 || Read(shared->render_error) ||
+      GetForegroundWindow() != target_window) {
+    ResetHotkeyLatches();
+    return;
+  }
+  const auto key_down = [](int vk) {
+    return vk > 0 && vk < 256 && (((original_async_key ? original_async_key(vk) : GetAsyncKeyState(vk)) & 0x8000) != 0);
+  };
+  const UINT mods = CurrentAsyncModifiers();
+  const auto check = [&](LONG vk, LONG expected_mods, UINT msg, std::atomic<bool>& latch, bool& was_down) {
+    if (vk <= 0 || expected_mods <= 0) { latch.store(false); was_down = false; return; }
+    const bool down = key_down(static_cast<int>(vk));
+    if (!down) {
+      latch.store(false);
+    } else if (!was_down && static_cast<LONG>(mods) == expected_mods) {
+      FireOverlayHotkey(shared, msg);
+    }
+    was_down = down;
+  };
+  check(Read(shared->toggle_vk), Read(shared->toggle_modifiers), kHotkeyToggle, hotkey_toggle_down, poll_toggle_vk_was_down);
+  check(Read(shared->mode_vk), Read(shared->mode_modifiers), kHotkeyMode, hotkey_mode_down, poll_mode_vk_was_down);
+}
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   Callback active;
   // A system message-pump call can dispatch game code reentrantly. Game code
@@ -349,6 +550,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       ime_candidates.Detach();
       if (interaction_captured) EndInteractionCapture(true);
       UpdateIme(window, false);
+      overlay_tsf_doc.Reset();
+      game_tsf_assoc.Reset();
+      game_tsf_focus.Reset();
       if (overlay_ime) { ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
     }
     return 1;
@@ -357,7 +561,30 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   const bool destroying = message == WM_NCDESTROY;
   if (destroying) { keyboard_owned = false; ClearBarrierTracking(); if (shared) InterlockedExchange(&shared->alive, 0); }
   UpdateIme(window, !destroying && Interacting(shared) && Read(shared->ime_requested));
-  if (destroying && overlay_ime) { ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
+  if (destroying) {
+    overlay_tsf_doc.Reset();
+    game_tsf_assoc.Reset();
+    game_tsf_focus.Reset();
+    if (overlay_ime) { ImmDestroyContext(overlay_ime); overlay_ime = nullptr; }
+  }
+  if (!destroying && shared && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)) {
+    UINT hotkey_msg = 0;
+    if (MatchOverlayHotkey(shared, static_cast<int>(wparam), CurrentAsyncModifiers(), hotkey_msg)) {
+      if ((lparam & 0x40000000) == 0) FireOverlayHotkey(shared, hotkey_msg);
+      (hotkey_msg == kHotkeyToggle ? hotkey_toggle_swallowed : hotkey_mode_swallowed).store(true);
+      return 0;
+    }
+  }
+  if (!destroying && shared && (message == WM_KEYUP || message == WM_SYSKEYUP)) {
+    if (Read(shared->toggle_vk) == static_cast<LONG>(wparam)) {
+      hotkey_toggle_down.store(false);
+      if (hotkey_toggle_swallowed.exchange(false)) return 0;
+    }
+    if (Read(shared->mode_vk) == static_cast<LONG>(wparam)) {
+      hotkey_mode_down.store(false);
+      if (hotkey_mode_swallowed.exchange(false)) return 0;
+    }
+  }
   if (interaction_captured && (message == WM_KILLFOCUS || message == WM_CANCELMODE || message == WM_CAPTURECHANGED)) {
     companion_buttons = 0;
     EndInteractionCapture(false);
@@ -406,16 +633,42 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     if (message == WM_SETCURSOR && (Interacting(shared) || OwnMouse(shared))) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
     Input input; input.message = message; input.wparam = wparam; input.lparam = lparam; input.modifiers = Modifiers();
     if (Interacting(shared) && Read(shared->ime_requested) &&
-        (message == WM_IME_SETCONTEXT || message == WM_IME_NOTIFY || message == WM_IME_REQUEST || message == WM_INPUTLANGCHANGEREQUEST || message == WM_INPUTLANGCHANGE)) {
+        (message == WM_IME_SETCONTEXT || message == WM_IME_NOTIFY || message == WM_IME_REQUEST || message == WM_IME_SELECT || message == WM_INPUTLANGCHANGEREQUEST || message == WM_INPUTLANGCHANGE)) {
       SystemKeyboardScope system_keys(true);
+      if (message == WM_IME_REQUEST && wparam == IMR_QUERYCHARPOSITION && lparam) {
+        auto* pos = reinterpret_cast<IMECHARPOSITION*>(lparam);
+        if (pos->dwSize >= sizeof(IMECHARPOSITION)) {
+          RECT client{}; GetClientRect(window, &client);
+          POINT pt{std::clamp(shared->left + Read(shared->ime_x), 0L, std::max(0L, client.right - 1)),
+              std::clamp(shared->top + Read(shared->ime_y), 0L, std::max(0L, client.bottom - 1))};
+          ClientToScreen(window, &pt);
+          const UINT dpi = GetDpiForWindow(window);
+          POINT doc_tl{shared->left, shared->top};
+          POINT doc_br{shared->left + shared->width, shared->top + shared->height};
+          ClientToScreen(window, &doc_tl);
+          ClientToScreen(window, &doc_br);
+          pos->pt = pt;
+          pos->cLineHeight = static_cast<UINT>(std::max(1, MulDiv(20, dpi, 96)));
+          pos->rcDocument = {doc_tl.x, doc_tl.y, doc_br.x, doc_br.y};
+          return TRUE;
+        }
+      }
       if (message == WM_IME_NOTIFY) ime_candidates.Notify(wparam, lparam);
+      if (message == WM_INPUTLANGCHANGE) ime_candidates.ResetNativeUi();
       if (message == WM_IME_SETCONTEXT) {
         lparam &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
-        if (ImmIsIME(GetKeyboardLayout(0))) lparam &= ~static_cast<LPARAM>(0xf);
+        if (ImmIsIME(GetKeyboardLayout(0)) && !ime_candidates.NativeUiRequired()) lparam &= ~static_cast<LPARAM>(0xf);
       }
-      return DefWindowProcW(window, message, wparam, lparam);
+      const LRESULT res = DefWindowProcW(window, message, wparam, lparam);
+      if (message == WM_INPUTLANGCHANGE && ime_borrowed && overlay_ime && !ImmGetOpenStatus(overlay_ime)) {
+        ImmSetOpenStatus(overlay_ime, TRUE);
+      }
+      return res;
     }
-    if (message == WM_IME_STARTCOMPOSITION && Interacting(shared)) { if (ime_borrowed) PositionIme(window, *shared); return 0; }
+    if (message == WM_IME_STARTCOMPOSITION && Interacting(shared)) {
+      if (ime_borrowed) { PositionImeWindowsOnly(window, *shared); PositionIme(window, *shared); }
+      return 0;
+    }
     if (message == WM_IME_COMPOSITION && Interacting(shared)) {
       const HIMC context = ime_borrowed ? ImmGetContext(window) : nullptr;
       if (context) {
@@ -426,7 +679,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             ImmGetCompositionStringW(context, flag, input.text, bytes); Push(*shared, input);
           }
         }
-        PositionIme(window, *shared); ImmReleaseContext(window, context);
+        PositionImeWindowsOnly(window, *shared); PositionIme(window, *shared); ImmReleaseContext(window, context);
+      }
+      return 0;
+    }
+    if (message == WM_IME_CHAR && Interacting(shared)) {
+      if (wparam > 0 && wparam <= 0xFFFF) {
+        input.message = kImeCommit; input.length = 1; input.text[0] = static_cast<wchar_t>(wparam);
+        Push(*shared, input);
       }
       return 0;
     }
@@ -584,9 +844,24 @@ BOOL WINAPI Clip(const RECT* rect) {
 HCURSOR WINAPI SetCursorHook(HCURSOR cursor) { Callback active; return original_set_cursor(Interacting(shared_state.load()) || OwnMouse(shared_state.load()) ? LoadCursorW(nullptr, IDC_ARROW) : cursor); }
 void ClearRawInput(RAWINPUT* input, UINT size) {
   if (input->header.dwType == RIM_TYPEKEYBOARD && size >= offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD)) {
-    const bool keyboard = Interacting(shared_state.load());
+    auto* shared = shared_state.load();
+    const bool keyboard = Interacting(shared);
     const auto key = input->data.keyboard.VKey;
     const bool released = (input->data.keyboard.Flags & RI_KEY_BREAK) != 0;
+    if (shared && key < 256) {
+      if (released) {
+        if (Read(shared->toggle_vk) == key) hotkey_toggle_down.store(false);
+        if (Read(shared->mode_vk) == key) hotkey_mode_down.store(false);
+      } else {
+        UINT hotkey_msg = 0;
+        if (MatchOverlayHotkey(shared, key, CurrentAsyncModifiers(), hotkey_msg)) {
+          FireOverlayHotkey(shared, hotkey_msg);
+          companion_keys[key] = true;
+          input->data.keyboard = {}; input->data.keyboard.VKey = 255;
+          return;
+        }
+      }
+    }
     if (!released && key < 256) companion_keys[key] = keyboard;
     if (keyboard || (released && key < 256 && companion_keys[key])) { input->data.keyboard = {}; input->data.keyboard.VKey = 255; }
     return;
@@ -1218,7 +1493,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   InterlockedExchange(&shared->ready, ok ? 1 : -1);
   bool previous_interaction = false, previous_cursor = false, previous_expanded = false, previous_ime = false;
   LONG previous_ime_x = -1, previous_ime_y = -1;
+  ResetHotkeyLatches();
   while (ok && Read(shared->alive) && IsWindow(target_window) && WaitForSingleObject(host, 0) == WAIT_TIMEOUT) {
+    PollOverlayHotkeys(shared);
     const bool expanded = Expanded(shared);
     if (expanded && !previous_expanded) keyboard_owned = true;
     if (!expanded) { keyboard_owned = false; companion_buttons = 0; }
