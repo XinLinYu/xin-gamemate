@@ -16,13 +16,16 @@ class GuideBrowser;
 class OverlaySession;
 class VulkanIntegration;
 class AiChatService;
+class DraftAttachmentStore;
+class AppUpdater;
 
 class ShellApp final : public CefApp,
                        public CefBrowserProcessHandler,
                        public CefRenderProcessHandler {
  public:
   ShellApp();
-  void Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data, bool test_mode);
+  void Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data, bool test_mode,
+                 std::string update_url_override = {}, bool update_dry_run = false);
   void ReleaseWindow();
   void RequestQuit();
   bool OpenCompanion(const std::string& id, bool reveal = true);
@@ -31,12 +34,22 @@ class ShellApp final : public CefApp,
   void LibraryChanged(bool metadata_failed = false, bool metadata_complete = false);
   void ModelsChanged();
   void AiChanged(const std::string& game_id, const std::string& conversation_id = "");
+  void UpdateChanged();
+  std::string UpdateStatusJson() const;
+  void TriggerUpdateCheck(bool manual);
+  std::string InstallReadyUpdate();
   std::string AiOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
+  void ValidateCompanionAiTarget(HostWindow& owner, const std::string& game_id) const;
+  HWND CaptureTargetWindow() const;
+  OverlaySession* overlay() const { return overlay_.get(); }
+  std::shared_ptr<DraftAttachmentStore> drafts() const { return drafts_; }
   void CancelAiForGame(const std::string& game_id);
   void StartMetadata(bool scan = false);
   CefRefPtr<CefTaskRunner> LaunchRunner();
   CefRefPtr<CefTaskRunner> AiRunner();
   bool test_mode() const { return test_mode_; }
+  const std::filesystem::path& assets_dir() const { return assets_; }
+  const std::filesystem::path& data_dir() const { return data_; }
   std::shared_ptr<std::atomic<bool>> ai_cancelled() const { return ai_cancelled_; }
   void PrepareGameLaunch();
   std::string CompanionOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params);
@@ -77,6 +90,10 @@ class ShellApp final : public CefApp,
   std::unique_ptr<OverlaySession> overlay_;
   std::shared_ptr<VulkanIntegration> vulkan_;
   std::unique_ptr<AiChatService> ai_chat_;
+  std::shared_ptr<DraftAttachmentStore> drafts_;
+  std::unique_ptr<AppUpdater> updater_;
+  std::string update_url_override_;
+  bool update_dry_run_ = false;
   bool web_companion_visible_ = false;
   CefRefPtr<CefThread> launch_thread_;
   CefRefPtr<CefThread> metadata_thread_;

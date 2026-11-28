@@ -72,7 +72,7 @@ int main() {
       auto& data = library.data();
       check(library.List().size() == 2, "legacy migration preserves both stable IDs");
       check(library.Preference("view", "grid") == "list", "legacy migration preserves preferences");
-      check(Count(data.database(), "PRAGMA user_version") == 5, "migration records schema version");
+      check(Count(data.database(), "PRAGMA user_version") == 6, "migration records schema version");
       check(Count(data.database(), "PRAGMA foreign_keys") == 1, "foreign key enforcement is enabled");
       check(!data.ReadEntry(first, "records"), "missing entry data is an explicit empty state");
       data.WriteEntry(first, "records", records);
@@ -251,7 +251,7 @@ int main() {
     }
     {
       gamemate::GameLibrary upgraded(version2);
-      check(Count(upgraded.data().database(), "PRAGMA user_version") == 5 && upgraded.Find(first).name == "Player alias", "version two upgrades without changing existing display names or IDs");
+      check(Count(upgraded.data().database(), "PRAGMA user_version") == 6 && upgraded.Find(first).name == "Player alias", "version two upgrades without changing existing display names or IDs");
       upgraded.ApplySteamMetadata(first, "自动中文名", "");
       check(upgraded.Find(first).name == "Player alias" && upgraded.data().ReadEntry(first, "legacy.memo") == records, "unknown legacy aliases and records are preserved during metadata enrichment");
     }
@@ -266,7 +266,7 @@ int main() {
     }
     {
       gamemate::GameLibrary upgraded3(version3);
-      check(Count(upgraded3.data().database(), "PRAGMA user_version") == 5 && upgraded3.Find(first).name == "V3 Game" && upgraded3.data().ListModelConfigs().empty(), "version three upgrades cleanly to model configs and AI chat schema");
+      check(Count(upgraded3.data().database(), "PRAGMA user_version") == 6 && upgraded3.Find(first).name == "V3 Game" && upgraded3.data().ListModelConfigs().empty(), "version three upgrades cleanly to model configs and AI chat schema");
     }
     const auto version4 = root / L"version4";
     {
@@ -281,14 +281,22 @@ int main() {
     {
       gamemate::GameLibrary upgraded4(version4);
       auto& u4 = upgraded4.data();
-      check(Count(u4.database(), "PRAGMA user_version") == 5 && u4.ListModelConfigs().size() == 1 && u4.ListConversations(first).empty(), "version four upgrades cleanly to AI chat schema while preserving model configs");
+      check(Count(u4.database(), "PRAGMA user_version") == 6 && u4.ListModelConfigs().size() == 1 && u4.ListConversations(first).empty(), "version four upgrades cleanly to AI chat + attachments schema while preserving model configs");
       auto conv = u4.CreateConversation(first, "", u4.ListModelConfigs()[0].id);
+      std::vector<uint8_t> sample_bgra(64 * 48 * 4, 0x88);
+      const auto encoded = gamemate::EncodeBgraToJpeg(sample_bgra.data(), 64, 48, 64 * 4);
+      check(!encoded.jpeg.empty() && encoded.width == 64 && encoded.height == 48, "WIC encodes BGRA frame to valid JPEG");
+      const auto cropped = gamemate::CropJpeg(encoded.jpeg, 8, 8, 32, 24);
+      check(!cropped.jpeg.empty() && cropped.width == 32 && cropped.height == 24, "WIC crops JPEG cleanly");
+      const auto saved_att = u4.SaveAttachmentFile(first, cropped);
+      check(std::filesystem::is_regular_file(u4.AttachmentFilePath(first, saved_att.file)), "attachment JPEG written to ai-attachments/<game_id>/");
       gamemate::AiTurn t;
       t.question = "怎么打过女武神玛莲妮亚的二阶段水鸟乱舞？";
       t.status = "streaming";
       t.stage = "answering";
       t.answer = "已收到的部分攻略";
       t.sources_json = R"([{"title":"Guide","url":"https://example.com/malenia"}])";
+      t.attachments_json = gamemate::SerializeAttachmentsJson({saved_att});
       t.provider = "deepseek";
       t.model = "deepseek-flash";
       t.model_name = "V4 Model";
@@ -297,6 +305,17 @@ int main() {
       check(updated_conv && updated_conv->title.find("怎么打过女武神") == 0, "first question auto-names conversation");
       check(u4.HasVerifiedCitationUrl(first, "https://example.com/malenia"), "saved citation URL is recognized");
       check(!u4.HasVerifiedCitationUrl(first, "https://evil.example/unverified"), "unverified URL is rejected");
+      // Second conversation deleted explicitly -> cleans up only its own attachment files.
+      auto conv_del = u4.CreateConversation(first, "待删除带图对话", u4.ListModelConfigs()[0].id);
+      const auto del_att = u4.SaveAttachmentFile(first, encoded);
+      gamemate::AiTurn t_del;
+      t_del.question = "带图删除测试";
+      t_del.attachments_json = gamemate::SerializeAttachmentsJson({del_att});
+      u4.CreateTurn(first, conv_del.id, t_del);
+      check(std::filesystem::is_regular_file(u4.AttachmentFilePath(first, del_att.file)), "second conversation attachment exists before delete");
+      u4.RemoveConversation(first, conv_del.id);
+      check(!std::filesystem::exists(u4.AttachmentFilePath(first, del_att.file)), "deleting conversation cleans up its attachment JPEG files");
+      check(std::filesystem::is_regular_file(u4.AttachmentFilePath(first, saved_att.file)), "deleting one conversation keeps other conversation attachments");
     }
     {
       gamemate::GameLibrary recovered(version4);
@@ -304,12 +323,37 @@ int main() {
       const auto convs = r4.ListConversations(first);
       check(convs.size() == 1, "AI conversations persist across reopen");
       const auto turns = r4.ListTurns(first, convs[0].id);
-      check(turns.size() == 1 && turns[0].status == "interrupted" && turns[0].stage.empty() && turns[0].answer == "已收到的部分攻略", "orphaned streaming turn recovers to interrupted on startup while preserving verified partial answer");
+      check(turns.size() == 1 && turns[0].status == "interrupted" && turns[0].stage.empty() && turns[0].answer == "已收到的部分攻略" && gamemate::ParseAttachmentsJson(turns[0].attachments_json).size() == 1, "orphaned streaming turn recovers to interrupted while preserving answer and attachment metadata");
+      const auto retried = r4.ResetTurnForRetry(first, convs[0].id, turns[0].id, "deepseek", "deepseek-flash", "V4 Model");
+      check(gamemate::ParseAttachmentsJson(retried.attachments_json).size() == 1, "in-place retry preserves persisted turn attachments");
       r4.RemoveModelConfig(r4.ListModelConfigs()[0].id);
       check(r4.FindConversation(first, convs[0].id)->model_config_id.empty(), "removing model config clears conversation reference without deleting history");
       recovered.Remove(first);
       check(Count(r4.database(), "SELECT count(*) FROM ai_conversations WHERE game_id='11111111-1111-4111-8111-111111111111'") == 0, "removing game entry cascades to AI conversations");
       check(Count(r4.database(), "SELECT count(*) FROM ai_turns WHERE game_id='11111111-1111-4111-8111-111111111111'") == 0, "removing game entry cascades to AI turns");
+      check(!std::filesystem::exists(r4.AttachmentsRoot() / first), "removing game entry recursively deletes its ai-attachments directory");
+    }
+    const auto version5 = root / L"version5";
+    {
+      gamemate::LocalData data(version5);
+      gamemate::Execute(data.database(), "INSERT INTO games(id,name,source,launch,identity) VALUES('11111111-1111-4111-8111-111111111111','V5 Game','manual','v5','v5:id')");
+      auto conv = data.CreateConversation(first, "V5 对话", "");
+      gamemate::AiTurn t;
+      t.question = "旧版纯文字问题";
+      t.answer = "旧版回答";
+      t.status = "completed";
+      data.CreateTurn(first, conv.id, t);
+      gamemate::Execute(data.database(), "ALTER TABLE ai_turns DROP COLUMN attachments_json");
+      gamemate::Execute(data.database(), "ALTER TABLE ai_turns DROP COLUMN skipped_history_images");
+      gamemate::Execute(data.database(), "PRAGMA user_version=5");
+    }
+    {
+      gamemate::GameLibrary upgraded5(version5);
+      auto& u5 = upgraded5.data();
+      check(Count(u5.database(), "PRAGMA user_version") == 6, "version five upgrades cleanly to version six");
+      const auto convs = u5.ListConversations(first);
+      const auto turns = u5.ListTurns(first, convs[0].id);
+      check(turns.size() == 1 && turns[0].attachments_json == "[]" && !turns[0].skipped_history_images, "v5 turns receive default empty attachments metadata");
     }
     {
       gamemate::LocalData data(previous);
@@ -325,7 +369,7 @@ int main() {
     }
     {
       gamemate::LocalData data(previous);
-      check(Count(data.database(), "PRAGMA user_version") == 5 && data.ReadRecords(first).empty() && data.ListModelConfigs().empty(), "version one upgrades to typed records, library metadata, model configs, and AI chat");
+      check(Count(data.database(), "PRAGMA user_version") == 6 && data.ReadRecords(first).empty() && data.ListModelConfigs().empty(), "version one upgrades to typed records, library metadata, model configs, and AI chat + attachments");
       check(data.ReadEntry(first, "legacy.memo") == records && data.HasCredential("existing"), "version one upgrade preserves generic data and encrypted credentials");
       gamemate::Execute(data.database(), "PRAGMA user_version=1");
     }

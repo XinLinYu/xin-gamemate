@@ -432,7 +432,155 @@ int main() {
       check(data.FindTurn(game_b_id, p3.conversation.id, p3.turn.id)->status == "completed", "parallel conversation in other game completed");
     }
 
-    // 7. Entry removal cancels active AI request and blocks late write-back.
+    // 7. Multimodal screenshot question tests (4 providers, 5-image sliding window, Qwen multimodal SSE, vision_unsupported handling).
+    {
+      const auto make_img = [](uint8_t r, uint8_t g, uint8_t b, int w = 64, int h = 48) {
+        std::vector<uint8_t> bgra(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+        for (size_t i = 0; i < bgra.size(); i += 4) {
+          bgra[i] = b; bgra[i + 1] = g; bgra[i + 2] = r; bgra[i + 3] = 255;
+        }
+        return EncodeBgraToJpeg(bgra.data(), w, h, w * 4);
+      };
+
+      // 7a: 4-provider multimodal request payload shapes.
+      const AiChatImage sample_chat_img{"image/jpeg", "QUFB", 1280, 720};
+      const ModelConfig mm_ds{"", "DS", "deepseek", "deepseek-flash", "https://api.deepseek.com", 128000, 8192};
+      const ModelConfig mm_glm{"", "GLM", "glm", "glm-4.5v", "https://open.bigmodel.cn/api/paas/v4", 65536, 8192};
+      const ModelConfig mm_qwen{"", "Qwen", "qwen", "qwen-vl-max", "https://dashscope.aliyuncs.com", 32768, 8192};
+      const ModelConfig mm_doubao{"", "Doubao", "doubao", "doubao-seed-1-6-250615", "https://ark.cn-beijing.volces.com/api/v3", 128000, 8192};
+
+      const auto req_ds = BuildChatStreamRequest(mm_ds, "SYS", {}, "图里这把武器怎么样？", false, {sample_chat_img});
+      const auto j_ds = json::Parse(req_ds.body);
+      check(req_ds.url == "https://api.deepseek.com/v1/responses" && j_ds &&
+            req_ds.body.find("\"type\":\"input_image\"") != std::string::npos &&
+            req_ds.body.find("data:image/jpeg;base64,QUFB") != std::string::npos,
+            "DeepSeek multimodal request sends Responses input_image data URL");
+
+      const auto req_glm = BuildChatStreamRequest(mm_glm, "SYS", {}, "看图配装", false, {sample_chat_img});
+      check(req_glm.url == "https://open.bigmodel.cn/api/paas/v4/chat/completions" &&
+            req_glm.body.find("\"type\":\"image_url\"") != std::string::npos &&
+            req_glm.body.find("data:image/jpeg;base64,QUFB") != std::string::npos,
+            "GLM multimodal request sends Chat Completions image_url");
+
+      const auto req_qwen = BuildChatStreamRequest(mm_qwen, "SYS", {}, "图里这个宝箱在哪开？", false, {sample_chat_img});
+      const auto j_qwen = json::Parse(req_qwen.body);
+      check(req_qwen.url == "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation" &&
+            !req_qwen.extra_headers.empty() && req_qwen.extra_headers[0].first == "X-DashScope-SSE" &&
+            j_qwen && req_qwen.body.find("\"image\":\"data:image/jpeg;base64,QUFB\"") != std::string::npos &&
+            req_qwen.body.find("\"text\":\"SYS\"") != std::string::npos,
+            "Qwen native multimodal request auto-switches to multimodal-generation endpoint with array content blocks and SSE header");
+
+      const auto req_qwen_text = BuildChatStreamRequest(mm_qwen, "SYS", {}, "纯文字提问", false, {});
+      check(req_qwen_text.url == "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation",
+            "Qwen text-only request keeps text-generation endpoint");
+
+      const auto req_doubao = BuildChatStreamRequest(mm_doubao, "SYS", {}, "看下词条", false, {sample_chat_img});
+      check(req_doubao.url == "https://ark.cn-beijing.volces.com/api/v3/responses" &&
+            req_doubao.body.find("\"type\":\"input_image\"") != std::string::npos,
+            "Doubao multimodal request sends Responses input_image");
+
+      // 7b: Pure 5-image bounded sliding window selection.
+      {
+        auto meta = [](const std::string& id) { return AiAttachmentMeta{id, id + ".jpg", 100, 100, 1000}; };
+        AiTurn t1; t1.attachments_json = SerializeAttachmentsJson({meta("10000000-0000-4000-8000-000000000001"), meta("10000000-0000-4000-8000-000000000002"), meta("10000000-0000-4000-8000-000000000003")});
+        AiTurn t2; t2.attachments_json = SerializeAttachmentsJson({meta("20000000-0000-4000-8000-000000000001"), meta("20000000-0000-4000-8000-000000000002")});
+        const auto w_two_new = SelectWindowedHistoryAttachments({t1, t2}, 2, 5);
+        check(w_two_new.size() == 2 && w_two_new[1].size() == 2 && w_two_new[0].size() == 1 &&
+              w_two_new[0][0].id == "10000000-0000-4000-8000-000000000003",
+              "5-image sliding window prioritizes current turn then reverse-chronological history up to 5 total");
+        const auto w_five_new = SelectWindowedHistoryAttachments({t1, t2}, 5, 5);
+        check(w_five_new[0].empty() && w_five_new[1].empty(),
+              "when current turn attaches 5 images, zero historical images are added");
+      }
+
+      // 7c: Qwen multimodal array SSE response parsing + >5 rejection + blank question default + 5-image runtime window + vision_unsupported branches.
+      const auto cfg_qwen_vl = data.SaveModelConfig({"", "Qwen VL", "qwen", "qwen-vl-max", "https://dashscope.aliyuncs.com", 32768, 8192}, "sk-m11-qwen-vl-secret");
+      const auto cfg_text_only = data.SaveModelConfig({"", "Text Only GLM", "glm", "glm-4-air", "https://open.bigmodel.cn/api/paas/v4", 128000, 4096}, "sk-m11-text-only-secret");
+
+      int qwen_mm_requests = 0;
+      int text_only_requests = 0;
+      int last_image_count = 0;
+      auto count_substr = [](const std::string& haystack, std::string_view needle) {
+        size_t pos = 0, count = 0;
+        while ((pos = haystack.find(needle, pos)) != std::string::npos) { ++count; pos += needle.size(); }
+        return static_cast<int>(count);
+      };
+
+      AiChatService mm_service(
+          data, true, nullptr,
+          [&](const AiStreamRequest& req, std::string_view, const std::shared_ptr<AiCancelHandle>&, bool,
+              const AiStreamChunkCallback& on_chunk) -> AiStreamResult {
+            if (req.url.find("multimodal-generation") != std::string::npos) {
+              ++qwen_mm_requests;
+              last_image_count = count_substr(req.body, "data:image/jpeg;base64,");
+              on_chunk(R"(data: {"output":{"choices":[{"message":{"content":[{"text":"已识别截图中的武器与数值。"}]}}],"search_info":{"search_results":[{"title":"武器图鉴","url":"https://wiki.example/weapon"}]}}})" "\n\n");
+              return {200, 0, false, false, ""};
+            }
+            if (req.body.find("\"model\":\"glm-4-air\"") != std::string::npos) {
+              ++text_only_requests;
+              const int imgs = count_substr(req.body, "data:image/jpeg;base64,");
+              if (imgs > 0) {
+                return {400, 0, false, false, R"({"error":{"code":"invalid_request_error","message":"Model glm-4-air does not support image_url input"}})"};
+              }
+              on_chunk(R"(data: {"choices":[{"delta":{"content":"已基于历史文字继续解答你的追问。"}}],"web_search":[{"title":"纯文字追问来源","link":"https://wiki.example/text-followup"}]})" "\n\n");
+              on_chunk("data: [DONE]\n\n");
+              return {200, 0, false, false, ""};
+            }
+            return {500, 0, false, false, "unexpected"};
+          });
+
+      // Reject > 5 images cleanly.
+      std::vector<EncodedImage> six_imgs;
+      for (int i = 0; i < 6; ++i) six_imgs.push_back(make_img(static_cast<uint8_t>(20 * i), 100, 200));
+      rejects([&] { mm_service.SendQuestion(game_a, "", "超过5张", cfg_qwen_vl.id, six_imgs); },
+              "sending more than 5 images in a single turn is rejected");
+
+      // Send 3 images with blank question -> auto-fills default prompt, routes to Qwen multimodal-generation, parses array SSE!
+      std::vector<EncodedImage> three_imgs{make_img(255, 0, 0), make_img(0, 255, 0), make_img(0, 0, 255)};
+      const auto mm_s1 = mm_service.SendQuestion(game_a, "", "   ", cfg_qwen_vl.id, three_imgs);
+      mm_service.WaitAllForTests();
+      const auto mm_t1 = data.FindTurn(game_a_id, mm_s1.conversation.id, mm_s1.turn.id);
+      check(mm_t1 && mm_t1->status == "completed" && mm_t1->question == "请结合截图内容为我解答。" &&
+            mm_t1->answer == "已识别截图中的武器与数值。" && qwen_mm_requests == 1 && last_image_count == 3 &&
+            ParseAttachmentsJson(mm_t1->attachments_json).size() == 3,
+            "Qwen multimodal turn completes with array SSE parsing and persists 3 JPEG attachments");
+
+      // Follow-up with 3 more images -> sliding window caps total images sent to 5 (3 new + 2 from turn 1)!
+      const auto mm_s2 = mm_service.SendQuestion(game_a, mm_s1.conversation.id, "再看这三张", cfg_qwen_vl.id, three_imgs);
+      mm_service.WaitAllForTests();
+      const auto mm_t2 = data.FindTurn(game_a_id, mm_s1.conversation.id, mm_s2.turn.id);
+      check(mm_t2 && mm_t2->status == "completed" && qwen_mm_requests == 2 && last_image_count == 5,
+            "multi-turn follow-up caps total attached images to 5 via sliding window");
+
+      // Text-only follow-up after switching to text-only model -> first attempt sends historical images (400 vision_unsupported),
+      // then safely retries ONCE without historical images and marks skipped_history_images = true!
+      text_only_requests = 0;
+      const auto mm_s3 = mm_service.SendQuestion(game_a, mm_s1.conversation.id, "纯文字追问刚才提到的结论", cfg_text_only.id);
+      mm_service.WaitAllForTests();
+      const auto mm_t3 = data.FindTurn(game_a_id, mm_s1.conversation.id, mm_s3.turn.id);
+      check(mm_t3 && mm_t3->status == "completed" && mm_t3->skipped_history_images && text_only_requests == 2 &&
+            mm_t3->answer.find("纯文字") != std::string::npos || (mm_t3 && mm_t3->answer.find("历史文字") != std::string::npos),
+            "text-only follow-up on text-only model retries once without historical images and sets skipped_history_images");
+
+      // New turn WITH new screenshot on text-only model -> HARD FAILS with vision_unsupported (never drops new images!),
+      // keeps persisted attachment intact so switching back to Qwen VL and calling RetryTurn succeeds!
+      text_only_requests = 0;
+      const auto mm_s4 = mm_service.SendQuestion(game_a, mm_s1.conversation.id, "新截图给纯文本模型", cfg_text_only.id, {make_img(255, 255, 0)});
+      mm_service.WaitAllForTests();
+      const auto mm_t4 = data.FindTurn(game_a_id, mm_s1.conversation.id, mm_s4.turn.id);
+      check(mm_t4 && mm_t4->status == "failed" && mm_t4->error_code == "vision_unsupported" &&
+            !mm_t4->skipped_history_images && text_only_requests == 1 &&
+            ParseAttachmentsJson(mm_t4->attachments_json).size() == 1,
+            "new screenshot on text-only model hard-fails with vision_unsupported without silently dropping image");
+
+      const auto mm_t4_retry = mm_service.RetryTurn(game_a, mm_s1.conversation.id, mm_t4->id, cfg_qwen_vl.id);
+      mm_service.WaitAllForTests();
+      const auto mm_t4_ok = data.FindTurn(game_a_id, mm_s1.conversation.id, mm_t4_retry.turn.id);
+      check(mm_t4_ok && mm_t4_ok->status == "completed" && qwen_mm_requests == 3 && last_image_count == 5,
+            "in-place retry after switching to vision model reuses persisted screenshot without re-capturing");
+    }
+
+    // 8. Entry removal cancels active AI request and blocks late write-back.
     {
       std::mutex m;
       std::condition_variable cv;

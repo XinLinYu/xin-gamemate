@@ -218,6 +218,30 @@ async function verifyGuides() {
       await revealEntry(secondPid, fixture.second); await pageIs('records'); await searchPage();
       const other = await findPage(origin + '/other');
       check('the other game keeps its guide and login after deletion', (await status()).tabs.length === 1 && await readCookie(other));
+      check('search source dropdown exposes Xiaoheihe on a single line', await companion.evaluate(`(() => {
+        const s = document.querySelector('.companion-search select');
+        const opt = [...s.options].find(o => o.value === 'xiaoheihe');
+        if (!opt || opt.textContent !== '小黑盒') return false;
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, 'xiaoheihe');
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+        const r = s.getBoundingClientRect();
+        return s.value === 'xiaoheihe' && r.height <= 32 && s.scrollHeight <= s.clientHeight + 1;
+      })()`));
+      const beforeXhh = new Set((await browserTargets()).map(item => item.id));
+      await companion.evaluate(`(() => {
+        const input = document.querySelector('.companion-search input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '黑盒攻略');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await companion.evaluate(`document.querySelector('.companion-search').requestSubmit()`);
+      let xhhTarget;
+      await waitUntil(async () => {
+        xhhTarget = (await browserTargets()).find(item => !beforeXhh.has(item.id) && item.url.startsWith('https://www.xiaoheihe.cn/app/search/list'));
+        return !!xhhTarget;
+      }, 'Xiaoheihe search did not open its official search page in CEF');
+      check('Xiaoheihe search opens official search URL with game name and keyword in a new tab',
+        new URL(xhhTarget.url).searchParams.get('q') === '同名测试游戏 黑盒攻略' && (await status()).tabs.length === 2);
+      await companion.screenshot('xiaoheihe-search.png');
     }
     check('guide sessions preserve foreign-key integrity', db.prepare('PRAGMA foreign_key_check').all().length === 0);
     check('web addresses are not written to diagnostics', !(await readFile(path.join(profile, 'logs/host.log'), 'utf8')).includes(origin));

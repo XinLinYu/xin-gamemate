@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode, Ref } from 'react';
+import type { CSSProperties, ReactNode, Ref } from 'react';
 import { flushSync } from 'react-dom';
-import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Compass, Download, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, Pin, Play, Plus, RefreshCw, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowUpCircle, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Compass, Download, FileText, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, Pin, Play, Plus, RefreshCw, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
 import { callHost, HostError } from './host';
-import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, OverlayStatus, Preferences, SessionStatus, SteamStatus } from './host';
+import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, OverlayStatus, Preferences, SessionStatus, SteamStatus, UpdateInstallResponse, UpdateStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
 import { CompanionAi } from './CompanionAi';
+import { SafeMarkdown } from './SafeMarkdown';
 import { ShortcutSettings } from './ShortcutSettings';
 import { GameRecords } from './GameRecords';
 import { GameMenu } from './GameMenu';
@@ -23,6 +24,12 @@ import { Toast, useFeedback } from './Toast';
 
 const sourceName = (source: GameEntry['source']) => source === 'steam' ? 'Steam' : '手动添加';
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : '操作未能完成，请重试。';
+function formatUpdateBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function useSelectionIndicator(selection: string) {
   const ref = useRef<HTMLDivElement>(null);
@@ -242,12 +249,18 @@ function LibraryApp() {
   const [closePrompt, setClosePrompt] = useState(false);
   const [rememberClose, setRememberClose] = useState(false);
   const [closeError, setCloseError] = useFeedback();
+  const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateDialogError, setUpdateDialogError] = useFeedback();
 
   const shellRef = useRef<HTMLDivElement>(null);
   const addModal = useRef<ModalHandle>(null);
   const removeModal = useRef<ModalHandle>(null);
   const renameModal = useRef<ModalHandle>(null);
   const closeModal = useRef<ModalHandle>(null);
+  const updateModal = useRef<ModalHandle>(null);
   const closeAction = useRef<'cancel' | 'hide' | 'quit'>('cancel');
   const initialChecked = useRef(false);
   const restoreFocusGame = useRef('');
@@ -348,15 +361,36 @@ function LibraryApp() {
       setClosePrompt(true);
     };
     const windowError = () => setError('窗口操作未能完成，请重试。');
+    const updateChanged = () => {
+      void callHost<UpdateStatus>('update.status').then(snap => {
+        setUpdate(snap);
+        if (snap.status !== 'checking') setCheckingUpdate(false);
+        if (snap.status !== 'installing') setInstallingUpdate(false);
+      }).catch(() => { /* Keep previous update state if transient error occurs. */ });
+    };
     window.addEventListener('gamemate-window-state', stateChanged);
     window.addEventListener('gamemate-close-request', requested);
     window.addEventListener('gamemate-window-error', windowError);
+    window.addEventListener('gamemate-update-changed', updateChanged);
     return () => {
       window.removeEventListener('gamemate-window-state', stateChanged);
       window.removeEventListener('gamemate-close-request', requested);
       window.removeEventListener('gamemate-window-error', windowError);
+      window.removeEventListener('gamemate-update-changed', updateChanged);
     };
   }, [setCloseError, setError]);
+
+  useEffect(() => {
+    if (!info || loading) return;
+    let current = true;
+    void callHost<UpdateStatus>('update.status').then(snap => {
+      if (!current) return;
+      setUpdate(snap);
+      if (snap.status !== 'checking') setCheckingUpdate(false);
+      if (snap.status !== 'installing') setInstallingUpdate(false);
+    }).catch(() => { /* Non-blocking initial status read. */ });
+    return () => { current = false; };
+  }, [info !== null, loading]);
 
   // Global Ctrl+K Command Palette Shortcut
   useEffect(() => {
@@ -597,6 +631,38 @@ function LibraryApp() {
     setPage('library');
   }
 
+  async function checkForUpdates() {
+    if (!ready || checkingUpdate || update?.status === 'checking' || update?.status === 'downloading') return;
+    setCheckingUpdate(true);
+    setUpdateDialogError('');
+    try {
+      const snap = await callHost<UpdateStatus>('update.check');
+      setUpdate(snap);
+      if (snap.status !== 'checking') setCheckingUpdate(false);
+    } catch (reason) {
+      setError(errorText(reason));
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function installReadyUpdate() {
+    if (installingUpdate || update?.status !== 'ready') return;
+    setInstallingUpdate(true);
+    setUpdateDialogError('');
+    try {
+      await callHost<UpdateInstallResponse>('update.install');
+      setNotice('已启动安装程序，请按安装向导完成升级；如取消安装可继续使用当前版本。');
+      const snap = await callHost<UpdateStatus>('update.status');
+      setUpdate(snap);
+      if (snap.status !== 'installing') setInstallingUpdate(false);
+    } catch (reason) {
+      setUpdateDialogError(errorText(reason));
+      setInstallingUpdate(false);
+    }
+  }
+
+  const showDockUpdate = update?.status === 'downloading' || update?.status === 'ready' || update?.status === 'installing';
+
   return <div ref={shellRef} className={'app-shell' + (showOnboarding ? ' is-onboarding' : '')} data-host-state={loading ? 'loading' : info ? 'ready' : 'error'}>
     <div className="ambient-backdrop" aria-hidden="true" />
 
@@ -815,10 +881,39 @@ function LibraryApp() {
         </section>
 
         <section className="settings-group about-group">
-          <img src={appLogo} width={36} height={36} alt="" />
-          <div>
-            <h2>Xin GameMate</h2>
-            <p>{info ? '版本 v' + info.version : '正在连接…'}</p>
+          <div className="about-identity">
+            <img src={appLogo} width={36} height={36} alt="" />
+            <div>
+              <h2>Xin GameMate</h2>
+              <p>{info ? '版本 v' + info.version : '正在连接…'}</p>
+              {info && <p className="about-cef">CEF {info.cefVersion.split('+')[0]}</p>}
+              {update && (
+                update.status === 'checking' ? <p className="about-update-status">正在检查更新…</p> :
+                update.status === 'downloading' ? <p className="about-update-status is-active">正在后台下载 v{update.latestVersion}（{update.progressPercent}%）</p> :
+                update.status === 'ready' ? <p className="about-update-status is-ready">新版本 v{update.latestVersion} 已就绪（已通过 SHA-256 校验）</p> :
+                update.status === 'installing' ? <p className="about-update-status is-ready">正在运行 v{update.latestVersion} 安装程序…</p> :
+                update.status === 'up_to_date' && (update.manual || update.checkedAt) ? <p className="about-update-status">已是最新版本</p> :
+                update.status === 'error' && update.manual && update.error ? <p className="about-update-status is-error">{update.error}</p> : null
+              )}
+            </div>
+          </div>
+          <div className="about-actions">
+            {showDockUpdate && update ? (
+              <button type="button" className="secondary-button about-upgrade-btn" disabled={!ready} onClick={() => { setUpdateDialogError(''); setUpdateModalOpen(true); }}>
+                <ArrowUpCircle size={14} /><span>{update.status === 'ready' ? `升级到 v${update.latestVersion}` : update.status === 'installing' ? '查看安装进度' : `下载中 ${update.progressPercent}%`}</span>
+              </button>
+            ) : (
+              <button type="button" className="secondary-button" disabled={!ready || checkingUpdate || update?.status === 'checking'} onClick={() => { void checkForUpdates(); }}>
+                <RefreshCw size={14} className={checkingUpdate || update?.status === 'checking' ? 'spin' : undefined} />
+                <span>{checkingUpdate || update?.status === 'checking' ? '正在检查…' : '检查更新'}</span>
+              </button>
+            )}
+            <button type="button" className="secondary-button" disabled={!ready} onClick={() => { void callHost('app.openLicenses').catch(reason => setError(errorText(reason))); }}>
+              <FileText size={14} /><span>查看开源许可</span>
+            </button>
+            <button type="button" className="secondary-button" disabled={!ready} onClick={() => { void callHost('app.openLogs').catch(reason => setError(errorText(reason))); }}>
+              <FolderOpen size={14} /><span>打开日志目录</span>
+            </button>
           </div>
         </section>
       </div>}
@@ -843,6 +938,28 @@ function LibraryApp() {
         onClick={() => { setPage('settings'); setActiveGame(null); }}>
         <Settings size={16} /><span>设置</span>
       </button>
+      {showDockUpdate && update && <button
+        type="button"
+        className={'dock-item dock-update' + (update.status === 'ready' ? ' is-ready' : update.status === 'installing' ? ' is-installing' : ' is-downloading')}
+        style={update.status === 'downloading' ? { '--update-progress': `${Math.max(4, Math.min(100, update.progressPercent))}%` } as CSSProperties : undefined}
+        title={update.status === 'downloading'
+          ? `正在后台下载新版本 v${update.latestVersion}（${update.progressPercent}%）`
+          : update.status === 'installing'
+            ? `正在安装新版本 v${update.latestVersion}`
+            : `新版本 v${update.latestVersion} 已下载并校验完成，点击立即升级`}
+        aria-label={update.status === 'downloading'
+          ? `正在下载新版本 v${update.latestVersion}，进度 ${update.progressPercent}%`
+          : update.status === 'installing'
+            ? `正在安装新版本 v${update.latestVersion}`
+            : `升级到新版本 v${update.latestVersion}`}
+        onClick={() => { setUpdateDialogError(''); setUpdateModalOpen(true); }}
+      >
+        {update.status === 'installing'
+          ? <LoaderCircle size={16} className="spin" />
+          : <ArrowUpCircle size={16} className="dock-update-icon" />}
+        <span>{update.status === 'downloading' ? `更新 ${update.progressPercent}%` : update.status === 'installing' ? '升级中…' : '可升级'}</span>
+        {update.status === 'ready' && <i className="dock-update-dot" aria-hidden="true" />}
+      </button>}
     </nav>}
 
     {paletteOpen && <CommandPalette
@@ -975,6 +1092,77 @@ function LibraryApp() {
           <button type="button" className="secondary-button" onClick={() => { closeAction.current = 'quit'; closeModal.current?.close(); }}>彻底退出</button>
           <button type="button" className="primary-button" disabled={!info?.trayAvailable} onClick={() => { closeAction.current = 'hide'; closeModal.current?.close(); }}>隐藏到托盘</button>
         </div>
+      </div>
+    </Modal>}
+
+    {updateModalOpen && update && <Modal
+      ref={updateModal}
+      title={update.status === 'downloading' ? '正在下载软件更新' : update.status === 'installing' ? '正在安装软件更新' : '发现新版本'}
+      className="update-modal"
+      busy={installingUpdate}
+      onClose={() => setUpdateModalOpen(false)}
+    >
+      <div className="update-modal-body">
+        <div className={'update-version-strip' + (update.status === 'ready' || update.status === 'installing' ? ' is-ready' : '')}>
+          <div className="update-version-icon" aria-hidden="true">
+            {update.status === 'installing' ? <LoaderCircle size={20} className="spin" /> : <ArrowUpCircle size={20} />}
+          </div>
+          <div className="update-version-info">
+            <h3>{update.releaseName || `Xin GameMate v${update.latestVersion}`}</h3>
+            <p className="mono">v{update.currentVersion} → v{update.latestVersion}</p>
+          </div>
+          {update.status === 'ready' || update.status === 'installing' ? (
+            <span className="update-verified-pill"><ShieldCheck size={13} />SHA-256 已校验</span>
+          ) : (
+            <span className="update-progress-pill mono">{update.progressPercent}%</span>
+          )}
+        </div>
+
+        {update.status === 'downloading' && <div className="update-download-box">
+          <div className="update-progress-track" role="progressbar" aria-valuenow={update.progressPercent} aria-valuemin={0} aria-valuemax={100}>
+            <div className="update-progress-fill" style={{ width: `${Math.max(2, Math.min(100, update.progressPercent))}%` }} />
+          </div>
+          <div className="update-progress-meta">
+            <span>后台自动下载中，完成后会自动校验完整性</span>
+            <span className="mono">{formatUpdateBytes(update.downloadedBytes)}{update.totalBytes > 0 ? ` / ${formatUpdateBytes(update.totalBytes)}` : ''}</span>
+          </div>
+        </div>}
+
+        {(update.status === 'ready' || update.status === 'installing') && <dl className="flat-facts update-facts">
+          <div className="flat-fact-row"><dt>安装包</dt><dd className="mono">{update.installerName}</dd></div>
+          <div className="flat-fact-row"><dt>文件大小</dt><dd className="mono">{formatUpdateBytes(update.totalBytes || update.downloadedBytes)}</dd></div>
+          {update.sha256 && <div className="flat-fact-row"><dt>SHA-256</dt><dd className="mono update-hash" title={update.sha256}>{update.sha256.slice(0, 16)}…{update.sha256.slice(-8)}</dd></div>}
+        </dl>}
+
+        {update.releaseNotes.trim() && <div className="update-notes-section">
+          <h4>更新内容</h4>
+          <div className="update-notes-scroll">
+            <SafeMarkdown content={update.releaseNotes} sources={[]} />
+          </div>
+        </div>}
+
+        <div className="update-policy-note">
+          <ShieldCheck size={14} aria-hidden="true" />
+          <p>
+            本机已安装时将默认执行覆盖升级，完整保留游戏库、待办备忘、AI 对话与模型配置（绝不影响游戏本体或存档）；
+            如跨大版本或变更安装路径需先卸载旧版，安装程序会在执行前提醒，您可随时取消。
+            {!update.installedBuild && ' 当前为便携版环境，安装后仍会自动沿用现有用户资料。'}
+          </p>
+        </div>
+
+        {updateDialogError && <Toast key={updateDialogError.id} tone="error" message={updateDialogError.message} onDismiss={() => setUpdateDialogError('')} />}
+      </div>
+
+      <div className="modal-footer">
+        <button type="button" className="secondary-button" disabled={installingUpdate} onClick={() => updateModal.current?.close()}>稍后</button>
+        {update.status === 'ready' && <button type="button" className="primary-button update-install-cta" disabled={installingUpdate} onClick={() => { void installReadyUpdate(); }}>
+          {installingUpdate ? <LoaderCircle size={15} className="spin" /> : <ArrowUpCircle size={15} />}
+          <span>立即安装更新</span>
+        </button>}
+        {update.status === 'installing' && <button type="button" className="primary-button" disabled>
+          <LoaderCircle size={15} className="spin" />
+          <span>安装程序运行中…</span>
+        </button>}
       </div>
     </Modal>}
   </div>;

@@ -2,7 +2,8 @@
 // Uses isolated profile and loopback HTTP SSE mock (never counts as live 4-provider API pass).
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -15,7 +16,40 @@ const fixtureFile = path.join(output, 'fixture.json');
 const SECRETS = {
   deepseek: 'sk-m11-cef-deepseek-fixture-20261127',
   glm: 'sk-m11-cef-glm-fixture-20261127',
+  glmText: 'sk-m11-cef-glmtext-fixture-20261127',
 };
+
+// Valid 48x32 solid blue BMP base64 (decoded cleanly by WIC in ai.stageImage without external libs).
+function makeTestBmpBase64(width = 48, height = 32, r = 30, g = 140, b = 240) {
+  const rowStride = width * 4;
+  const pixelBytes = rowStride * height;
+  const buf = Buffer.alloc(54 + pixelBytes);
+  buf.write('BM', 0, 'ascii');
+  buf.writeUInt32LE(buf.length, 2);
+  buf.writeUInt32LE(54, 10);
+  buf.writeUInt32LE(40, 14);
+  buf.writeInt32LE(width, 18);
+  buf.writeInt32LE(-height, 22);
+  buf.writeUInt16LE(1, 26);
+  buf.writeUInt16LE(32, 28);
+  for (let i = 0; i < width * height; i++) {
+    const off = 54 + i * 4;
+    buf[off] = b; buf[off + 1] = g; buf[off + 2] = r; buf[off + 3] = 255;
+  }
+  return buf.toString('base64');
+}
+
+function extractLastUserText(input) {
+  if (!Array.isArray(input)) return String(input ?? '');
+  const content = input.at(-1)?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(c => c?.text ?? '').join('\n');
+  return '';
+}
+
+function countDataImages(raw) {
+  return (raw.match(/data:image\/jpeg;base64,/g) ?? []).length;
+}
 
 if (phase === 'prepare') {
   await mkdir(profile, { recursive: true });
@@ -161,8 +195,16 @@ if (phase === 'chat') {
     res.setHeader('Cache-Control', 'no-cache');
 
     if (req.url === '/deepseek/v1/responses') {
-      const lastInput = Array.isArray(parsed?.input) ? String(parsed.input.at(-1)?.content ?? '') : String(parsed?.input ?? '');
+      const lastInput = extractLastUserText(parsed?.input);
       const instrStr = String(parsed?.instructions ?? '');
+      const imgCount = countDataImages(bodyText);
+      if (lastInput.includes('SCREENSHOT_Q_TEST')) {
+        res.write(`data: ${JSON.stringify({ type: 'response.output_text.annotation.added', annotation: { type: 'url_citation', url: 'https://example.com/screenshot-guide', title: '识图攻略核验来源' } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: `已收到并分析你的 ${imgCount} 张游戏截图，建议优先强化主武器。` })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'response.completed' })}\n\n`);
+        res.end();
+        return;
+      }
       if (lastInput.includes('HOLD_AFTER_CITE')) {
         res.write(`data: ${JSON.stringify({ type: 'response.output_text.annotation.added', annotation: { type: 'url_citation', url: 'https://example.com/held-guide', title: '中断保留攻略' } })}\n\n`);
         res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: '这是在退出或删除前已经通过来源校验的半截攻略。' })}\n\n`);
@@ -201,6 +243,19 @@ if (phase === 'chat') {
 
     if (req.url === '/glm/chat/completions') {
       glmRetryCount++;
+      const imgCount = countDataImages(bodyText);
+      if (parsed?.model === 'glm-4-air') {
+        if (imgCount > 0) {
+          res.statusCode = 400;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ error: { code: 'invalid_request_error', message: 'Model glm-4-air does not support image_url input' } }));
+          return;
+        }
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '纯文本模型已基于历史文字回答你的追问。' } }], web_search: [{ title: '纯文字追问来源', link: 'https://example.com/text-only-followup' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'GLM 重试成功：已找到真实攻略来源！' } }], web_search: [{ title: '黄金树种子全收集', link: 'https://example.com/golden-seed' }] })}\n\n`);
       res.write('data: [DONE]\n\n');
       res.end();
@@ -229,10 +284,10 @@ try {
 
   const db = new DatabaseSync(path.join(profile, 'library.sqlite3'), { readOnly: true });
   try {
-    check('v4 profile upgrades cleanly to schema version 5', db.prepare('PRAGMA user_version').get().user_version === 5);
+    check('v4 profile upgrades cleanly to schema version 6', db.prepare('PRAGMA user_version').get().user_version === 6);
 
     if (phase === 'chat') {
-      // Save DeepSeek & GLM model configs via Main Window.
+      // Save DeepSeek, GLM-4 Plus & text-only GLM-4 Air model configs via Main Window.
       const dsSave = await main.call('models.save', {
         name: 'DeepSeek Flash SSE', provider: 'deepseek', model: 'deepseek-flash',
         baseUrl: `${mockBaseUrl}/deepseek`, contextWindow: 128000, outputReserve: 8192,
@@ -243,16 +298,25 @@ try {
         baseUrl: `${mockBaseUrl}/glm`, contextWindow: 128000, outputReserve: 4096,
         secret: SECRETS.glm,
       });
-      check('model configs saved in Main Window', dsSave.ok && glmSave.ok);
+      const glmTextSave = await main.call('models.save', {
+        name: 'GLM-4 Air 纯文本', provider: 'glm', model: 'glm-4-air',
+        baseUrl: `${mockBaseUrl}/glm`, contextWindow: 128000, outputReserve: 4096,
+        secret: SECRETS.glmText,
+      });
+      check('model configs saved in Main Window', dsSave.ok && glmSave.ok && glmTextSave.ok);
       fixture.dsId = dsSave.data.saved.id;
       fixture.glmId = glmSave.data.saved.id;
+      fixture.glmTextId = glmTextSave.data.saved.id;
 
-      // Privilege isolation checks: Main Window cannot call ai.send / ai.create / ai.openSource.
+      // Privilege isolation checks: Main Window cannot call ai.send / ai.create / ai.openSource / ai.captureScreen / ai.stageImage.
       const mainSend = await main.call('ai.send', { gameId: fixture.first, question: '禁止从主界面提问' });
       const mainCreate = await main.call('ai.create', { gameId: fixture.first });
       const mainOpen = await main.call('ai.openSource', { gameId: fixture.first, url: 'https://example.com/malenia-guide' });
-      check('Main Window is blocked from ai.send / ai.create / ai.openSource with 403',
-        !mainSend.ok && mainSend.code === 403 && !mainCreate.ok && mainCreate.code === 403 && !mainOpen.ok && mainOpen.code === 403);
+      const mainCapture = await main.call('ai.captureScreen', { gameId: fixture.first });
+      const mainStage = await main.call('ai.stageImage', { gameId: fixture.first, dataBase64: makeTestBmpBase64() });
+      check('Main Window is blocked from ai.send / ai.create / ai.openSource / ai.captureScreen / ai.stageImage with 403',
+        !mainSend.ok && mainSend.code === 403 && !mainCreate.ok && mainCreate.code === 403 && !mainOpen.ok && mainOpen.code === 403 &&
+        !mainCapture.ok && mainCapture.code === 403 && !mainStage.ok && mainStage.code === 403);
 
       // Reveal Companion for first game & verify Companion cannot modify models.
       await reveal(firstPid, fixture.first);
@@ -265,7 +329,7 @@ try {
       // Switch Companion to AI tab.
       await companion.click('.companion-nav button:nth-child(3)');
       await companion.wait(`!!document.querySelector('.companion-ai:not([hidden]) .ai-composer-input')`);
-      check('Companion AI tab renders composer and model selector', await companion.evaluate(`document.querySelectorAll('.ai-model-select option').length === 2`));
+      check('Companion AI tab renders composer, capture button, and model selector', await companion.evaluate(`document.querySelectorAll('.ai-model-select option').length === 3 && !!document.querySelector('.ai-capture-btn')`));
 
       // Send Question 1 via real UI composer.
       await companion.fill('.ai-composer-input', '怎么打玛莲妮亚二阶段水鸟乱舞？');
@@ -330,6 +394,40 @@ try {
       check('clicking zoom percentage button resets zoom back to default 90%',
         db.prepare(`SELECT value FROM preferences WHERE key='guideWebZoomPercent'`).get()?.value === '90');
 
+      // Verify Xiaoheihe search source in Companion Search dropdown + real CEF tab + SQLite guide-session!
+      check('Companion Search dropdown exposes Xiaoheihe on a single line with zero overflow', await companion.evaluate(`(() => {
+        const s = document.querySelector('.companion-search select');
+        const opt = [...s.options].find(o => o.value === 'xiaoheihe');
+        if (!opt || opt.textContent !== '小黑盒') return false;
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, 'xiaoheihe');
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+        const r = s.getBoundingClientRect();
+        return s.value === 'xiaoheihe' && r.height <= 32 && s.scrollHeight <= s.clientHeight + 1 &&
+          document.documentElement.scrollWidth <= window.innerWidth;
+      })()`));
+      const badSource = await companion.call('browser.open', { entryId: fixture.first, source: 'nga', query: 'test' });
+      check('browser.open strictly rejects unsupported forum source IDs', !badSource.ok && badSource.code === 400);
+      await companion.evaluate(`(() => {
+        const input = document.querySelector('.companion-search input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '黑盒攻略');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('.companion-search').requestSubmit();
+      })()`);
+      let xhhUrl = '';
+      await until(async () => {
+        const list = await (await fetch(`http://127.0.0.1:${portText}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
+        const found = list.find(p => p.type === 'page' && p.url.startsWith('https://www.xiaoheihe.cn/app/search/list'));
+        if (found) { xhhUrl = found.url; return true; }
+        return false;
+      }, 'Xiaoheihe search tab opened in CEF');
+      const statusAfterXhh = await companion.call('browser.status', { entryId: fixture.first });
+      const guideAfterXhh = db.prepare(`SELECT value FROM entry_data WHERE game_id=? AND key='browser.guide-session'`).get(fixture.first);
+      check('Xiaoheihe search opens official search URL with game name and keyword in a new tab and persists guide-session',
+        new URL(xhhUrl).searchParams.get('q') === '老头环·别名 黑盒攻略' &&
+        statusAfterXhh.ok && statusAfterXhh.data.tabs.length === 2 &&
+        Boolean(guideAfterXhh?.value?.includes('https://www.xiaoheihe.cn/app/search/list?q=')));
+      await companion.screenshot('companion-search-xiaoheihe.png');
+
       // Unverified URL rejected by ai.openSource!
       const badOpen = await companion.call('ai.openSource', { gameId: fixture.first, url: 'https://evil.invalid/phish' });
       check('ai.openSource strictly rejects unverified URLs', !badOpen.ok);
@@ -393,6 +491,110 @@ try {
       check('in-place retry succeeds with GLM while preserving historical Turn 1 DeepSeek attribution',
         attrs[0].includes('deepseek-flash') && attrs[3].includes('glm-4-plus'));
 
+      // Create Screenshot Conversation (Conv 4) via UI capture + crop + multimodal send + text-only fallback + vision_unsupported!
+      await companion.click('.ai-subbar-new');
+      await companion.wait(`document.querySelectorAll('.companion-ai .ai-turn').length === 0`);
+      await companion.evaluate(`(() => {
+        const sel = document.querySelector('.ai-model-select');
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(sel, ${JSON.stringify(fixture.dsId)});
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await pause(120);
+
+      // 1) Click 截取游戏画面 -> Preview & Crop modal opens -> click 直接使用全图 -> 1/5 in draft tray!
+      await companion.click('.ai-capture-btn');
+      await companion.wait(`!!document.querySelector('.ai-crop-modal img') && document.querySelector('.ai-crop-modal img').complete && document.querySelector('.ai-crop-modal img').naturalWidth > 0`);
+      await companion.screenshot('companion-ai-crop-modal.png');
+      await companion.click('.ai-crop-full-btn');
+      await companion.wait(`document.querySelectorAll('.ai-draft-item').length === 1 && document.querySelector('.ai-draft-count')?.textContent === '1/5'`);
+      check('clicking 截取游戏画面 captures target game window, previews in crop modal, and adds draft thumbnail on 1-click', true);
+
+      // 2) Test ai.stageImage + ai.cropDraft + 6-image rejection over bridge!
+      const staged = await companion.call('ai.stageImage', { gameId: fixture.first, dataBase64: makeTestBmpBase64(80, 60) });
+      check('ai.stageImage decodes clipboard image into in-memory draft JPEG', staged.ok && staged.data.width === 80 && staged.data.height === 60);
+      const cropped = await companion.call('ai.cropDraft', { gameId: fixture.first, draftId: staged.data.draftId, x: 10, y: 10, width: 40, height: 30 });
+      check('ai.cropDraft produces bounded cropped JPEG with expected dimensions', cropped.ok && cropped.data.width === 40 && cropped.data.height === 30);
+      await companion.call('ai.discardDraft', { gameId: fixture.first, draftId: staged.data.draftId });
+      const tooMany = await companion.call('ai.send', {
+        gameId: fixture.first,
+        question: '超过5张拒绝测试',
+        draftIds: [cropped.data.draftId, cropped.data.draftId, cropped.data.draftId, cropped.data.draftId, cropped.data.draftId, cropped.data.draftId],
+      });
+      check('ai.send strictly rejects more than 5 draftIds with 400', !tooMany.ok && tooMany.code === 400);
+      await companion.call('ai.discardDraft', { gameId: fixture.first, draftId: cropped.data.draftId });
+
+      // 3) Send screenshot question via UI composer!
+      await companion.fill('.ai-composer-input', 'SCREENSHOT_Q_TEST 帮我看看截图里该怎么打？');
+      await companion.click('.ai-send-btn');
+      await companion.wait(`document.querySelectorAll('.companion-ai .ai-turn.status-completed').length === 1`);
+      await companion.wait(`document.querySelector('.companion-ai .ai-turn-thumb img')?.complete && document.querySelector('.companion-ai .ai-turn-thumb img')?.naturalWidth > 0`);
+      const attachDir = path.join(profile, 'ai-attachments', fixture.first);
+      const savedJpgs1 = existsSync(attachDir) ? (await readdir(attachDir)).filter(f => f.endsWith('.jpg')) : [];
+      const convShotId = (await companion.call('ai.conversations', { gameId: fixture.first })).data[0].id;
+      fixture.convShotId = convShotId;
+      check('screenshot question persists JPEG file under ai-attachments/<game_id>/, sends input_image, and renders thumbnail',
+        savedJpgs1.length === 1 &&
+        await companion.evaluate(`document.querySelector('.companion-ai .ai-turn.status-completed')?.textContent.includes('已收到并分析你的 1 张游戏截图')`));
+
+      // 4) Switch to text-only model (glm-4-air) -> text-only follow-up skips historical image cleanly with light notice!
+      await companion.evaluate(`(() => {
+        const sel = document.querySelector('.ai-model-select');
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(sel, ${JSON.stringify(fixture.glmTextId)});
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await pause(120);
+      await companion.fill('.ai-composer-input', '继续追问刚才的配装细节');
+      await companion.click('.ai-send-btn');
+      await companion.wait(`document.querySelectorAll('.companion-ai .ai-turn.status-completed').length === 2`);
+      check('text-only follow-up on text-only model skips historical images and displays light notice badge',
+        await companion.evaluate(`!!document.querySelector('.companion-ai .ai-turn-badge.history-images-skipped') && document.querySelector('.companion-ai')?.textContent.includes('仅读取历史文字，不回看旧截图')`));
+
+      // 5) Attach a NEW screenshot on text-only model -> hard fails (vision_unsupported) AND restores text + screenshot draft into composer!
+      await companion.click('.ai-capture-btn');
+      await companion.wait(`!!document.querySelector('.ai-crop-modal .ai-crop-full-btn')`);
+      await companion.click('.ai-crop-full-btn');
+      await companion.wait(`document.querySelectorAll('.ai-draft-item').length === 1`);
+      await companion.fill('.ai-composer-input', 'SCREENSHOT_Q_TEST 纯文本模型拒绝新截图测试');
+      await companion.click('.ai-send-btn');
+      await companion.wait(`document.querySelectorAll('.companion-ai .ai-turn.status-failed').length === 1`);
+      await companion.wait(`document.querySelectorAll('.ai-draft-item').length === 1 && document.querySelector('.ai-composer-input')?.value.includes('纯文本模型拒绝新截图测试')`);
+      check('new screenshot on text-only model hard-fails with vision_unsupported and preserves text + screenshot draft in composer',
+        await companion.evaluate(`document.querySelector('.companion-ai .ai-turn.status-failed')?.textContent.includes('不支持识别图片')`));
+      await companion.screenshot('companion-ai-screenshots.png');
+
+      // Switch back to DeepSeek and retry Turn 3 in-place -> reuses persisted JPEG without re-capturing!
+      await companion.evaluate(`(() => {
+        const sel = document.querySelector('.ai-model-select');
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(sel, ${JSON.stringify(fixture.dsId)});
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await pause(120);
+      await companion.click('.companion-ai .ai-turn.status-failed .ai-turn-error-actions .secondary-button');
+      await companion.wait(`document.querySelectorAll('.companion-ai .ai-turn.status-completed').length === 3`);
+      check('in-place retry after switching to vision model succeeds reusing persisted screenshot',
+        await companion.evaluate(`document.querySelectorAll('.companion-ai .ai-turn.status-completed')[2]?.textContent.includes('已收到并分析你的 2 张游戏截图')`));
+
+      // 6) Stage an extra unsent draft to verify unsent drafts do NOT survive restart!
+      const unsentDraft = await companion.call('ai.stageImage', { gameId: fixture.first, dataBase64: makeTestBmpBase64(32, 32) });
+      fixture.unsentDraftUrl = unsentDraft.data.url;
+
+      // 7) Temporary screenshot conversation deleted -> cleans up ONLY its own JPEG file!
+      const tempShotConv = await companion.call('ai.create', { gameId: fixture.first, title: '临时截图清理组', modelConfigId: fixture.dsId });
+      const tempDraft = await companion.call('ai.stageImage', { gameId: fixture.first, dataBase64: makeTestBmpBase64(40, 40) });
+      await companion.call('ai.send', { gameId: fixture.first, conversationId: tempShotConv.data.id, question: 'SCREENSHOT_Q_TEST 临时删除', draftIds: [tempDraft.data.draftId], modelConfigId: fixture.dsId });
+      await until(async () => {
+        const t = (await companion.call('ai.turns', { gameId: fixture.first, conversationId: tempShotConv.data.id })).data;
+        return t.length === 1 && t[0].status === 'completed';
+      }, 'temp screenshot conv completed');
+      const beforeDelCount = (await readdir(attachDir)).filter(f => f.endsWith('.jpg')).length;
+      await companion.call('ai.deleteConversation', { gameId: fixture.first, conversationId: tempShotConv.data.id });
+      const afterDelCount = (await readdir(attachDir)).filter(f => f.endsWith('.jpg')).length;
+      check('deleting a screenshot conversation deletes its JPEG attachment files while preserving other conversations',
+        beforeDelCount === 3 && afterDelCount === 2);
+
       // Create Conversation 2 (will stay mid-stream during app.quit to verify interrupted partial save!)
       const conv2 = await companion.call('ai.create', { gameId: fixture.first, title: '装备配装讨论', modelConfigId: fixture.dsId });
       check('second conversation created via bridge', conv2.ok && conv2.data.title === '装备配装讨论');
@@ -417,12 +619,19 @@ try {
       await main.click('.game-title');
       await main.wait(`!!document.querySelector('.theater-right-tabs')`);
       await main.click('.theater-right-tabs button:nth-child(2)');
-      await main.wait(`document.querySelectorAll('.theater-ai-conv-tab').length === 3`);
-      check('Main Window TheaterView AI 历史 shows all 3 conversations read-only with live generating state',
+      await main.wait(`document.querySelectorAll('.theater-ai-conv-tab').length === 4`);
+      check('Main Window TheaterView AI 历史 shows all 4 conversations read-only with live generating state',
         await main.evaluate(`!document.querySelector('.theater-ai-history textarea') && document.querySelectorAll('.theater-ai-conv-tab .spin').length === 2`));
 
+      // Verify screenshot conversation renders thumbnails & skipped-history badge in Main Window read-only AI History!
+      await main.click(`.theater-ai-conv-tab[data-conversation-id="${convShotId}"]`);
+      await main.wait(`document.querySelectorAll('.theater-ai-history .ai-turn-thumb img').length === 2 && [...document.querySelectorAll('.theater-ai-history .ai-turn-thumb img')].every(img => img.complete && img.naturalWidth > 0)`);
+      check('Main Window AI 历史 renders persisted screenshot thumbnails and skipped-history-images notice read-only',
+        await main.evaluate(`!!document.querySelector('.theater-ai-history .ai-turn-badge.history-images-skipped')`));
+      await main.screenshot('theater-ai-screenshots.png');
+
       // Click Conversation 1 tab in Main Window, verify 未联网 badge + copy source link, capture screenshot!
-      await main.click(`.theater-ai-conv-tab[data-conversation-id="${(await main.call('ai.conversations', { gameId: fixture.first })).data.find(c => c.id !== conv2.data.id && c.id !== conv3.data.id).id}"]`);
+      await main.click(`.theater-ai-conv-tab[data-conversation-id="${(await main.call('ai.conversations', { gameId: fixture.first })).data.find(c => c.id !== conv2.data.id && c.id !== conv3.data.id && c.id !== convShotId).id}"]`);
       await main.wait(`document.querySelectorAll('.theater-ai-history .ai-source-chip').length >= 1`);
       check('Main Window AI 历史 mirrors 未联网 badge for non-web-search turns without interactive reask button',
         await main.evaluate(`document.querySelectorAll('.theater-ai-history .ai-turn-badge.local-only').length === 1 && !document.querySelector('.theater-ai-history .ai-reask-web-btn')`));
@@ -436,33 +645,45 @@ try {
       await main.click('.theater-ai-delete');
       await main.wait(`document.querySelector('.theater-ai-delete-confirm')?.textContent.includes('正在伴侣窗口生成回答')`);
       await main.click('.theater-ai-delete-confirm .danger-button');
-      await main.wait(`document.querySelectorAll('.theater-ai-conv-tab').length === 2`);
+      await main.wait(`document.querySelectorAll('.theater-ai-conv-tab').length === 3`);
       const compConvs = (await companion.call('ai.conversations', { gameId: fixture.first })).data;
       check('deleting active conversation in Main Window cancels stream and syncs to Companion',
-        compConvs.length === 2 && !compConvs.some(c => c.id === conv3.data.id));
+        compConvs.length === 3 && !compConvs.some(c => c.id === conv3.data.id));
 
       await writeFile(fixtureFile, JSON.stringify(fixture));
     } else {
       // Phase 2: after full restart!
       const convs = (await main.call('ai.conversations', { gameId: fixture.first })).data;
-      check('conversations persist after full app restart (2 remaining)', convs.length === 2);
+      check('conversations persist after full app restart (3 remaining)', convs.length === 3);
 
       const conv2Turns = (await main.call('ai.turns', { gameId: fixture.first, conversationId: fixture.conv2Id })).data;
       check('active stream at app.quit saved verified partial answer as interrupted and did NOT auto-resume',
         conv2Turns.length === 1 && conv2Turns[0].status === 'interrupted' && conv2Turns[0].stage === '' &&
         conv2Turns[0].answer.includes('半截攻略') && conv2Turns[0].sources.length === 1);
 
-      const conv1 = convs.find(c => c.id !== fixture.conv2Id);
+      const convShotTurns = (await main.call('ai.turns', { gameId: fixture.first, conversationId: fixture.convShotId })).data;
+      check('persisted screenshot turns and skippedHistoryImages metadata survive full restart',
+        convShotTurns.length === 3 && convShotTurns[0].attachments.length === 1 &&
+        convShotTurns[1].skippedHistoryImages === true && convShotTurns[2].attachments.length === 1);
+
+      // Verify unsent draft does NOT persist across app restart!
+      const unsentOk = await main.evaluate(`new Promise(resolve => { const img = new Image(); img.onload = () => resolve(true); img.onerror = () => resolve(false); img.src = ${JSON.stringify(fixture.unsentDraftUrl)}; })`);
+      check('unsent draft screenshots do NOT persist across app restart', !unsentOk);
+
+      const conv1 = convs.find(c => c.id !== fixture.conv2Id && c.id !== fixture.convShotId);
       const conv1Turns = (await main.call('ai.turns', { gameId: fixture.first, conversationId: conv1.id })).data;
       check('Conversation 1 turns, reasoning, sources, non-search badge state, and per-turn model attribution survive restart',
         conv1Turns.length === 4 && conv1Turns[0].provider === 'deepseek' && conv1Turns[2].sources.length === 0 && conv1Turns[3].provider === 'glm' &&
         conv1Turns[0].reasoning.includes('名刀月隐') && conv1Turns[0].sources.length === 1);
 
-      // Remove game entry -> verify cascade delete of ai_conversations and ai_turns!
+      // Remove game entry -> verify cascade delete of ai_conversations, ai_turns, AND ai-attachments/<game_id>/ directory!
+      const attachDir = path.join(profile, 'ai-attachments', fixture.first);
+      check('ai-attachments directory exists before library.remove', existsSync(attachDir));
       check('removing game entry succeeds', (await main.call('library.remove', { id: fixture.first })).ok);
-      check('removing game entry cascades to ai_conversations and ai_turns',
+      check('removing game entry cascades to ai_conversations, ai_turns, and recursively deletes ai-attachments/<game_id>/',
         db.prepare('SELECT count(*) AS n FROM ai_conversations WHERE game_id=?').get(fixture.first).n === 0 &&
-        db.prepare('SELECT count(*) AS n FROM ai_turns WHERE game_id=?').get(fixture.first).n === 0);
+        db.prepare('SELECT count(*) AS n FROM ai_turns WHERE game_id=?').get(fixture.first).n === 0 &&
+        !existsSync(attachDir));
     }
 
     check('database has zero foreign key violations', db.prepare('PRAGMA foreign_key_check').all().length === 0);

@@ -8,6 +8,32 @@
 namespace gamemate::overlay {
 using Microsoft::WRL::ComPtr;
 namespace {
+bool ResolveCaptureFormat(DXGI_FORMAT format, CapturePixelFormat& out, DXGI_FORMAT& resolve_format) {
+  resolve_format = format;
+  switch (format) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      out = CapturePixelFormat::Bgra8; return true;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+      out = CapturePixelFormat::Bgra8; resolve_format = DXGI_FORMAT_B8G8R8A8_UNORM; return true;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      out = CapturePixelFormat::Rgba8; return true;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+      out = CapturePixelFormat::Rgba8; resolve_format = DXGI_FORMAT_R8G8B8A8_UNORM; return true;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+      out = CapturePixelFormat::Rgb10A2; return true;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+      out = CapturePixelFormat::Rgb10A2; resolve_format = DXGI_FORMAT_R10G10B10A2_UNORM; return true;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      out = CapturePixelFormat::Rgba16F; return true;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+      out = CapturePixelFormat::Rgba16F; resolve_format = DXGI_FORMAT_R16G16B16A16_FLOAT; return true;
+    default:
+      return false;
+  }
+}
+
 constexpr char kShader[] = R"(
 struct Vertex { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 Vertex VSMain(uint id : SV_VertexID) {
@@ -92,6 +118,69 @@ HRESULT Renderer::UpdateCandidates(Shared& shared, const RECT& client, UINT dpi)
   if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(candidate_texture_.Get(), nullptr, &candidate_view_);
   return hr;
 }
+void Renderer::CaptureBackBuffer(ID3D11Resource* buffer, Shared& shared, LONG request_id) {
+  HRESULT hr = E_FAIL;
+  int out_w = 0, out_h = 0;
+  ComPtr<ID3D11Texture2D> source;
+  if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&source)))) {
+    D3D11_TEXTURE2D_DESC src_desc{};
+    source->GetDesc(&src_desc);
+    CapturePixelFormat capture_fmt = CapturePixelFormat::Bgra8;
+    DXGI_FORMAT resolve_fmt = src_desc.Format;
+    if (src_desc.Width > 0 && src_desc.Height > 0 && ResolveCaptureFormat(src_desc.Format, capture_fmt, resolve_fmt)) {
+      ComPtr<ID3D11Texture2D> copy_source = source;
+      if (src_desc.SampleDesc.Count > 1) {
+        D3D11_TEXTURE2D_DESC resolved_desc = src_desc;
+        resolved_desc.SampleDesc.Count = 1;
+        resolved_desc.SampleDesc.Quality = 0;
+        resolved_desc.Usage = D3D11_USAGE_DEFAULT;
+        resolved_desc.BindFlags = 0;
+        resolved_desc.CPUAccessFlags = 0;
+        resolved_desc.MiscFlags = 0;
+        resolved_desc.Format = resolve_fmt;
+        ComPtr<ID3D11Texture2D> resolved;
+        hr = device_->CreateTexture2D(&resolved_desc, nullptr, &resolved);
+        if (SUCCEEDED(hr)) {
+          context_->ResolveSubresource(resolved.Get(), 0, source.Get(), 0, resolve_fmt);
+          copy_source = resolved;
+        }
+      } else {
+        hr = S_OK;
+      }
+      if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC staging_desc{};
+        staging_desc.Width = src_desc.Width;
+        staging_desc.Height = src_desc.Height;
+        staging_desc.MipLevels = 1;
+        staging_desc.ArraySize = 1;
+        staging_desc.Format = src_desc.SampleDesc.Count > 1 ? resolve_fmt : src_desc.Format;
+        staging_desc.SampleDesc.Count = 1;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        hr = device_->CreateTexture2D(&staging_desc, nullptr, &staging);
+        if (SUCCEEDED(hr)) {
+          context_->CopyResource(staging.Get(), copy_source.Get());
+          D3D11_MAPPED_SUBRESOURCE mapped{};
+          hr = context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+          if (SUCCEEDED(hr)) {
+            const bool wrote = WriteCaptureFrame(shared.capture_mapping, mapped.pData,
+                static_cast<int>(src_desc.Width), static_cast<int>(src_desc.Height),
+                mapped.RowPitch, capture_fmt, out_w, out_h);
+            context_->Unmap(staging.Get(), 0);
+            hr = wrote ? S_OK : E_HANDLE;
+          }
+        }
+      }
+    } else {
+      hr = DXGI_ERROR_UNSUPPORTED;
+    }
+  }
+  InterlockedExchange(&shared.capture_width, SUCCEEDED(hr) ? out_w : 0);
+  InterlockedExchange(&shared.capture_height, SUCCEEDED(hr) ? out_h : 0);
+  InterlockedExchange(&shared.capture_error, SUCCEEDED(hr) ? 0 : static_cast<LONG>(hr));
+  InterlockedExchange(&shared.capture_done, request_id);
+}
 HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   if (!Read(shared.visible)) return S_FALSE;
   HRESULT hr = S_OK;
@@ -120,26 +209,37 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   if (FAILED(hr)) return hr;
   ComPtr<ID3D11RenderTargetView> target;
   if (FAILED(hr = device_->CreateRenderTargetView(buffer.Get(), nullptr, &target))) return hr;
-  DXGI_SWAP_CHAIN_DESC description{}; RECT client{};
-  if (FAILED(hr = chain->GetDesc(&description))) return hr;
-  if (!GetClientRect(reinterpret_cast<HWND>(shared.target_window), &client) || client.right <= 0 || client.bottom <= 0) return S_FALSE;
+  const HWND root_window = reinterpret_cast<HWND>(shared.target_window);
+  SwapChainTarget target_info{};
+  if (!ResolveSwapChainTarget(chain, root_window, target_info)) return S_FALSE;
+  RECT client{};
+  if (!GetClientRect(target_info.window, &client) || client.right <= 0 || client.bottom <= 0) return S_FALSE;
+  POINT origin{0, 0};
+  if (target_info.window != root_window) MapWindowPoints(root_window, target_info.window, &origin, 1);
+  const LONG overlay_left = shared.left + origin.x;
+  const LONG overlay_top = shared.top + origin.y;
   // Geometry and input use target client pixels; DXGI may stretch a buffer of
   // a different size. Apply that same mapping to content, clipping and cursor.
-  const float scale_x = static_cast<float>(description.BufferDesc.Width) / client.right;
-  const float scale_y = static_cast<float>(description.BufferDesc.Height) / client.bottom;
-  const UINT dpi = GetDpiForWindow(reinterpret_cast<HWND>(shared.target_window));
+  const float scale_x = static_cast<float>(target_info.width) / client.right;
+  const float scale_y = static_cast<float>(target_info.height) / client.bottom;
+  const UINT dpi = GetDpiForWindow(root_window);
   const bool candidate_overlay = Read(shared.ime_active) && !Read(shared.collapsed) && Read(shared.interactive);
   if (candidate_overlay && FAILED(hr = UpdateCandidates(shared, client, dpi))) return hr;
   ComPtr<ID3DDeviceContextState> previous;
   context_->SwapDeviceContextState(state_.Get(), &previous);
   ID3D11Resource* wrapped[]{buffer.Get()};
   if (on12_) on12_->AcquireWrappedResources(wrapped, 1);
-  D3D11_VIEWPORT viewport{shared.left * scale_x, shared.top * scale_y, width_ * scale_x, height_ * scale_y, 0, 1};
+  // Capture clean game pixels BEFORE compositing the companion UI onto the backbuffer.
+  const LONG capture_req = Read(shared.capture_request);
+  if (capture_req != 0 && capture_req != Read(shared.capture_done)) {
+    CaptureBackBuffer(buffer.Get(), shared, capture_req);
+  }
+  D3D11_VIEWPORT viewport{overlay_left * scale_x, overlay_top * scale_y, width_ * scale_x, height_ * scale_y, 0, 1};
   context_->RSSetViewports(1, &viewport); context_->RSSetState(raster_.Get());
   const LONG entry_size = Read(shared.entry_size);
-  const D3D11_RECT clip{static_cast<LONG>(std::floor(shared.left * scale_x)), static_cast<LONG>(std::floor(shared.top * scale_y)),
-      static_cast<LONG>(std::ceil((shared.left + (Read(shared.collapsed) ? std::min<LONG>(width_, entry_size) : width_)) * scale_x)),
-      static_cast<LONG>(std::ceil((shared.top + (Read(shared.collapsed) ? std::min<LONG>(height_, entry_size) : height_)) * scale_y))};
+  const D3D11_RECT clip{static_cast<LONG>(std::floor(overlay_left * scale_x)), static_cast<LONG>(std::floor(overlay_top * scale_y)),
+      static_cast<LONG>(std::ceil((overlay_left + (Read(shared.collapsed) ? std::min<LONG>(width_, entry_size) : width_)) * scale_x)),
+      static_cast<LONG>(std::ceil((overlay_top + (Read(shared.collapsed) ? std::min<LONG>(height_, entry_size) : height_)) * scale_y))};
   context_->RSSetScissorRects(1, &clip);
   auto* rtv = target.Get(); context_->OMSetRenderTargets(1, &rtv, nullptr); context_->OMSetBlendState(blend_.Get(), nullptr, ~0u);
   context_->OMSetDepthStencilState(nullptr, 0);
@@ -153,17 +253,16 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   context_->Draw(3, 0);
   if (candidate_overlay && candidates_.count && candidate_view_) {
     const auto bounds = CandidateBounds(shared, candidates_, dpi, client);
-    const D3D11_VIEWPORT candidate_viewport{bounds.left * scale_x, bounds.top * scale_y, candidate_width_ * scale_x, candidate_height_ * scale_y, 0, 1};
-    const D3D11_RECT candidate_clip{0, 0, static_cast<LONG>(description.BufferDesc.Width), static_cast<LONG>(description.BufferDesc.Height)};
+    const D3D11_VIEWPORT candidate_viewport{(bounds.left + origin.x) * scale_x, (bounds.top + origin.y) * scale_y, candidate_width_ * scale_x, candidate_height_ * scale_y, 0, 1};
+    const D3D11_RECT candidate_clip{0, 0, static_cast<LONG>(target_info.width), static_cast<LONG>(target_info.height)};
     context_->RSSetViewports(1, &candidate_viewport); context_->RSSetScissorRects(1, &candidate_clip);
     auto* candidate_view = candidate_view_.Get(); context_->PSSetShaderResources(0, 1, &candidate_view);
     const float solid[]{1, 0, 0, 0}; context_->UpdateSubresource(opacity_.Get(), 0, nullptr, solid, 0, 0);
     context_->Draw(3, 0);
   }
-  const HWND window = reinterpret_cast<HWND>(shared.target_window);
   CURSORINFO cursor{sizeof(cursor)};
-  if (!Read(shared.collapsed) && Read(shared.interactive) && GetForegroundWindow() == window && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) {
-    POINT point{}; GetCursorPos(&point); ScreenToClient(window, &point);
+  if (!Read(shared.collapsed) && Read(shared.interactive) && GetForegroundWindow() == root_window && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) {
+    POINT point{}; GetCursorPos(&point); ScreenToClient(target_info.window, &point);
     const D3D11_VIEWPORT pointer{point.x * scale_x, point.y * scale_y, 18 * scale_x, 24 * scale_y, 0, 1};
     const D3D11_RECT pointer_clip{static_cast<LONG>(std::floor(point.x * scale_x)), static_cast<LONG>(std::floor(point.y * scale_y)),
         static_cast<LONG>(std::ceil((point.x + 18) * scale_x)), static_cast<LONG>(std::ceil((point.y + 24) * scale_y))}; context_->RSSetScissorRects(1, &pointer_clip);

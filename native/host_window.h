@@ -54,6 +54,7 @@ class HostWindow {
   void ModelsChanged();
   void AiChanged(const std::string& game_id, const std::string& conversation_id = "");
   void BrowserZoomChanged(int percent);
+  void UpdateChanged();
   void ShowLoadFailure(int code);
   void UiLoading();
   void UiReady();
@@ -96,6 +97,7 @@ class HostWindow {
   HICON small_icon_ = nullptr;
   HRGN draggable_region_ = nullptr;
   UINT taskbar_created_ = 0;
+  UINT graceful_quit_ = 0;
   bool tray_available_ = false;
   bool exiting_ = false;
   bool close_dialog_open_ = false;

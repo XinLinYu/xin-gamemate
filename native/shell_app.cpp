@@ -22,12 +22,14 @@
 #include "game_library.h"
 #include "steam_metadata.h"
 #include "local_data.h"
+#include "ai_attachments.h"
 #include "ai_models.h"
 #include "ai_chat.h"
 #include "frameless_dialog.h"
 #include "overlay_session.h"
 #include "vulkan_integration.h"
 #include "web_client.h"
+#include "app_updater.h"
 
 namespace gamemate {
 namespace {
@@ -42,19 +44,84 @@ CefMessageRouterConfig RouterConfig() {
   return config;
 }
 
+class MemoryReadHandler final : public CefReadHandler {
+ public:
+  explicit MemoryReadHandler(std::vector<uint8_t> data) : data_(std::move(data)) {}
+  size_t Read(void* ptr, size_t size, size_t n) override {
+    if (!ptr || size == 0 || n == 0 || offset_ >= data_.size()) return 0;
+    const size_t avail_items = (data_.size() - offset_) / size;
+    const size_t count = std::min(n, avail_items);
+    if (count > 0) {
+      std::memcpy(ptr, data_.data() + offset_, count * size);
+      offset_ += count * size;
+    }
+    return count;
+  }
+  int Seek(int64_t offset, int whence) override {
+    int64_t next = 0;
+    if (whence == SEEK_SET) next = offset;
+    else if (whence == SEEK_CUR) next = static_cast<int64_t>(offset_) + offset;
+    else if (whence == SEEK_END) next = static_cast<int64_t>(data_.size()) + offset;
+    else return -1;
+    if (next < 0 || next > static_cast<int64_t>(data_.size())) return -1;
+    offset_ = static_cast<size_t>(next);
+    return 0;
+  }
+  int64_t Tell() override { return static_cast<int64_t>(offset_); }
+  int Eof() override { return offset_ >= data_.size() ? 1 : 0; }
+  bool MayBlock() override { return false; }
+
+ private:
+  std::vector<uint8_t> data_;
+  size_t offset_ = 0;
+  IMPLEMENT_REFCOUNTING(MemoryReadHandler);
+};
+
 class AssetFactory final : public CefSchemeHandlerFactory {
  public:
-  AssetFactory(std::filesystem::path root, std::filesystem::path covers) : root_(std::move(root)), covers_(std::move(covers)) {}
+  AssetFactory(std::filesystem::path root, std::filesystem::path covers,
+               std::filesystem::path attachments, std::shared_ptr<DraftAttachmentStore> drafts)
+      : root_(std::move(root)), covers_(std::move(covers)),
+        attachments_(std::move(attachments)), drafts_(std::move(drafts)) {}
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                        const CefString&, CefRefPtr<CefRequest> request) override {
     CEF_REQUIRE_IO_THREAD();
     const auto relative = AssetPath(request->GetURL().ToString());
     if (!relative || request->GetMethod() != "GET") return nullptr;
+    CefResponse::HeaderMap headers{
+      {"Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+      {"X-Content-Type-Options", "nosniff"},
+      {"Referrer-Policy", "no-referrer"},
+      {"Cache-Control", "no-store"},
+    };
+    if (relative->starts_with("assets/ai-drafts/")) {
+      if (!drafts_) return nullptr;
+      const auto suffix = relative->substr(17);
+      if (suffix.size() != 40 || !IsEntryId(suffix.substr(0, 36)) || !suffix.ends_with(".jpg")) return nullptr;
+      const auto draft = drafts_->Get(suffix.substr(0, 36));
+      if (!draft || draft->image.jpeg.empty()) return nullptr;
+      auto stream = CefStreamReader::CreateForHandler(new MemoryReadHandler(draft->image.jpeg));
+      return stream ? new CefStreamResourceHandler(200, "OK", "image/jpeg", headers, stream) : nullptr;
+    }
     std::error_code error;
     const bool cover = relative->starts_with("assets/covers/");
-    const auto suffix = cover ? relative->substr(14) : *relative;
-    if (cover && (suffix.size() != 40 || !IsEntryId(suffix.substr(0, 36)) || !(suffix.ends_with(".jpg") || suffix.ends_with(".png")))) return nullptr;
-    const auto base = std::filesystem::canonical(cover ? covers_ : root_, error);
+    const bool attachment = relative->starts_with("assets/ai-attachments/");
+    std::string suffix;
+    std::filesystem::path base_dir;
+    if (cover) {
+      suffix = relative->substr(14);
+      if (suffix.size() != 40 || !IsEntryId(suffix.substr(0, 36)) || !(suffix.ends_with(".jpg") || suffix.ends_with(".png"))) return nullptr;
+      base_dir = covers_;
+    } else if (attachment) {
+      suffix = relative->substr(22);
+      if (suffix.size() != 77 || suffix[36] != '/' ||
+          !IsEntryId(suffix.substr(0, 36)) || !IsEntryId(suffix.substr(37, 36)) || !suffix.ends_with(".jpg")) return nullptr;
+      base_dir = attachments_;
+    } else {
+      suffix = *relative;
+      base_dir = root_;
+    }
+    const auto base = std::filesystem::canonical(base_dir, error);
     const auto file = std::filesystem::canonical(base / suffix, error);
     if (error || !std::filesystem::is_regular_file(file, error)) return nullptr;
     const auto within_root = file.lexically_relative(base);
@@ -67,17 +134,13 @@ class AssetFactory final : public CefSchemeHandlerFactory {
                              extension == ".css" ? "text/css" :
                              extension == ".svg" ? "image/svg+xml" :
                              extension == ".png" ? "image/png" : extension == ".jpg" ? "image/jpeg" : "font/woff2";
-    CefResponse::HeaderMap headers{
-      {"Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
-      {"X-Content-Type-Options", "nosniff"},
-      {"Referrer-Policy", "no-referrer"},
-      {"Cache-Control", "no-store"},
-    };
     return new CefStreamResourceHandler(200, "OK", mime, headers, stream);
   }
  private:
   const std::filesystem::path root_;
   const std::filesystem::path covers_;
+  const std::filesystem::path attachments_;
+  std::shared_ptr<DraftAttachmentStore> drafts_;
   IMPLEMENT_REFCOUNTING(AssetFactory);
 };
 
@@ -187,6 +250,17 @@ CefRefPtr<CefDictionaryValue> AiConversationJson(const AiConversation& conv, boo
   return item;
 }
 
+CefRefPtr<CefDictionaryValue> DraftAttachmentJson(const DraftAttachment& draft, const std::string& source = "") {
+  auto item = CefDictionaryValue::Create();
+  item->SetString("draftId", draft.id);
+  item->SetString("url", "/assets/ai-drafts/" + draft.id + ".jpg");
+  item->SetInt("width", draft.image.width);
+  item->SetInt("height", draft.image.height);
+  item->SetInt("bytes", static_cast<int>(draft.image.jpeg.size()));
+  if (!source.empty()) item->SetString("source", source);
+  return item;
+}
+
 CefRefPtr<CefDictionaryValue> AiTurnJson(const AiTurn& turn) {
   auto item = CefDictionaryValue::Create();
   item->SetString("id", turn.id);
@@ -201,6 +275,19 @@ CefRefPtr<CefDictionaryValue> AiTurnJson(const AiTurn& turn) {
     if (parsed && parsed->GetType() == VTYPE_LIST) sources = parsed->GetList()->Copy();
   }
   item->SetList("sources", sources);
+  auto attachments = CefListValue::Create();
+  const auto metas = ParseAttachmentsJson(turn.attachments_json);
+  for (size_t i = 0; i < metas.size(); ++i) {
+    auto att = CefDictionaryValue::Create();
+    att->SetString("id", metas[i].id);
+    att->SetString("url", "/assets/ai-attachments/" + turn.game_id + "/" + metas[i].file);
+    att->SetInt("width", metas[i].width);
+    att->SetInt("height", metas[i].height);
+    att->SetInt("bytes", metas[i].bytes);
+    attachments->SetDictionary(i, att);
+  }
+  item->SetList("attachments", attachments);
+  item->SetBool("skippedHistoryImages", turn.skipped_history_images);
   item->SetString("status", turn.status);
   item->SetString("stage", turn.stage);
   item->SetString("errorCode", turn.error_code);
@@ -315,7 +402,19 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
       size_t expected = 2;
       if (params->GetType("question") != VTYPE_STRING) return false;
       const auto q = params->GetString("question").ToString();
-      if (q.empty() || q.size() > 16000) return false;
+      if (q.size() > 16000) return false;
+      size_t draft_count = 0;
+      if (params->HasKey("draftIds")) {
+        ++expected;
+        if (params->GetType("draftIds") != VTYPE_LIST) return false;
+        const auto ids = params->GetList("draftIds");
+        if (ids->GetSize() > static_cast<size_t>(kMaxTurnAttachments)) return false;
+        draft_count = ids->GetSize();
+        for (size_t i = 0; i < draft_count; ++i) {
+          if (ids->GetType(i) != VTYPE_STRING || !IsEntryId(ids->GetString(i).ToString())) return false;
+        }
+      }
+      if (q.empty() && draft_count == 0) return false;
       if (params->HasKey("conversationId")) {
         ++expected;
         if (params->GetType("conversationId") != VTYPE_STRING) return false;
@@ -329,6 +428,33 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
         if (!mid.empty() && !IsEntryId(mid)) return false;
       }
       return params->GetSize() == expected;
+    }
+    if (method == "ai.captureScreen") {
+      return params->GetSize() == 1;
+    }
+    if (method == "ai.stageImage") {
+      if (params->GetSize() != 2 || params->GetType("dataBase64") != VTYPE_STRING) return false;
+      const auto b64 = params->GetString("dataBase64").ToString();
+      return !b64.empty() && b64.size() <= 16 * 1024 * 1024;
+    }
+    if (method == "ai.cropDraft") {
+      if (params->GetSize() != 6 || params->GetType("draftId") != VTYPE_STRING ||
+          !IsEntryId(params->GetString("draftId").ToString())) return false;
+      for (const auto* key : {"x", "y", "width", "height"}) {
+        if (params->GetType(key) != VTYPE_INT) return false;
+      }
+      return params->GetInt("x") >= 0 && params->GetInt("y") >= 0 &&
+             params->GetInt("width") >= kMinCropDimension && params->GetInt("height") >= kMinCropDimension &&
+             params->GetInt("width") <= 16384 && params->GetInt("height") <= 16384;
+    }
+    if (method == "ai.discardDraft") {
+      return params->GetSize() == 2 && params->GetType("draftId") == VTYPE_STRING &&
+             IsEntryId(params->GetString("draftId").ToString());
+    }
+    if (method == "ai.restoreTurnAttachments") {
+      return params->GetSize() == 3 &&
+             params->GetType("conversationId") == VTYPE_STRING && IsEntryId(params->GetString("conversationId").ToString()) &&
+             params->GetType("turnId") == VTYPE_STRING && IsEntryId(params->GetString("turnId").ToString());
     }
     if (method == "ai.retry") {
       size_t expected = 3;
@@ -533,10 +659,13 @@ class ShellClient final : public CefClient,
     }
     if (owner_.exiting()) { callback->Failure(409, "程序正在退出。"); return true; }
     const auto json = request.ToString();
-    const auto request_value = json.size() <= 65536 ? CefParseJSON(json, JSON_PARSER_RFC) : nullptr;
+    const bool large_image_upload = json.size() > 65536 && json.size() <= 16 * 1024 * 1024 + 4096 &&
+                                    json.find("\"ai.stageImage\"") != std::string::npos;
+    const auto request_value = (json.size() <= 65536 || large_image_upload) ? CefParseJSON(json, JSON_PARSER_RFC) : nullptr;
     const auto dictionary = request_value && request_value->GetType() == VTYPE_DICTIONARY ? request_value->GetDictionary() : nullptr;
     if (!dictionary || dictionary->GetType("version") != VTYPE_INT ||
         dictionary->GetInt("version") != 1 || dictionary->GetType("method") != VTYPE_STRING ||
+        (large_image_upload && dictionary->GetString("method").ToString() != "ai.stageImage") ||
         !IsAllowedMethod(dictionary->GetString("method").ToString()) ||
         !ValidParameters(dictionary->GetString("method").ToString(), dictionary)) {
       Log("bridge.rejected_request");
@@ -550,8 +679,16 @@ class ShellClient final : public CefClient,
     if (owner_.surface() && (method == "models.save" || method == "models.remove" || method == "models.setDefault" || method == "models.test")) {
       Log("bridge.denied_models_context"); callback->Failure(403, "请从主界面管理大模型配置。"); return true;
     }
+    if (owner_.surface() && (method == "app.openLicenses" || method == "app.openLogs")) {
+      Log("bridge.denied_about_context"); callback->Failure(403, "请从主界面设置中查看开源许可或诊断日志。"); return true;
+    }
+    if (owner_.surface() && method.starts_with("update.")) {
+      Log("bridge.denied_update_context"); callback->Failure(403, "请从主界面检查或安装软件更新。"); return true;
+    }
     if (!owner_.surface() && (method == "ai.create" || method == "ai.rename" || method == "ai.selectModel" ||
-        method == "ai.send" || method == "ai.retry" || method == "ai.stop" || method == "ai.openSource")) {
+        method == "ai.send" || method == "ai.retry" || method == "ai.stop" || method == "ai.openSource" ||
+        method == "ai.captureScreen" || method == "ai.stageImage" || method == "ai.cropDraft" ||
+        method == "ai.discardDraft" || method == "ai.restoreTurnAttachments")) {
       Log("bridge.denied_ai_context"); callback->Failure(403, "请从游戏内伴侣窗口发起或管理 AI 问答。"); return true;
     }
     try {
@@ -566,6 +703,25 @@ class ShellClient final : public CefClient,
       auto output = CefValue::Create();
       output->SetDictionary(result);
       callback->Success(CefWriteJSON(output, JSON_WRITER_DEFAULT));
+    } else if (method == "app.openLicenses" || method == "app.openLogs") {
+      std::error_code ec;
+      const auto directory = method == "app.openLicenses" ? (app_.assets_dir().parent_path() / L"licenses") : (app_.data_dir() / L"logs");
+      if (method == "app.openLogs") std::filesystem::create_directories(directory, ec);
+      if (!std::filesystem::is_directory(directory, ec)) {
+        callback->Failure(404, method == "app.openLicenses" ? "未找到开源许可目录，请恢复安装文件或重新安装。" : "未找到日志目录。");
+      } else {
+        SHELLEXECUTEINFOW open_req{sizeof(open_req)};
+        open_req.hwnd = owner_.handle();
+        open_req.lpVerb = L"open";
+        open_req.lpFile = directory.c_str();
+        open_req.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&open_req)) {
+          Log(method == "app.openLicenses" ? "app.licenses_open_failed" : "app.logs_open_failed", static_cast<int>(GetLastError()));
+          callback->Failure(500, "无法打开目录，请检查系统权限后重试。");
+        } else {
+          callback->Success("{}");
+        }
+      }
     } else if (method == "window.hide") {
       if (!owner_.Hide()) callback->Failure(409, "托盘暂不可用，窗口保持可见。请通过关闭按钮退出。");
       else callback->Success("{}");
@@ -857,6 +1013,71 @@ class ShellClient final : public CefClient,
           if (!pending.empty()) pending.mapped()->Failure(500, "无法启动模型连接测试，请重试。");
         }
       }
+    } else if (method == "ai.captureScreen" || method == "ai.stageImage" || method == "ai.cropDraft") {
+      const auto params = dictionary->GetDictionary("params");
+      const auto game_id = params->GetString("gameId").ToString();
+      app_.ValidateCompanionAiTarget(owner_, game_id);
+      const auto runner = app_.AiRunner();
+      const auto drafts = app_.drafts();
+      const HWND fallback_window = method == "ai.captureScreen" ? app_.CaptureTargetWindow() : nullptr;
+      const std::string data_b64 = method == "ai.stageImage" ? params->GetString("dataBase64").ToString() : "";
+      const std::string draft_id = method == "ai.cropDraft" ? params->GetString("draftId").ToString() : "";
+      const int crop_x = method == "ai.cropDraft" ? params->GetInt("x") : 0;
+      const int crop_y = method == "ai.cropDraft" ? params->GetInt("y") : 0;
+      const int crop_w = method == "ai.cropDraft" ? params->GetInt("width") : 0;
+      const int crop_h = method == "ai.cropDraft" ? params->GetInt("height") : 0;
+      pending_[query_id] = callback;
+      callback = nullptr;
+      CefRefPtr<ShellClient> self = this;
+      if (!runner->PostTask(CefCreateClosureTask(base::BindOnce([](CefRefPtr<ShellClient> self, int64_t query_id,
+          std::string method, std::string game_id, std::shared_ptr<DraftAttachmentStore> drafts,
+          HWND fallback_window, std::string data_b64, std::string draft_id,
+          int crop_x, int crop_y, int crop_w, int crop_h) {
+        std::string payload_json;
+        std::string error;
+        try {
+          if (!drafts) throw std::runtime_error("截图暂存服务未就绪。");
+          DraftAttachment stored;
+          std::string source;
+          if (method == "ai.captureScreen") {
+            auto* overlay = self->app_.overlay();
+            if (!overlay) throw std::runtime_error("覆盖层服务未就绪，请稍后重试。");
+            auto captured = overlay->CaptureGameFrame(fallback_window);
+            source = captured.source;
+            stored = drafts->Put(game_id, std::move(captured.image));
+          } else if (method == "ai.stageImage") {
+            const auto decoded = Base64Decode(data_b64, kMaxUploadInputBytes);
+            if (!decoded) throw std::runtime_error("剪贴板图片格式无效或体积超过 12 MB 上限。");
+            auto encoded = NormalizeImageBytesToJpeg(*decoded);
+            source = "clipboard";
+            stored = drafts->Put(game_id, std::move(encoded));
+          } else {
+            const auto existing = drafts->GetForGame(game_id, draft_id);
+            if (!existing) throw std::runtime_error("原截图草稿已失效，请重新截取。");
+            auto cropped = CropJpeg(existing->image.jpeg, crop_x, crop_y, crop_w, crop_h);
+            source = "crop";
+            stored = drafts->Put(game_id, std::move(cropped));
+          }
+          auto val = CefValue::Create();
+          val->SetDictionary(DraftAttachmentJson(stored, source));
+          payload_json = CefWriteJSON(val, JSON_WRITER_DEFAULT).ToString();
+        } catch (const std::exception& reason) {
+          error = reason.what();
+          Log("ai.image_op_failed");
+        }
+        CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellClient> self, int64_t query_id,
+            std::string payload_json, std::string error) {
+          auto pending = self->pending_.extract(query_id);
+          if (pending.empty()) return;
+          if (self->owner_.exiting()) { pending.mapped()->Failure(409, "程序正在退出。"); return; }
+          if (!error.empty()) pending.mapped()->Failure(500, error);
+          else pending.mapped()->Success(payload_json);
+        }, self, query_id, std::move(payload_json), std::move(error)));
+      }, self, query_id, method, game_id, drafts, fallback_window, std::move(data_b64), draft_id,
+         crop_x, crop_y, crop_w, crop_h)))) {
+        auto pending = pending_.extract(query_id);
+        if (!pending.empty()) pending.mapped()->Failure(500, "无法启动截图处理任务，请重试。");
+      }
     } else if (method.starts_with("ai.")) {
       callback->Success(app_.AiOperation(owner_, method, dictionary->GetDictionary("params")));
     } else if (method == "settings.get") {
@@ -867,6 +1088,13 @@ class ShellClient final : public CefClient,
       const auto params = dictionary->GetDictionary("params");
       app_.SetSoftwareSetting(params->GetString("key").ToString(), params->GetString("value").ToString());
       callback->Success("{}");
+    } else if (method == "update.status") {
+      callback->Success(app_.UpdateStatusJson());
+    } else if (method == "update.check") {
+      app_.TriggerUpdateCheck(true);
+      callback->Success(app_.UpdateStatusJson());
+    } else if (method == "update.install") {
+      callback->Success(app_.InstallReadyUpdate());
     }
     } catch (const StaleCompanionLayout& reason) { if (callback) callback->Failure(409, reason.what()); }
     catch (const RecordConflict& reason) { Log("records.conflict"); if (callback) callback->Failure(409, reason.what()); }
@@ -943,8 +1171,82 @@ void ShellApp::AiChanged(const std::string& game_id, const std::string& conversa
   if (window_) window_->AiChanged(game_id, conversation_id);
   if (companion_) companion_->AiChanged(game_id, conversation_id);
 }
+void ShellApp::UpdateChanged() {
+  if (window_) window_->UpdateChanged();
+}
+std::string ShellApp::UpdateStatusJson() const {
+  auto result = CefDictionaryValue::Create();
+  if (!updater_) {
+    result->SetString("status", "idle");
+    result->SetString("currentVersion", kVersion);
+    result->SetString("latestVersion", "");
+    result->SetString("releaseName", "");
+    result->SetString("releaseNotes", "");
+    result->SetString("publishedAt", "");
+    result->SetString("releaseUrl", "");
+    result->SetString("installerName", "");
+    result->SetString("sha256", "");
+    result->SetDouble("downloadedBytes", 0);
+    result->SetDouble("totalBytes", 0);
+    result->SetInt("progressPercent", 0);
+    result->SetBool("installedBuild", false);
+    result->SetBool("manual", false);
+    result->SetString("checkedAt", "");
+    result->SetString("error", "");
+  } else {
+    const auto snap = updater_->Snapshot();
+    result->SetString("status", snap.status);
+    result->SetString("currentVersion", snap.current_version);
+    result->SetString("latestVersion", snap.latest_version);
+    result->SetString("releaseName", snap.release_name);
+    result->SetString("releaseNotes", snap.release_notes);
+    result->SetString("publishedAt", snap.published_at);
+    result->SetString("releaseUrl", snap.release_url);
+    result->SetString("installerName", snap.installer_name);
+    result->SetString("sha256", snap.sha256);
+    result->SetDouble("downloadedBytes", static_cast<double>(snap.downloaded_bytes));
+    result->SetDouble("totalBytes", static_cast<double>(snap.total_bytes));
+    result->SetInt("progressPercent", snap.progress_percent);
+    result->SetBool("installedBuild", snap.installed_build);
+    result->SetBool("manual", snap.manual);
+    result->SetString("checkedAt", snap.checked_at);
+    result->SetString("error", snap.error);
+  }
+  auto value = CefValue::Create();
+  value->SetDictionary(result);
+  return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+}
+void ShellApp::TriggerUpdateCheck(bool manual) {
+  if (quitting_ || !updater_) return;
+  updater_->CheckAsync(manual);
+}
+std::string ShellApp::InstallReadyUpdate() {
+  if (quitting_ || !updater_) throw std::runtime_error("程序正在退出。");
+  const bool dry_run = test_mode_ && update_dry_run_;
+  const auto launched = updater_->LaunchReadyInstaller(dry_run);
+  auto result = CefDictionaryValue::Create();
+  result->SetBool("launched", true);
+  result->SetBool("dryRun", dry_run);
+  result->SetString("installerName", CefString(launched.filename().wstring()));
+  auto value = CefValue::Create();
+  value->SetDictionary(result);
+  return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+}
 void ShellApp::CancelAiForGame(const std::string& game_id) {
   if (ai_chat_) ai_chat_->CancelForGame(game_id);
+  if (drafts_) drafts_->ClearForGame(game_id);
+}
+void ShellApp::ValidateCompanionAiTarget(HostWindow& owner, const std::string& game_id) const {
+  if (quitting_ || !ai_chat_) throw std::runtime_error("程序正在退出。");
+  if (!owner.surface() || &owner != companion_.get()) throw std::runtime_error("请从游戏内伴侣窗口发起或管理 AI 问答。");
+  if (game_id != companion_id_) throw std::runtime_error("游戏条目已切换，请在当前游戏条目操作 AI 问答。");
+}
+HWND ShellApp::CaptureTargetWindow() const {
+  if (active_target_ && GameSessions::IsCurrent(*active_target_)) return active_target_->window;
+  if (!companion_id_.empty() && sessions_) {
+    if (const auto target = sessions_->TargetFor(companion_id_)) return target->window;
+  }
+  return nullptr;
 }
 std::string ShellApp::AiOperation(HostWindow& owner, const std::string& method, CefRefPtr<CefDictionaryValue> params) {
   if (quitting_ || !ai_chat_) throw std::runtime_error("程序正在退出。");
@@ -1005,11 +1307,51 @@ std::string ShellApp::AiOperation(HostWindow& owner, const std::string& method, 
     const auto entry = library_->Find(game_id);
     const std::string conv_id = params->HasKey("conversationId") ? params->GetString("conversationId").ToString() : "";
     const std::string model_id = params->HasKey("modelConfigId") ? params->GetString("modelConfigId").ToString() : "";
-    const auto result = ai_chat_->SendQuestion(entry, conv_id, params->GetString("question").ToString(), model_id);
+    std::vector<EncodedImage> attachments;
+    std::vector<std::string> draft_ids;
+    if (params->HasKey("draftIds")) {
+      const auto list = params->GetList("draftIds");
+      if (list->GetSize() > static_cast<size_t>(kMaxTurnAttachments)) {
+        throw std::runtime_error("单轮提问最多附带 5 张截图。");
+      }
+      attachments.reserve(list->GetSize());
+      for (size_t i = 0; i < list->GetSize(); ++i) {
+        const auto did = list->GetString(i).ToString();
+        const auto found = drafts_ ? drafts_->GetForGame(game_id, did) : std::nullopt;
+        if (!found) throw std::runtime_error("有待发送的截图草稿已失效，请移除后重新截取或粘贴。");
+        attachments.push_back(found->image);
+        draft_ids.push_back(did);
+      }
+    }
+    const auto result = ai_chat_->SendQuestion(entry, conv_id, params->GetString("question").ToString(), model_id, attachments);
+    if (drafts_) {
+      for (const auto& did : draft_ids) drafts_->Remove(game_id, did);
+    }
     auto root = CefDictionaryValue::Create();
     root->SetDictionary("conversation", AiConversationJson(result.conversation, ai_chat_->IsGenerating(result.conversation.id)));
     root->SetDictionary("turn", AiTurnJson(result.turn));
     value->SetDictionary(root);
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
+  }
+  if (method == "ai.discardDraft") {
+    const auto did = params->GetString("draftId").ToString();
+    if (drafts_) drafts_->Remove(game_id, did);
+    return "{}";
+  }
+  if (method == "ai.restoreTurnAttachments") {
+    const auto conv_id = params->GetString("conversationId").ToString();
+    const auto turn_id = params->GetString("turnId").ToString();
+    const auto turn = library_->data().FindTurn(game_id, conv_id, turn_id);
+    if (!turn) throw std::runtime_error("这条问答记录已不存在。");
+    const auto metas = ParseAttachmentsJson(turn->attachments_json);
+    auto list = CefListValue::Create();
+    for (const auto& meta : metas) {
+      const auto bytes = library_->data().ReadAttachmentBytes(game_id, meta.file);
+      if (!bytes || !drafts_) continue;
+      const auto stored = drafts_->Put(game_id, {*bytes, meta.width, meta.height});
+      list->SetDictionary(list->GetSize(), DraftAttachmentJson(stored, "restored"));
+    }
+    value->SetList(list);
     return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
   }
   if (method == "ai.retry") {
@@ -1072,16 +1414,21 @@ void ShellApp::StartMetadata(bool scan) {
   }, self, library, cancelled, scan)))) { metadata_running_ = false; throw std::runtime_error("无法开始游戏资料更新，请重试。"); }
 }
 
-void ShellApp::Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data, bool test_mode) {
+void ShellApp::Configure(HINSTANCE instance, std::filesystem::path assets, std::filesystem::path data, bool test_mode,
+                         std::string update_url_override, bool update_dry_run) {
   instance_ = instance;
   assets_ = std::move(assets);
   data_ = std::move(data);
   test_mode_ = test_mode;
+  update_url_override_ = std::move(update_url_override);
+  update_dry_run_ = update_dry_run;
 }
 void ShellApp::ReleaseWindow() {
   *metadata_cancelled_ = true;
   *ai_cancelled_ = true;
+  if (updater_) { updater_->Shutdown(); updater_.reset(); }
   ai_chat_.reset();
+  drafts_.reset();
   if (metadata_thread_) { metadata_thread_->Stop(); metadata_thread_ = nullptr; }
   if (ai_thread_) { ai_thread_->Stop(); ai_thread_ = nullptr; }
   if (session_poll_alive_) *session_poll_alive_ = false;
@@ -1111,6 +1458,7 @@ void ShellApp::OnContextInitialized() {
     FramelessMessageBox(nullptr, CefString(reason.what()).ToWString().c_str(), L"Xin GameMate", MB_OK | MB_ICONERROR);
     CefQuitMessageLoop(); return;
   }
+  drafts_ = std::make_shared<DraftAttachmentStore>();
   ai_chat_ = std::make_unique<AiChatService>(
       library_->data(), test_mode_,
       [this](const std::string& game_id, const std::string& conversation_id) {
@@ -1128,7 +1476,8 @@ void ShellApp::OnContextInitialized() {
   CefRequestContextSettings context_settings;
   CefString(&context_settings.cache_path) = (data_ / L"cef" / L"ui").wstring();
   context_ = CefRequestContext::CreateContext(context_settings, nullptr);
-  if (!context_ || !context_->RegisterSchemeHandlerFactory("https", "app.xin-gamemate.invalid", new AssetFactory(assets_, data_ / L"covers"))) {
+  if (!context_ || !context_->RegisterSchemeHandlerFactory("https", "app.xin-gamemate.invalid",
+      new AssetFactory(assets_, data_ / L"covers", data_ / L"ai-attachments", drafts_))) {
     Log("ui.scheme_registration_failed");
     FramelessMessageBox(window_->handle(), L"本地界面初始化失败，请查看 host.log。", L"Xin GameMate", MB_OK);
     CefQuitMessageLoop();
@@ -1153,6 +1502,22 @@ void ShellApp::OnContextInitialized() {
   if (EnsureCompanion(std::string(kUiUrl) + "#entry")) {
     overlay_->Select(*companion_, GameEntry{});
     CollapseCompanion(true);
+  }
+  const bool allow_loopback_update = test_mode_ && !update_url_override_.empty();
+  updater_ = std::make_unique<AppUpdater>(
+      data_, assets_.parent_path(), kVersion, allow_loopback_update, update_url_override_,
+      [this]() {
+        CefRefPtr<ShellApp> app(this);
+        CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<ShellApp> self) {
+          if (!self->quitting_) self->UpdateChanged();
+        }, app));
+      });
+  if (!test_mode_ || allow_loopback_update) {
+    CefRefPtr<ShellApp> app(this);
+    const int64_t delay_ms = allow_loopback_update ? 300 : 3000;
+    CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<ShellApp> self) {
+      if (!self->quitting_ && self->updater_) self->updater_->CheckAsync(false);
+    }, app), delay_ms);
   }
 }
 
@@ -1543,6 +1908,7 @@ void ShellApp::RequestQuit() {
   *metadata_cancelled_ = true;
   *ai_cancelled_ = true;
   if (ai_chat_) ai_chat_->Shutdown();
+  if (updater_) updater_->Shutdown();
   if (session_poll_alive_) *session_poll_alive_ = false;
   if (sessions_) sessions_->Stop();
   pending_token_.clear(); pending_target_.reset(); active_target_.reset();

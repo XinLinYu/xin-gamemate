@@ -6,7 +6,10 @@
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <fstream>
 #include <functional>
@@ -14,6 +17,8 @@
 #include <thread>
 #include <vector>
 #include "overlay_protocol.h"
+#include "overlay_hook_utils.h"
+#include "overlay_renderer.h"
 #include "overlay_candidate_layout.h"
 
 using namespace gamemate::overlay;
@@ -72,7 +77,7 @@ LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   return DefWindowProcW(window, message, wparam, lparam);
 }
 LRESULT CALLBACK ThirdPartyProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) { return CallWindowProcW(third_party_previous, window, message, wparam, lparam); }
-void Check(bool condition, const char* text) { if (!condition) throw std::runtime_error(text); ++checks; std::cout << "PASS " << text << '\n'; }
+void Check(bool condition, const char* text) { if (!condition) throw std::runtime_error(text); ++checks; std::cout << "PASS " << text << std::endl; }
 void RequireAt(HRESULT result, int line) {
   if (SUCCEEDED(result)) return;
   if (diagnostic_device) {
@@ -197,6 +202,71 @@ void ProtocolTests() {
   const auto bounds = CandidateBounds(shared, received, 144, client);
   Check(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= client.right && bounds.bottom <= client.bottom,
       "candidate placement stays in the game at high DPI and bottom-right carets");
+
+  // Hotpatch and pre-overlay jump-chain resolution (Steam gameoverlayrenderer64.dll coexistence).
+  auto* stub_page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+  Check(stub_page != nullptr, "executable test page allocated for hotpatch resolution");
+  try {
+    std::memset(stub_page, 0x90, 4096);
+    unsigned char* final_target = stub_page + 256;
+    final_target[0] = 0x48; final_target[1] = 0x89; final_target[2] = 0x5C; final_target[3] = 0x24; final_target[4] = 0x08; final_target[5] = 0xC3;
+    // Simulate Windows/Steam hotpatch: E9 rel32 at entry-5 and EB F9 (-7) at entry.
+    unsigned char* hotpatch_entry = stub_page + 64;
+    unsigned char* hotpatch_above = hotpatch_entry - 5;
+    hotpatch_above[0] = 0xE9;
+    const int32_t rel_to_final = static_cast<int32_t>(final_target - (hotpatch_above + 5));
+    std::memcpy(hotpatch_above + 1, &rel_to_final, sizeof(rel_to_final));
+    hotpatch_entry[0] = 0xEB; hotpatch_entry[1] = 0xF9;
+    void* hop1 = StepJumpTarget(hotpatch_entry);
+    Check(hop1 == hotpatch_above, "EB F9 hotpatch resolves to the 5-byte pre-prologue jump");
+    void* hop2 = StepJumpTarget(hop1);
+    Check(hop2 == final_target, "E9 rel32 jump resolves to the pre-overlay handler");
+    Check(StepJumpTarget(hop2) == nullptr, "normal x64 function prologue stops jump resolution");
+    // Simulate x64 FF 25 [rip+0] indirect jump to final_target.
+    unsigned char* indirect = stub_page + 128;
+    indirect[0] = 0xFF; indirect[1] = 0x25;
+    const int32_t zero_disp = 0;
+    std::memcpy(indirect + 2, &zero_disp, sizeof(zero_disp));
+    void* target_ptr = final_target;
+    std::memcpy(indirect + 6, &target_ptr, sizeof(target_ptr));
+    Check(StepJumpTarget(indirect) == final_target, "FF 25 RIP-relative indirect jump resolves cleanly");
+    Check(StepJumpTarget(nullptr) == nullptr, "null target safely rejected");
+  } catch (...) { VirtualFree(stub_page, 0, MEM_RELEASE); throw; }
+  VirtualFree(stub_page, 0, MEM_RELEASE);
+
+  // On-demand clean game-frame capture buffer conversion & downscaling (all 4 pixel formats).
+  {
+    const std::wstring cap_name = L"Local\\XinGameMate.Capture.UnitTest." + std::to_wstring(GetCurrentProcessId());
+    HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+    auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+    Check(cap != nullptr, "capture test shared mapping allocated");
+    // RGBA8 -> BGRA8 channel swap check
+    std::vector<unsigned char> rgba(16 * 8 * 4, 0);
+    for (size_t i = 0; i < rgba.size(); i += 4) { rgba[i] = 0x11; rgba[i + 1] = 0x22; rgba[i + 2] = 0x33; rgba[i + 3] = 0x00; }
+    int ow = 0, oh = 0;
+    Check(WriteCaptureFrame(cap_name.c_str(), rgba.data(), 16, 8, 16 * 4, CapturePixelFormat::Rgba8, ow, oh) &&
+          ow == 16 && oh == 8 && cap->pixels[0] == 0x33 && cap->pixels[1] == 0x22 && cap->pixels[2] == 0x11 && cap->pixels[3] == 255,
+          "WriteCaptureFrame converts RGBA8 to opaque BGRA8");
+    // 4K -> 1920 long-edge downscale check
+    std::vector<unsigned char> big_bgra(3840 * 4 * 4, 0);
+    for (size_t i = 0; i < big_bgra.size(); i += 4) { big_bgra[i] = 0xAA; big_bgra[i + 1] = 0xBB; big_bgra[i + 2] = 0xCC; big_bgra[i + 3] = 0xFF; }
+    Check(WriteCaptureFrame(cap_name.c_str(), big_bgra.data(), 3840, 4, 3840 * 4, CapturePixelFormat::Bgra8, ow, oh) &&
+          ow == kCaptureMaxEdge && oh == 2 && cap->pixels[0] == 0xAA && cap->pixels[1] == 0xBB && cap->pixels[2] == 0xCC,
+          "WriteCaptureFrame scales frames wider than 1920px down to kCaptureMaxEdge");
+    // R10G10B10A2 -> BGRA8 check (R=1023, G=512, B=0)
+    uint32_t p10 = 1023u | (512u << 10) | (0u << 20) | (3u << 30);
+    Check(WriteCaptureFrame(cap_name.c_str(), &p10, 1, 1, 4, CapturePixelFormat::Rgb10A2, ow, oh) &&
+          ow == 1 && oh == 1 && cap->pixels[2] == 255 && std::abs(int(cap->pixels[1]) - 127) <= 1 && cap->pixels[0] == 0,
+          "WriteCaptureFrame unpacks R10G10B10A2 into BGRA8");
+    // R16G16B16A16_FLOAT HDR -> BGRA8 check (R=1.0 -> 0x3C00, G=0.0, B=0.0)
+    uint16_t hdr[4]{0x3C00, 0x0000, 0x0000, 0x3C00};
+    Check(WriteCaptureFrame(cap_name.c_str(), hdr, 1, 1, 8, CapturePixelFormat::Rgba16F, ow, oh) &&
+          ow == 1 && oh == 1 && cap->pixels[2] == 255 && cap->pixels[1] == 0 && cap->pixels[0] == 0,
+          "WriteCaptureFrame tone-maps RGBA16F HDR into BGRA8");
+    UnmapViewOfFile(cap);
+    CloseHandle(cap_map);
+  }
 }
 struct Graphics {
   HWND window = nullptr;
@@ -207,16 +277,19 @@ struct Graphics {
   ComPtr<ID3D12CommandQueue> queue, second_queue;
   ComPtr<ID3D12Fence> fence;
   UINT64 serial = 0;
-  explicit Graphics(bool twelve) {
+  explicit Graphics(bool twelve, bool enable_debug = true, int width = 900, int height = 700, bool flip_dx11 = false) {
     const auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{}; wc.lpfnWndProc = TargetProc; wc.hInstance = instance; wc.lpszClassName = L"XinGameMate.OverlayTestTarget"; RegisterClassW(&wc);
-    window = CreateWindowW(wc.lpszClassName, L"Xin GameMate graphics verification", WS_OVERLAPPEDWINDOW, 0, 0, 900, 700, nullptr, nullptr, instance, nullptr);
-    DXGI_SWAP_CHAIN_DESC desc{}; desc.BufferDesc.Width = 900; desc.BufferDesc.Height = 700; desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount = twelve ? 2 : 1; desc.OutputWindow = window; desc.Windowed = TRUE;
-    desc.SwapEffect = twelve ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_SEQUENTIAL;
+    window = CreateWindowW(wc.lpszClassName, L"Xin GameMate graphics verification", WS_OVERLAPPEDWINDOW, 0, 0, width, height, nullptr, nullptr, instance, nullptr);
+    DXGI_SWAP_CHAIN_DESC desc{}; desc.BufferDesc.Width = static_cast<UINT>(width); desc.BufferDesc.Height = static_cast<UINT>(height); desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount = (twelve || flip_dx11) ? 2 : 1; desc.OutputWindow = window; desc.Windowed = TRUE;
+    desc.SwapEffect = (twelve || flip_dx11) ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_SEQUENTIAL;
     ComPtr<IDXGISwapChain> initial;
     if (twelve) {
-      ComPtr<ID3D12Debug> debug; if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+      if (enable_debug) {
+        ComPtr<ID3D12Debug> debug;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+      }
       Require(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device12)));
       diagnostic_device = device12;
       D3D12_COMMAND_QUEUE_DESC command{}; command.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -239,6 +312,12 @@ struct Graphics {
     Require(queue->Signal(fence.Get(), ++serial));
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr); Require(fence->SetEventOnCompletion(serial, event));
     const auto result = WaitForSingleObject(event, 5000); CloseHandle(event); Check(result == WAIT_OBJECT_0, "DX12 queue drains");
+    if (second_queue) {
+      Require(second_queue->Signal(fence.Get(), ++serial));
+      HANDLE second_event = CreateEventW(nullptr, FALSE, FALSE, nullptr); Require(fence->SetEventOnCompletion(serial, second_event));
+      const auto second_result = WaitForSingleObject(second_event, 5000); CloseHandle(second_event);
+      if (second_result != WAIT_OBJECT_0) throw std::runtime_error("DX12 secondary queue did not drain");
+    }
   }
   unsigned Pixel(ID3D12Resource* resource, UINT x, UINT y) {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; UINT64 size = 0;
@@ -346,6 +425,27 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
     Check(Read(mapping.data->api) == (twelve ? 12 : 11), "correct graphics backend selected");
     Check((color & 0x00ffffff) == 0x000000ff, "BGRA browser frame reaches the real swap-chain back buffer");
     Check(Read(mapping.data->presents) > 0, "overlay draw counted");
+    {
+      // Clean pre-overlay backbuffer capture check: game draws pure green (0x00ff00),
+      // overlay composites pure red (0x0000ff) at (32, 32). Captured frame MUST be pure green!
+      const std::wstring cap_name = L"Local\\XinGameMate.Capture.RenderTest." + std::to_wstring(GetCurrentProcessId());
+      HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+      auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+      Check(cap != nullptr, "render capture mapping allocated");
+      wcsncpy_s(mapping.data->capture_mapping, cap_name.c_str(), _TRUNCATE);
+      InterlockedExchange(&mapping.data->capture_error, 0);
+      const LONG req = InterlockedIncrement(&mapping.data->capture_request);
+      const unsigned presented_px = graphics.PresentPixel(32, 32, true, true);
+      const size_t idx = (static_cast<size_t>(32) * cap->width + 32) * 4;
+      const bool clean_green = Read(mapping.data->capture_done) == req && Read(mapping.data->capture_error) == 0 &&
+          cap->width == 900 && cap->height == 700 &&
+          cap->pixels[idx] == 0 && cap->pixels[idx + 1] == 255 && cap->pixels[idx + 2] == 0;
+      Check((presented_px & 0x00ffffff) == 0x000000ff && clean_green,
+            "pre-overlay capture records pure game backbuffer without companion overlay pixels");
+      UnmapViewOfFile(cap);
+      CloseHandle(cap_map);
+    }
     Check((graphics.PresentPixel(32, 32, true, true) & 0x00ffffff) == 0x000000ff, "Present1 renders the same real browser pixels");
     const LONG test_presents = Read(mapping.data->presents), test_calls = Read(mapping.data->present_calls);
     DXGI_PRESENT_PARAMETERS parameters{}; Require(graphics.chain->Present1(0, DXGI_PRESENT_TEST, &parameters));
@@ -450,6 +550,78 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
         rotating_pixels = (graphics.PresentPixel(32, 32, true, true) & 0x00ffffff) == 0x000000ff && rotating_pixels;
       }
       Check(rotating_pixels, "ResizeBuffers1 rotating queues stay bound to their own back buffers");
+
+      // Test exact backbuffer-barrier provenance (queue_source == 3) while an unrelated queue transitions another resource.
+      graphics.Wait();
+      Require(graphics.second_queue->Signal(graphics.fence.Get(), ++graphics.serial));
+      { HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); Require(graphics.fence->SetEventOnCompletion(graphics.serial, ev)); WaitForSingleObject(ev, 5000); CloseHandle(ev); }
+      Require(graphics.chain->ResizeBuffers(2, 800, 600, DXGI_FORMAT_UNKNOWN, 0));
+      {
+        D3D12_HEAP_PROPERTIES def_heap{}; def_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC tex_desc{}; tex_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tex_desc.Width = 64; tex_desc.Height = 64; tex_desc.DepthOrArraySize = 1; tex_desc.MipLevels = 1;
+        tex_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tex_desc.SampleDesc.Count = 1;
+        ComPtr<ID3D12Resource> unrelated;
+        Require(graphics.device12->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&unrelated)));
+        ComPtr<ID3D12CommandAllocator> ualloc; ComPtr<ID3D12GraphicsCommandList> ulist;
+        Require(graphics.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ualloc)));
+        Require(graphics.device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ualloc.Get(), nullptr, IID_PPV_ARGS(&ulist)));
+        D3D12_RESOURCE_BARRIER ub{}; ub.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        ub.Transition.pResource = unrelated.Get(); ub.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; ub.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        ulist->ResourceBarrier(1, &ub); Require(ulist->Close());
+        ID3D12CommandList* ulists[]{ulist.Get()}; graphics.second_queue->ExecuteCommandLists(1, ulists);
+        // Now clear=true transitions the actual backbuffer RENDER_TARGET -> PRESENT on graphics.queue before Present1.
+        const unsigned barrier_color = graphics.PresentPixel(32, 32, true, true);
+        Require(graphics.second_queue->Signal(graphics.fence.Get(), ++graphics.serial));
+        { HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); Require(graphics.fence->SetEventOnCompletion(graphics.serial, ev)); WaitForSingleObject(ev, 5000); CloseHandle(ev); }
+        Check((barrier_color & 0x00ffffff) == 0x000000ff && Read(mapping.data->queue_source) == 3,
+            "DX12 backbuffer barrier provenance confirms the real queue on frame 1 while ignoring unrelated queues");
+      }
+
+      // Test DX12 CreateSwapChainForComposition (no OutputWindow; GetDesc fails while GetDesc1 succeeds).
+      {
+        ComPtr<IDXGIFactory2> comp_factory;
+        Require(CreateDXGIFactory2(0, IID_PPV_ARGS(&comp_factory)));
+        DXGI_SWAP_CHAIN_DESC1 comp_desc{}; comp_desc.Width = 256; comp_desc.Height = 256;
+        comp_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; comp_desc.SampleDesc.Count = 1;
+        comp_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; comp_desc.BufferCount = 2;
+        comp_desc.Scaling = DXGI_SCALING_STRETCH; comp_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        comp_desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        ComPtr<IDXGISwapChain1> comp_chain1;
+        if (SUCCEEDED(comp_factory->CreateSwapChainForComposition(graphics.queue.Get(), &comp_desc, nullptr, &comp_chain1)) && comp_chain1) {
+          ComPtr<IDXGISwapChain3> comp_chain3; Require(comp_chain1.As(&comp_chain3));
+          const UINT comp_idx = comp_chain3->GetCurrentBackBufferIndex();
+          ComPtr<ID3D12Resource> comp_buf; Require(comp_chain3->GetBuffer(comp_idx, IID_PPV_ARGS(&comp_buf)));
+          DXGI_PRESENT_PARAMETERS comp_params{};
+          Require(comp_chain3->Present1(0, 0, &comp_params));
+          graphics.Wait();
+          const unsigned comp_pixel = graphics.Pixel(comp_buf.Get(), 32, 32);
+          // B8G8R8A8_UNORM stores pure red (R=255, G=0, B=0) in byte 2 (0x00ff0000).
+          Check((comp_pixel & 0x00ffffff) == 0x00ff0000, "DX12 CreateSwapChainForComposition renders overlay pixels without an OutputWindow");
+        }
+      }
+
+      // Test DX12 child-HWND swap chain inside target_window.
+      {
+        HWND child = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 320, 240, graphics.window, nullptr, GetModuleHandleW(nullptr), nullptr);
+        Check(child != nullptr, "child viewport window created");
+        ComPtr<IDXGIFactory2> child_factory; Require(CreateDXGIFactory2(0, IID_PPV_ARGS(&child_factory)));
+        DXGI_SWAP_CHAIN_DESC1 child_desc{}; child_desc.Width = 320; child_desc.Height = 240;
+        child_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; child_desc.SampleDesc.Count = 1;
+        child_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; child_desc.BufferCount = 2;
+        child_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        ComPtr<IDXGISwapChain1> child_chain1;
+        Require(child_factory->CreateSwapChainForHwnd(graphics.queue.Get(), child, &child_desc, nullptr, nullptr, &child_chain1));
+        ComPtr<IDXGISwapChain3> child_chain3; Require(child_chain1.As(&child_chain3));
+        const UINT child_idx = child_chain3->GetCurrentBackBufferIndex();
+        ComPtr<ID3D12Resource> child_buf; Require(child_chain3->GetBuffer(child_idx, IID_PPV_ARGS(&child_buf)));
+        DXGI_PRESENT_PARAMETERS child_params{};
+        Require(child_chain3->Present1(0, 0, &child_params));
+        graphics.Wait();
+        const unsigned child_pixel = graphics.Pixel(child_buf.Get(), 32, 32);
+        Check((child_pixel & 0x00ffffff) == 0x000000ff, "DX12 child-HWND swap chain matches its root game window and renders overlay pixels");
+        child_buf.Reset(); child_chain3.Reset(); child_chain1.Reset(); DestroyWindow(child);
+      }
     }
     if (twelve) third_party_previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(graphics.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ThirdPartyProc)));
     InterlockedExchange(&mapping.data->alive, 0);
@@ -467,12 +639,160 @@ void RenderTests(const std::filesystem::path& dll, bool twelve) {
   } catch (...) { InterlockedExchange(&mapping.data->alive, 0); while (Read(mapping.data->ready) != 0) { Pump(); Sleep(10); } if (worker.joinable()) worker.join(); throw; }
   // The worker deliberately keeps its inert DLL resident, matching production.
 }
+void Dx12HookContractTests(const std::filesystem::path& dll) {
+  // Real hardware D3D12 + real XinGameMate.Overlay.dll verification of late-attach
+  // barrier provenance (legacy & Enhanced Barriers), CreateSwapChainForComposition,
+  // child-HWND swap chains, and clean detach without requiring desktop foreground focus.
+  Graphics graphics(true);
+  Mapping mapping;
+  mapping.data->target_window = reinterpret_cast<uint64_t>(graphics.window);
+  mapping.data->interactive = 0;
+  HMODULE module = LoadLibraryW(dll.c_str());
+  if (!module) throw std::runtime_error("overlay DLL did not load");
+  const auto start = reinterpret_cast<DWORD(WINAPI*)(void*)>(GetProcAddress(module, "StartOverlay"));
+  Check(start != nullptr, "overlay worker export available for DX12 hook tests");
+  DWORD result = ERROR_IO_PENDING;
+  std::thread worker([&]() { result = start(mapping.name.data()); });
+  try {
+    for (unsigned attempt = 0; attempt < 500 && Read(mapping.data->ready) == 0; ++attempt) { Pump(); Sleep(10); }
+    Check(Read(mapping.data->ready) == 1, "overlay initializes DX11/DX12/Composition/Agility hooks cleanly");
+
+    // 1. Late-attach on pre-existing DX12 swap chain via legacy ResourceBarrier provenance (queue_source == 3).
+    {
+      D3D12_HEAP_PROPERTIES def_heap{}; def_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+      D3D12_RESOURCE_DESC tex_desc{}; tex_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+      tex_desc.Width = 64; tex_desc.Height = 64; tex_desc.DepthOrArraySize = 1; tex_desc.MipLevels = 1;
+      tex_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tex_desc.SampleDesc.Count = 1;
+      ComPtr<ID3D12Resource> unrelated;
+      Require(graphics.device12->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&unrelated)));
+      ComPtr<ID3D12CommandAllocator> ualloc; ComPtr<ID3D12GraphicsCommandList> ulist;
+      Require(graphics.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ualloc)));
+      Require(graphics.device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ualloc.Get(), nullptr, IID_PPV_ARGS(&ulist)));
+      D3D12_RESOURCE_BARRIER ub{}; ub.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      ub.Transition.pResource = unrelated.Get(); ub.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; ub.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+      ulist->ResourceBarrier(1, &ub); Require(ulist->Close());
+      ID3D12CommandList* ulists[]{ulist.Get()}; graphics.second_queue->ExecuteCommandLists(1, ulists);
+
+      graphics.PresentPixel(32, 32, true, true);
+      Require(graphics.second_queue->Signal(graphics.fence.Get(), ++graphics.serial));
+      { HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); Require(graphics.fence->SetEventOnCompletion(graphics.serial, ev)); WaitForSingleObject(ev, 5000); CloseHandle(ev); }
+      Check(Read(mapping.data->present_calls) >= 1, "late-attached DX12 Present1 call is intercepted");
+      Check(Read(mapping.data->queue_source) == 3 && PresentationQueue(graphics.chain.Get()).Get() == graphics.queue.Get(),
+          "legacy ResourceBarrier provenance confirms exact presentation queue (queue_source=3) while ignoring unrelated queue");
+    }
+
+    // 2. Enhanced Barriers (ID3D12GraphicsCommandList7::Barrier -> D3D12_BARRIER_LAYOUT_PRESENT) provenance.
+    {
+      graphics.Wait();
+      Require(graphics.chain->ResizeBuffers(2, 900, 700, DXGI_FORMAT_UNKNOWN, 0));
+      Check(PresentationQueue(graphics.chain.Get()) == nullptr, "ResizeBuffers clears prior queue binding");
+      ComPtr<ID3D12CommandAllocator> alloc; ComPtr<ID3D12GraphicsCommandList> list; ComPtr<ID3D12GraphicsCommandList7> list7;
+      Require(graphics.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)));
+      Require(graphics.device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list)));
+      if (SUCCEEDED(list.As(&list7)) && list7) {
+        const UINT idx = graphics.chain->GetCurrentBackBufferIndex();
+        ComPtr<ID3D12Resource> backbuffer; Require(graphics.chain->GetBuffer(idx, IID_PPV_ARGS(&backbuffer)));
+        D3D12_TEXTURE_BARRIER to_rt{};
+        to_rt.SyncBefore = D3D12_BARRIER_SYNC_NONE; to_rt.SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET;
+        to_rt.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS; to_rt.AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+        to_rt.LayoutBefore = D3D12_BARRIER_LAYOUT_PRESENT; to_rt.LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        to_rt.pResource = backbuffer.Get(); to_rt.Subresources = {0xffffffffu, 0, 0, 0, 0, 0};
+        D3D12_TEXTURE_BARRIER to_present{};
+        to_present.SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET; to_present.SyncAfter = D3D12_BARRIER_SYNC_NONE;
+        to_present.AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET; to_present.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        to_present.LayoutBefore = D3D12_BARRIER_LAYOUT_RENDER_TARGET; to_present.LayoutAfter = D3D12_BARRIER_LAYOUT_PRESENT;
+        to_present.pResource = backbuffer.Get(); to_present.Subresources = {0xffffffffu, 0, 0, 0, 0, 0};
+        D3D12_BARRIER_GROUP g1{}; g1.Type = D3D12_BARRIER_TYPE_TEXTURE; g1.NumBarriers = 1; g1.pTextureBarriers = &to_rt;
+        D3D12_BARRIER_GROUP g2{}; g2.Type = D3D12_BARRIER_TYPE_TEXTURE; g2.NumBarriers = 1; g2.pTextureBarriers = &to_present;
+        list7->Barrier(1, &g1);
+        list7->Barrier(1, &g2);
+        Require(list->Close());
+        ID3D12CommandList* lists[]{list.Get()};
+        graphics.queue->ExecuteCommandLists(1, lists);
+        DXGI_PRESENT_PARAMETERS params{};
+        Require(graphics.chain->Present1(0, 0, &params));
+        graphics.Wait();
+        Check(Read(mapping.data->queue_source) == 3 && PresentationQueue(graphics.chain.Get()).Get() == graphics.queue.Get(),
+            "Enhanced Barriers (ID3D12GraphicsCommandList7::Barrier) confirm exact presentation queue");
+      }
+    }
+
+    // 3. CreateSwapChainForComposition hook & target resolution (no OutputWindow).
+    {
+      ComPtr<IDXGIFactory2> comp_factory;
+      Require(CreateDXGIFactory2(0, IID_PPV_ARGS(&comp_factory)));
+      DXGI_SWAP_CHAIN_DESC1 comp_desc{}; comp_desc.Width = 256; comp_desc.Height = 256;
+      comp_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; comp_desc.SampleDesc.Count = 1;
+      comp_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; comp_desc.BufferCount = 2;
+      comp_desc.Scaling = DXGI_SCALING_STRETCH; comp_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+      comp_desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+      ComPtr<IDXGISwapChain1> comp_chain;
+      if (SUCCEEDED(comp_factory->CreateSwapChainForComposition(graphics.queue.Get(), &comp_desc, nullptr, &comp_chain)) && comp_chain) {
+        SwapChainTarget info{};
+        Check(ResolveSwapChainTarget(comp_chain.Get(), graphics.window, info) && info.composition && info.width == 256 && info.height == 256,
+            "ResolveSwapChainTarget recognizes CreateSwapChainForComposition without OutputWindow");
+        Check(PresentationQueue(comp_chain.Get()).Get() == graphics.queue.Get(),
+            "CreateSwapChainForComposition hook binds the real DX12 presentation queue");
+        const LONG calls_before = Read(mapping.data->present_calls);
+        DXGI_PRESENT_PARAMETERS params{};
+        Require(comp_chain->Present1(0, 0, &params));
+        graphics.Wait();
+        Check(Read(mapping.data->present_calls) > calls_before, "CreateSwapChainForComposition Present1 is intercepted");
+      }
+    }
+
+    // 4. Child-HWND DX12 swap chain matches its root game window; unrelated window is rejected.
+    {
+      HWND child = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 320, 240, graphics.window, nullptr, GetModuleHandleW(nullptr), nullptr);
+      HWND unrelated_win = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+      Check(child != nullptr && unrelated_win != nullptr, "child and unrelated test windows created");
+      ComPtr<IDXGIFactory2> f2; Require(CreateDXGIFactory2(0, IID_PPV_ARGS(&f2)));
+      DXGI_SWAP_CHAIN_DESC1 cd{}; cd.Width = 320; cd.Height = 240; cd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      cd.SampleDesc.Count = 1; cd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; cd.BufferCount = 2; cd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+      ComPtr<IDXGISwapChain1> child_chain, other_chain;
+      Require(f2->CreateSwapChainForHwnd(graphics.queue.Get(), child, &cd, nullptr, nullptr, &child_chain));
+      Require(f2->CreateSwapChainForHwnd(graphics.queue.Get(), unrelated_win, &cd, nullptr, nullptr, &other_chain));
+      SwapChainTarget info{};
+      Check(ResolveSwapChainTarget(child_chain.Get(), graphics.window, info) && !info.composition && info.window == child,
+          "ResolveSwapChainTarget matches a child viewport HWND under the root game window");
+      Check(!ResolveSwapChainTarget(other_chain.Get(), graphics.window, info),
+          "ResolveSwapChainTarget rejects an unrelated top-level HWND");
+      const LONG calls_before = Read(mapping.data->present_calls);
+      DXGI_PRESENT_PARAMETERS params{};
+      Require(other_chain->Present1(0, 0, &params));
+      Check(Read(mapping.data->present_calls) == calls_before, "unrelated top-level swap chain Present1 is ignored");
+      Require(child_chain->Present1(0, 0, &params));
+      Check(Read(mapping.data->present_calls) > calls_before, "child-HWND swap chain Present1 is intercepted");
+      graphics.Wait();
+      child_chain.Reset(); other_chain.Reset();
+      DestroyWindow(child); DestroyWindow(unrelated_win);
+    }
+
+    InterlockedExchange(&mapping.data->alive, 0);
+    while (Read(mapping.data->ready) != 0) { Pump(); Sleep(10); }
+    worker.join();
+    Check(result == ERROR_SUCCESS && Read(mapping.data->ready) == 0, "DX12 hook contract test detaches cleanly");
+    graphics.PresentPixel();
+    Check(true, "DX12 swap chain keeps presenting cleanly after detachment");
+  } catch (...) {
+    InterlockedExchange(&mapping.data->alive, 0);
+    while (Read(mapping.data->ready) != 0) { Pump(); Sleep(10); }
+    if (worker.joinable()) worker.join();
+    throw;
+  }
+}
 }
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc == 2 && std::wstring(argv[1]) == L"--protocol-only") {
       ProtocolTests();
       std::cout << "Verified " << checks << " protocol and candidate-layout checks without activating a window.\n";
+      return 0;
+    }
+    if (argc == 3 && std::wstring(argv[1]) == L"--dx12-hooks") {
+      ProtocolTests();
+      Dx12HookContractTests(argv[2]);
+      std::cout << "Verified " << checks << " DX12 hook/barrier/composition/child-HWND checks without requiring foreground focus.\n";
       return 0;
     }
     if (argc >= 4 && std::wstring(argv[1]).starts_with(L"--game-")) {
@@ -739,6 +1059,347 @@ int wmain(int argc, wchar_t** argv) {
       if (blocking_pump) KillTimer(graphics.window, 1);
       if (disable_game_ime && IsWindow(graphics.window)) ImmAssociateContext(graphics.window, original_ime);
       disable_game_ime = false;
+      return 0;
+    }
+    if (argc >= 3 && std::wstring(argv[1]) == L"--benchmark-gpu") {
+      const bool twelve = std::wstring(argv[2]) == L"dx12";
+      const int frames = argc >= 4 ? std::max<int>(60, static_cast<int>(std::wcstol(argv[3], nullptr, 10))) : 240;
+      LARGE_INTEGER freq{}; QueryPerformanceFrequency(&freq);
+      auto to_ms = [&](LONGLONG ticks) { return static_cast<double>(ticks) * 1000.0 / static_cast<double>(freq.QuadPart); };
+      struct Stats { double avg = 0, p95 = 0, p99 = 0; };
+      auto compute = [](std::vector<double> samples) -> Stats {
+        if (samples.empty()) return {};
+        double sum = 0; for (double v : samples) sum += v;
+        std::sort(samples.begin(), samples.end());
+        auto pct = [&](double p) { return samples[std::min(samples.size() - 1, static_cast<size_t>(std::floor(p * static_cast<double>(samples.size() - 1))))]; };
+        return {sum / static_cast<double>(samples.size()), pct(0.95), pct(0.99)};
+      };
+
+      Graphics g(twelve, /*enable_debug=*/false, 1920, 1080, /*flip_dx11=*/true);
+      ShowWindow(g.window, SW_SHOWNOACTIVATE);
+      Pump();
+      if (twelve) {
+        Require(g.chain->SetPrivateDataInterface(kPresentationQueue, g.queue.Get()));
+      }
+      ComPtr<ID3D11Texture2D> back11; ComPtr<ID3D11RenderTargetView> rtv11;
+      ComPtr<ID3D11Query> sync11;
+      ComPtr<ID3D12CommandAllocator> alloc12; ComPtr<ID3D12GraphicsCommandList> list12;
+      ComPtr<ID3D12DescriptorHeap> rtvHeap12; UINT rtvInc = 0;
+      ComPtr<ID3D12Resource> back12[2];
+      if (!twelve) {
+        Require(g.chain->GetBuffer(0, IID_PPV_ARGS(&back11)));
+        Require(g.device11->CreateRenderTargetView(back11.Get(), nullptr, &rtv11));
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        Require(g.device11->CreateQuery(&qd, &sync11));
+      } else {
+        Require(g.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc12)));
+        Require(g.device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc12.Get(), nullptr, IID_PPV_ARGS(&list12)));
+        Require(list12->Close());
+        D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 2;
+        Require(g.device12->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap12)));
+        rtvInc = g.device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        auto handle = rtvHeap12->GetCPUDescriptorHandleForHeapStart();
+        for (UINT i = 0; i < 2; ++i) {
+          Require(g.chain->GetBuffer(i, IID_PPV_ARGS(&back12[i])));
+          g.device12->CreateRenderTargetView(back12[i].Get(), nullptr, handle);
+          handle.ptr += rtvInc;
+        }
+      }
+      auto wait_dx11_gpu = [&]() {
+        g.context11->End(sync11.Get());
+        g.context11->Flush();
+        while (g.context11->GetData(sync11.Get(), nullptr, 0, 0) == S_FALSE) { SwitchToThread(); }
+      };
+      auto wait_dx12_quiet = [&]() {
+        Require(g.queue->Signal(g.fence.Get(), ++g.serial));
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        Require(g.fence->SetEventOnCompletion(g.serial, ev));
+        const auto wr = WaitForSingleObject(ev, 5000);
+        CloseHandle(ev);
+        if (wr != WAIT_OBJECT_0) throw std::runtime_error("DX12 benchmark queue timeout");
+      };
+      Renderer renderer;
+      Mapping mapping;
+      mapping.data->target_window = reinterpret_cast<uint64_t>(g.window);
+      mapping.data->left = 24; mapping.data->top = 24; mapping.data->width = 960; mapping.data->height = 640;
+      mapping.data->opacity = 96; mapping.data->collapsed = 1; mapping.data->visible = 1; mapping.data->interactive = 0;
+      std::vector<unsigned char> frame_buf(960 * 640 * 4, 0xCC);
+      Publish(*mapping.data, frame_buf.data(), 960, 640);
+
+      // Time the exact GPU-synced render + overlay draw work BEFORE Present (isolating overlay cost from DWM VSync bursts),
+      // while still presenting every frame onto the real hardware swapchain.
+      auto step_frame = [&](int idx, bool with_overlay, double* draw_work_ms = nullptr) {
+        Pump();
+        const float color[4]{0.05f, 0.12f, 0.20f + 0.05f * static_cast<float>(idx & 1), 1.0f};
+        LARGE_INTEGER w0{}, w1{};
+        if (!twelve) {
+          QueryPerformanceCounter(&w0);
+          g.context11->ClearRenderTargetView(rtv11.Get(), color);
+          if (with_overlay) Require(renderer.Draw(g.chain.Get(), *mapping.data));
+          wait_dx11_gpu();
+          QueryPerformanceCounter(&w1);
+          Require(g.chain->Present(0, 0));
+        } else {
+          const UINT bi = g.chain->GetCurrentBackBufferIndex();
+          QueryPerformanceCounter(&w0);
+          Require(alloc12->Reset());
+          Require(list12->Reset(alloc12.Get(), nullptr));
+          D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          b.Transition.pResource = back12[bi].Get();
+          b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+          b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+          list12->ResourceBarrier(1, &b);
+          auto h = rtvHeap12->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(bi) * rtvInc;
+          list12->ClearRenderTargetView(h, color, 0, nullptr);
+          std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+          list12->ResourceBarrier(1, &b);
+          Require(list12->Close());
+          ID3D12CommandList* lists[]{list12.Get()};
+          g.queue->ExecuteCommandLists(1, lists);
+          if (with_overlay) Require(renderer.Draw(g.chain.Get(), *mapping.data));
+          wait_dx12_quiet();
+          QueryPerformanceCounter(&w1);
+          Require(g.chain->Present(0, 0));
+        }
+        if (draw_work_ms) *draw_work_ms = to_ms(w1.QuadPart - w0.QuadPart);
+      };
+
+      // 1. Bare baseline (GPU-synced render time per frame, excluding DWM Present stall)
+      for (int i = 0; i < 40; ++i) step_frame(i, false);
+      std::vector<double> bare_s; bare_s.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        double ms = 0; step_frame(i, false, &ms);
+        bare_s.push_back(ms);
+      }
+      const auto bare = compute(bare_s);
+
+      // 2. Floating entry (collapsed 44x44)
+      mapping.data->collapsed = 1;
+      for (int i = 0; i < 40; ++i) step_frame(i, true);
+      std::vector<double> col_s; col_s.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        double ms = 0; step_frame(i, true, &ms);
+        col_s.push_back(ms);
+      }
+      const auto collapsed = compute(col_s);
+
+      // 3. Expanded 960x640 companion with active frame uploads (simulating browsing / video playback)
+      mapping.data->collapsed = 0;
+      for (int i = 0; i < 40; ++i) step_frame(i, true);
+      std::vector<double> exp_s; exp_s.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        if ((i % 2) == 0) {
+          frame_buf[0] = static_cast<unsigned char>(i & 0xFF);
+          Publish(*mapping.data, frame_buf.data(), 960, 640);
+        }
+        double ms = 0; step_frame(i, true, &ms);
+        exp_s.push_back(ms);
+      }
+      const auto expanded = compute(exp_s);
+
+      // 4. Clean 1080p back-buffer capture latency (5 rounds)
+      const std::wstring cap_name = L"Local\\XinGameMate.GpuBenchCap." + std::to_wstring(GetCurrentProcessId());
+      HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+      auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+      std::vector<double> cap_ms;
+      if (cap) {
+        wcsncpy_s(mapping.data->capture_mapping, cap_name.c_str(), _TRUNCATE);
+        for (int round = 0; round < 5; ++round) {
+          const LONG seq = round + 1;
+          std::memset(cap, 0, sizeof(CaptureFrame) - sizeof(cap->pixels));
+          InterlockedExchange(&mapping.data->capture_error, 0);
+          LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+          InterlockedExchange(&mapping.data->capture_request, seq);
+          step_frame(round, true);
+          QueryPerformanceCounter(&t1);
+          if (Read(mapping.data->capture_done) == seq && Read(mapping.data->capture_error) == 0 && cap->width == 1920 && cap->height == 1080) {
+            cap_ms.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+          }
+        }
+        UnmapViewOfFile(cap);
+      }
+      if (cap_map) CloseHandle(cap_map);
+      double cap_avg = 0, cap_max = 0;
+      for (double v : cap_ms) { cap_avg += v; cap_max = std::max(cap_max, v); }
+      if (!cap_ms.empty()) cap_avg /= static_cast<double>(cap_ms.size());
+      renderer.Reset();
+
+      std::cout << std::fixed << std::setprecision(3)
+                << "BENCHMARK_JSON:{\"api\":\"" << (twelve ? "DX12" : "DX11")
+                << "\",\"mode\":\"direct_renderer_hardware\",\"resolution\":\"1920x1080\",\"frames\":" << frames
+                << ",\"bare\":{\"avgMs\":" << bare.avg << ",\"p95Ms\":" << bare.p95 << ",\"p99Ms\":" << bare.p99 << "}"
+                << ",\"collapsed\":{\"avgMs\":" << collapsed.avg << ",\"p95Ms\":" << collapsed.p95 << ",\"p99Ms\":" << collapsed.p99
+                << ",\"deltaAvgMs\":" << (collapsed.avg - bare.avg) << ",\"deltaP99Ms\":" << (collapsed.p99 - bare.p99) << "}"
+                << ",\"expanded\":{\"avgMs\":" << expanded.avg << ",\"p95Ms\":" << expanded.p95 << ",\"p99Ms\":" << expanded.p99
+                << ",\"deltaAvgMs\":" << (expanded.avg - bare.avg) << ",\"deltaP99Ms\":" << (expanded.p99 - bare.p99) << "}"
+                << ",\"capture1080p\":{\"rounds\":" << cap_ms.size() << ",\"avgMs\":" << cap_avg << ",\"maxMs\":" << cap_max << "}}\n";
+      return 0;
+    }
+    if (argc >= 4 && std::wstring(argv[1]) == L"--benchmark") {
+      const bool twelve = std::wstring(argv[2]) == L"dx12";
+      const std::filesystem::path dll_path(argv[3]);
+      const int frames = argc >= 5 ? std::max<int>(60, static_cast<int>(std::wcstol(argv[4], nullptr, 10))) : 240;
+      LARGE_INTEGER freq{}; QueryPerformanceFrequency(&freq);
+      auto to_ms = [&](LONGLONG ticks) { return static_cast<double>(ticks) * 1000.0 / static_cast<double>(freq.QuadPart); };
+      struct Stats { double avg = 0, p95 = 0, p99 = 0; };
+      auto compute = [](std::vector<double> samples) -> Stats {
+        if (samples.empty()) return {};
+        double sum = 0; for (double v : samples) sum += v;
+        std::sort(samples.begin(), samples.end());
+        auto pct = [&](double p) { return samples[std::min(samples.size() - 1, static_cast<size_t>(std::floor(p * static_cast<double>(samples.size() - 1))))]; };
+        return {sum / static_cast<double>(samples.size()), pct(0.95), pct(0.99)};
+      };
+
+      Graphics g(twelve, /*enable_debug=*/false, 1920, 1080);
+      ShowWindow(g.window, SW_SHOWNOACTIVATE);
+      Pump();
+      // Prepare fast per-frame clear resources (no readback stalls, no debug layer).
+      ComPtr<ID3D11Texture2D> back11; ComPtr<ID3D11RenderTargetView> rtv11;
+      ComPtr<ID3D12CommandAllocator> alloc12; ComPtr<ID3D12GraphicsCommandList> list12;
+      ComPtr<ID3D12DescriptorHeap> rtvHeap12; UINT rtvInc = 0;
+      ComPtr<ID3D12Resource> back12[2];
+      if (!twelve) {
+        Require(g.chain->GetBuffer(0, IID_PPV_ARGS(&back11)));
+        Require(g.device11->CreateRenderTargetView(back11.Get(), nullptr, &rtv11));
+      } else {
+        Require(g.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc12)));
+        Require(g.device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc12.Get(), nullptr, IID_PPV_ARGS(&list12)));
+        Require(list12->Close());
+        D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 2;
+        Require(g.device12->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap12)));
+        rtvInc = g.device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        auto handle = rtvHeap12->GetCPUDescriptorHandleForHeapStart();
+        for (UINT i = 0; i < 2; ++i) {
+          Require(g.chain->GetBuffer(i, IID_PPV_ARGS(&back12[i])));
+          g.device12->CreateRenderTargetView(back12[i].Get(), nullptr, handle);
+          handle.ptr += rtvInc;
+        }
+      }
+      auto render_frame = [&](int idx) {
+        Pump();
+        const float color[4]{0.05f, 0.12f, 0.20f + 0.05f * static_cast<float>(idx & 1), 1.0f};
+        if (!twelve) {
+          g.context11->ClearRenderTargetView(rtv11.Get(), color);
+          Require(g.chain->Present(0, 0));
+          g.context11->Flush();
+        } else {
+          const UINT bi = g.chain->GetCurrentBackBufferIndex();
+          Require(alloc12->Reset());
+          Require(list12->Reset(alloc12.Get(), nullptr));
+          D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          b.Transition.pResource = back12[bi].Get();
+          b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+          b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+          list12->ResourceBarrier(1, &b);
+          auto h = rtvHeap12->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(bi) * rtvInc;
+          list12->ClearRenderTargetView(h, color, 0, nullptr);
+          std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+          list12->ResourceBarrier(1, &b);
+          Require(list12->Close());
+          ID3D12CommandList* lists[]{list12.Get()};
+          g.queue->ExecuteCommandLists(1, lists);
+          Require(g.chain->Present(0, 0));
+          g.Wait();
+        }
+      };
+
+      // 1. Bare baseline (no overlay DLL loaded)
+      for (int i = 0; i < 30; ++i) render_frame(i);
+      std::vector<double> bare_samples; bare_samples.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+        render_frame(i);
+        QueryPerformanceCounter(&t1);
+        bare_samples.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+      }
+      const auto bare = compute(bare_samples);
+
+      // Load overlay DLL and attach to existing swapchain (late-attach!)
+      HMODULE mod = LoadLibraryW(dll_path.c_str());
+      if (!mod) throw std::runtime_error("benchmark failed to load overlay dll");
+      const auto start_fn = reinterpret_cast<DWORD(WINAPI*)(void*)>(GetProcAddress(mod, "StartOverlay"));
+      if (!start_fn) throw std::runtime_error("StartOverlay export missing");
+      Mapping mapping;
+      mapping.data->target_window = reinterpret_cast<uint64_t>(g.window);
+      mapping.data->left = 24; mapping.data->top = 24; mapping.data->width = 960; mapping.data->height = 640;
+      mapping.data->opacity = 96; mapping.data->collapsed = 1; mapping.data->visible = 1; mapping.data->interactive = 0;
+      std::vector<unsigned char> frame_buf(960 * 640 * 4, 0xCC);
+      Publish(*mapping.data, frame_buf.data(), 960, 640);
+      std::thread worker([&] { start_fn(const_cast<wchar_t*>(mapping.name.c_str())); });
+      for (int i = 0; i < 400 && Read(mapping.data->ready) == 0; ++i) { render_frame(i); Sleep(5); }
+      for (int i = 0; i < 40; ++i) render_frame(i);
+      if (Read(mapping.data->presents) == 0) {
+        mapping.data->alive = 0; worker.join();
+        throw std::runtime_error("benchmark overlay never presented (api=" + std::to_string(Read(mapping.data->api)) + ")");
+      }
+
+      // 2. Floating entry (collapsed 44x44)
+      std::vector<double> collapsed_samples; collapsed_samples.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+        render_frame(i);
+        QueryPerformanceCounter(&t1);
+        collapsed_samples.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+      }
+      const auto collapsed = compute(collapsed_samples);
+
+      // 3. Expanded 960x640 companion with active frame uploads (simulating browsing / video companion)
+      mapping.data->collapsed = 0;
+      for (int i = 0; i < 30; ++i) render_frame(i);
+      std::vector<double> expanded_samples; expanded_samples.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        if ((i % 2) == 0) {
+          frame_buf[0] = static_cast<unsigned char>(i & 0xFF);
+          Publish(*mapping.data, frame_buf.data(), 960, 640);
+        }
+        LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+        render_frame(i);
+        QueryPerformanceCounter(&t1);
+        expanded_samples.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+      }
+      const auto expanded = compute(expanded_samples);
+
+      // 4. Clean 1080p back-buffer capture latency (5 rounds)
+      const std::wstring cap_name = L"Local\\XinGameMate.BenchCap." + std::to_wstring(GetCurrentProcessId());
+      HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+      auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+      std::vector<double> cap_ms;
+      if (cap) {
+        wcsncpy_s(mapping.data->capture_mapping, cap_name.c_str(), _TRUNCATE);
+        for (int round = 0; round < 5; ++round) {
+          const LONG seq = round + 1;
+          std::memset(cap, 0, sizeof(CaptureFrame) - sizeof(cap->pixels));
+          InterlockedExchange(&mapping.data->capture_error, 0);
+          LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+          InterlockedExchange(&mapping.data->capture_request, seq);
+          for (int step = 0; step < 30 && Read(mapping.data->capture_done) != seq; ++step) render_frame(step);
+          QueryPerformanceCounter(&t1);
+          if (Read(mapping.data->capture_done) == seq && Read(mapping.data->capture_error) == 0 && cap->width == 1920 && cap->height == 1080) {
+            cap_ms.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+          }
+        }
+        UnmapViewOfFile(cap);
+      }
+      if (cap_map) CloseHandle(cap_map);
+      double cap_avg = 0, cap_max = 0;
+      for (double v : cap_ms) { cap_avg += v; cap_max = std::max(cap_max, v); }
+      if (!cap_ms.empty()) cap_avg /= static_cast<double>(cap_ms.size());
+
+      mapping.data->alive = 0;
+      while (Read(mapping.data->ready) != 0) { Pump(); Sleep(5); }
+      worker.join();
+
+      std::cout << std::fixed << std::setprecision(3)
+                << "BENCHMARK_JSON:{\"api\":\"" << (twelve ? "DX12" : "DX11")
+                << "\",\"resolution\":\"1920x1080\",\"frames\":" << frames
+                << ",\"bare\":{\"avgMs\":" << bare.avg << ",\"p95Ms\":" << bare.p95 << ",\"p99Ms\":" << bare.p99 << "}"
+                << ",\"collapsed\":{\"avgMs\":" << collapsed.avg << ",\"p95Ms\":" << collapsed.p95 << ",\"p99Ms\":" << collapsed.p99
+                << ",\"deltaAvgMs\":" << (collapsed.avg - bare.avg) << ",\"deltaP99Ms\":" << (collapsed.p99 - bare.p99) << "}"
+                << ",\"expanded\":{\"avgMs\":" << expanded.avg << ",\"p95Ms\":" << expanded.p95 << ",\"p99Ms\":" << expanded.p99
+                << ",\"deltaAvgMs\":" << (expanded.avg - bare.avg) << ",\"deltaP99Ms\":" << (expanded.p99 - bare.p99) << "}"
+                << ",\"capture1080p\":{\"rounds\":" << cap_ms.size() << ",\"avgMs\":" << cap_avg << ",\"maxMs\":" << cap_max << "}}\n";
       return 0;
     }
     ProtocolTests();

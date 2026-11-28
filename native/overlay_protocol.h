@@ -2,14 +2,17 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 6;
+constexpr uint32_t kProtocol = 7;
 constexpr int kMaxWidth = 2048;
 constexpr int kMaxHeight = 1536;
+constexpr int kCaptureMaxEdge = 1920;
+constexpr size_t kCaptureBufferBytes = static_cast<size_t>(kCaptureMaxEdge) * kCaptureMaxEdge * 4;
 constexpr unsigned kInputCapacity = 128;
 constexpr UINT kImeUpdate = WM_APP + 41;
 constexpr UINT kImeCommit = WM_APP + 42;
@@ -59,7 +62,7 @@ struct Shared {
   volatile LONG dropped_inputs = 0;
   volatile LONG presents = 0;
   volatile LONG present_calls = 0;
-  volatile LONG queue_source = 0; // 1: creation/resize, 2: observed inside this chain's Present.
+  volatile LONG queue_source = 0; // 1: creation/resize, 2: observed inside this chain's Present, 3: observed via exact backbuffer barrier.
   volatile LONG queue_pending = 0;
   volatile LONG vulkan_runtime = 0;
   volatile LONG vulkan_layer = 0;
@@ -90,10 +93,130 @@ struct Shared {
   volatile LONG ime_candidate_bytes = 0;
   volatile LONG candidate_lock = 0;
   volatile LONG candidate_frame = 0;
+  volatile LONG capture_request = 0;
+  volatile LONG capture_done = 0;
+  volatile LONG capture_error = 0;
+  volatile LONG capture_width = 0;
+  volatile LONG capture_height = 0;
+  wchar_t capture_mapping[96]{};
   Candidates candidates;
   Input inputs[kInputCapacity]{};
   unsigned char pixels[static_cast<size_t>(kMaxWidth) * kMaxHeight * 4]{};
 };
+
+// On-demand temporary mapping created only while fulfilling a single clean game-frame capture.
+struct CaptureFrame {
+  uint32_t magic = kMagic;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t reserved = 0;
+  unsigned char pixels[kCaptureBufferBytes]{};
+};
+
+enum class CapturePixelFormat {
+  Bgra8 = 0,
+  Rgba8 = 1,
+  Rgb10A2 = 2,
+  Rgba16F = 3,
+};
+
+inline float HalfToFloat(uint16_t h) {
+  const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  const uint32_t mant = h & 0x03FFu;
+  uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) bits = sign;
+    else {
+      uint32_t m = mant;
+      int e = -14;
+      while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+      m &= 0x03FFu;
+      bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+inline unsigned char LinearToSrgbByte(float v) {
+  if (!(v > 0.0f)) return 0;
+  // Soft Reinhard tone-map for scRGB values > 1.0 so HDR games stay legible.
+  if (v > 1.0f) v = v / (1.0f + v * 0.5f);
+  v = std::clamp(v, 0.0f, 1.0f);
+  const float s = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+  return static_cast<unsigned char>(std::clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+inline bool WriteCaptureFrame(const wchar_t* mapping_name, const void* src_data, int src_width, int src_height,
+                              size_t src_pitch, CapturePixelFormat format, int& out_width, int& out_height) {
+  if (!mapping_name || !mapping_name[0] || !src_data || src_width <= 0 || src_height <= 0) return false;
+  HANDLE map = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mapping_name);
+  if (!map) return false;
+  auto* frame = static_cast<CaptureFrame*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(CaptureFrame)));
+  if (!frame) { CloseHandle(map); return false; }
+
+  int dst_w = src_width;
+  int dst_h = src_height;
+  if (dst_w > kCaptureMaxEdge || dst_h > kCaptureMaxEdge) {
+    const double scale = static_cast<double>(kCaptureMaxEdge) / static_cast<double>(std::max(dst_w, dst_h));
+    dst_w = std::max(1, static_cast<int>(dst_w * scale + 0.5));
+    dst_h = std::max(1, static_cast<int>(dst_h * scale + 0.5));
+  }
+
+  const auto* base = static_cast<const unsigned char*>(src_data);
+  const auto read_bgra = [&](int sx, int sy, unsigned char* dst) {
+    const unsigned char* row = base + static_cast<size_t>(sy) * src_pitch;
+    if (format == CapturePixelFormat::Bgra8) {
+      const unsigned char* p = row + static_cast<size_t>(sx) * 4;
+      dst[0] = p[0]; dst[1] = p[1]; dst[2] = p[2]; dst[3] = 255;
+    } else if (format == CapturePixelFormat::Rgba8) {
+      const unsigned char* p = row + static_cast<size_t>(sx) * 4;
+      dst[0] = p[2]; dst[1] = p[1]; dst[2] = p[0]; dst[3] = 255;
+    } else if (format == CapturePixelFormat::Rgb10A2) {
+      uint32_t v = 0;
+      std::memcpy(&v, row + static_cast<size_t>(sx) * 4, 4);
+      dst[2] = static_cast<unsigned char>(((v) & 0x3FFu) * 255u / 1023u);
+      dst[1] = static_cast<unsigned char>(((v >> 10) & 0x3FFu) * 255u / 1023u);
+      dst[0] = static_cast<unsigned char>(((v >> 20) & 0x3FFu) * 255u / 1023u);
+      dst[3] = 255;
+    } else {
+      uint16_t h[4]{};
+      std::memcpy(h, row + static_cast<size_t>(sx) * 8, 8);
+      dst[2] = LinearToSrgbByte(HalfToFloat(h[0]));
+      dst[1] = LinearToSrgbByte(HalfToFloat(h[1]));
+      dst[0] = LinearToSrgbByte(HalfToFloat(h[2]));
+      dst[3] = 255;
+    }
+  };
+
+  for (int dy = 0; dy < dst_h; ++dy) {
+    const int sy = dst_h == src_height ? dy : std::min(src_height - 1, static_cast<int>((static_cast<int64_t>(dy) * src_height) / dst_h));
+    unsigned char* dst_row = frame->pixels + static_cast<size_t>(dy) * static_cast<size_t>(dst_w) * 4;
+    if (dst_w == src_width && format == CapturePixelFormat::Bgra8) {
+      std::memcpy(dst_row, base + static_cast<size_t>(sy) * src_pitch, static_cast<size_t>(dst_w) * 4);
+      for (int x = 0; x < dst_w; ++x) dst_row[x * 4 + 3] = 255;
+    } else {
+      for (int dx = 0; dx < dst_w; ++dx) {
+        const int sx = dst_w == src_width ? dx : std::min(src_width - 1, static_cast<int>((static_cast<int64_t>(dx) * src_width) / dst_w));
+        read_bgra(sx, sy, dst_row + static_cast<size_t>(dx) * 4);
+      }
+    }
+  }
+  frame->magic = kMagic;
+  frame->width = static_cast<uint32_t>(dst_w);
+  frame->height = static_cast<uint32_t>(dst_h);
+  UnmapViewOfFile(frame);
+  CloseHandle(map);
+  out_width = dst_w;
+  out_height = dst_h;
+  return true;
+}
 
 inline LONG Read(volatile LONG& value) { return InterlockedCompareExchange(&value, 0, 0); }
 inline bool ReadCandidates(Shared& shared, Candidates& result, LONG* frame = nullptr) {

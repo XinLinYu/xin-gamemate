@@ -20,9 +20,9 @@ void Require(VkResult result) { if (result != VK_SUCCESS) throw result; }
   X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateSampler) X(DestroySampler) \
   X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) \
   X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) \
-  X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
+  X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
   X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) \
-  X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor) X(CmdBindVertexBuffers) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDraw)
+  X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor) X(CmdBindVertexBuffers) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDraw)
 struct Instance {
   VkInstance handle = VK_NULL_HANDLE;
   PFN_vkGetInstanceProcAddr next = nullptr;
@@ -47,6 +47,12 @@ struct Device {
     for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
       if ((bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) return i;
     throw VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+  uint32_t MemoryReadback(uint32_t bits) {
+    constexpr VkMemoryPropertyFlags kCached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+      if ((bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & kCached) == kCached) return i;
+    return Memory(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   }
   void LoaderData(void* object) { if (set_loader_data) Require(set_loader_data(handle, object)); else *reinterpret_cast<void**>(object) = Key(handle); }
 };
@@ -264,6 +270,129 @@ struct Swap {
     // Mark the texture only after submission, not merely after recording.
     return true;
   }
+  // Captures the clean swapchain image BEFORE overlay rendering. Returns true if wait_semaphores were consumed.
+  bool CaptureCleanFrame(VkQueue queue, uint32_t index, Shared& shared, LONG request_id,
+                         uint32_t wait_count, const VkSemaphore* waits) {
+    auto& d = *owner;
+    CapturePixelFormat capture_fmt = CapturePixelFormat::Bgra8;
+    size_t bpp = 4;
+    switch (format) {
+      case VK_FORMAT_B8G8R8A8_UNORM:
+      case VK_FORMAT_B8G8R8A8_SRGB:
+        capture_fmt = CapturePixelFormat::Bgra8; bpp = 4; break;
+      case VK_FORMAT_R8G8B8A8_UNORM:
+      case VK_FORMAT_R8G8B8A8_SRGB:
+        capture_fmt = CapturePixelFormat::Rgba8; bpp = 4; break;
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        capture_fmt = CapturePixelFormat::Rgb10A2; bpp = 4; break;
+      case VK_FORMAT_R16G16B16A16_SFLOAT:
+        capture_fmt = CapturePixelFormat::Rgba16F; bpp = 8; break;
+      default:
+        InterlockedExchange(&shared.capture_width, 0);
+        InterlockedExchange(&shared.capture_height, 0);
+        InterlockedExchange(&shared.capture_error, static_cast<LONG>(VK_ERROR_FORMAT_NOT_SUPPORTED));
+        InterlockedExchange(&shared.capture_done, request_id);
+        return false;
+    }
+    if (!(usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !d.CmdCopyImageToBuffer || index >= images.size() || !extent.width || !extent.height) {
+      InterlockedExchange(&shared.capture_width, 0);
+      InterlockedExchange(&shared.capture_height, 0);
+      InterlockedExchange(&shared.capture_error, static_cast<LONG>(VK_ERROR_FEATURE_NOT_PRESENT));
+      InterlockedExchange(&shared.capture_done, request_id);
+      return false;
+    }
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    bool consumed_waits = false;
+    LONG err = 0;
+    int out_w = 0, out_h = 0;
+    const auto cleanup = [&]() {
+      if (mapped && mem) d.UnmapMemory(d.handle, mem);
+      if (fence) d.DestroyFence(d.handle, fence, nullptr);
+      if (cmd && commands && d.FreeCommandBuffers) d.FreeCommandBuffers(d.handle, commands, 1, &cmd);
+      if (buf) d.DestroyBuffer(d.handle, buf, nullptr);
+      if (mem) d.FreeMemory(d.handle, mem, nullptr);
+    };
+    try {
+      const VkDeviceSize byte_size = static_cast<VkDeviceSize>(extent.width) * extent.height * bpp;
+      VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+      bci.size = byte_size;
+      bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      Require(d.CreateBuffer(d.handle, &bci, nullptr, &buf));
+      VkMemoryRequirements reqs{};
+      d.GetBufferMemoryRequirements(d.handle, buf, &reqs);
+      VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      mai.allocationSize = reqs.size;
+      mai.memoryTypeIndex = d.MemoryReadback(reqs.memoryTypeBits);
+      Require(d.AllocateMemory(d.handle, &mai, nullptr, &mem));
+      Require(d.BindBufferMemory(d.handle, buf, mem, 0));
+
+      VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+      cbai.commandPool = commands; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
+      Require(d.AllocateCommandBuffers(d.handle, &cbai, &cmd));
+      d.LoaderData(cmd);
+
+      VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      Require(d.CreateFence(d.handle, &fci, nullptr, &fence));
+
+      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      Require(d.BeginCommandBuffer(cmd, &bi));
+
+      VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+      to_src.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+      to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      to_src.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+      to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      to_src.srcQueueFamilyIndex = to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_src.image = images[index];
+      to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+
+      VkBufferImageCopy region{};
+      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.imageExtent = {extent.width, extent.height, 1};
+      d.CmdCopyImageToBuffer(cmd, images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &region);
+
+      VkImageMemoryBarrier to_present = to_src;
+      to_present.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      to_present.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+      d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_present);
+      Require(d.EndCommandBuffer(cmd));
+
+      std::vector<VkPipelineStageFlags> stages(wait_count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+      VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      submit.waitSemaphoreCount = wait_count;
+      submit.pWaitSemaphores = wait_count ? waits : nullptr;
+      submit.pWaitDstStageMask = wait_count ? stages.data() : nullptr;
+      submit.commandBufferCount = 1;
+      submit.pCommandBuffers = &cmd;
+      Require(d.QueueSubmit(queue, 1, &submit, fence));
+      consumed_waits = true;
+      Require(d.WaitForFences(d.handle, 1, &fence, VK_TRUE, 1000000000));
+
+      Require(d.MapMemory(d.handle, mem, 0, byte_size, 0, &mapped));
+      const bool wrote = WriteCaptureFrame(shared.capture_mapping, mapped,
+          static_cast<int>(extent.width), static_cast<int>(extent.height),
+          static_cast<size_t>(extent.width) * bpp, capture_fmt, out_w, out_h);
+      if (!wrote) err = E_HANDLE;
+    } catch (VkResult r) {
+      err = static_cast<LONG>(r < 0 ? r : E_FAIL);
+    } catch (...) {
+      err = E_FAIL;
+    }
+    cleanup();
+    InterlockedExchange(&shared.capture_width, err == 0 ? out_w : 0);
+    InterlockedExchange(&shared.capture_height, err == 0 ? out_h : 0);
+    InterlockedExchange(&shared.capture_error, err);
+    InterlockedExchange(&shared.capture_done, request_id);
+    return consumed_waits;
+  }
 };
 struct FrameLease { Shared* shared = BeginVulkanFrame(); ~FrameLease() { EndVulkanFrame(); } };
 struct PresentationLease {
@@ -354,8 +483,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice handle, const VkSwa
   const auto state = FindDevice(handle); auto create = *info;
   VkSurfaceCapabilitiesKHR capabilities{};
   const auto surface = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(state->instance->next(state->instance->handle, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-  if (surface && surface(state->physical, info->surface, &capabilities) == VK_SUCCESS && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) create.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-  const auto result = state->CreateSwapchainKHR(handle, &create, allocator, output); if (result != VK_SUCCESS) return result;
+  const bool added_transfer_src = surface && surface(state->physical, info->surface, &capabilities) == VK_SUCCESS &&
+      !(info->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+  if (surface && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) create.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  if (added_transfer_src) create.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  VkResult result = state->CreateSwapchainKHR(handle, &create, allocator, output);
+  if (result != VK_SUCCESS && added_transfer_src) {
+    create.imageUsage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    result = state->CreateSwapchainKHR(handle, &create, allocator, output);
+  }
+  if (result != VK_SUCCESS) return result;
   try {
   auto swap = std::make_shared<Swap>(state.get()); swap->handle = *output; swap->format = info->imageFormat; swap->extent = info->imageExtent; swap->usage = create.imageUsage; swap->flags = info->flags; swap->sharing = info->imageSharingMode;
   if (info->queueFamilyIndexCount && info->pQueueFamilyIndices) swap->sharing_families.assign(info->pQueueFamilyIndices, info->pQueueFamilyIndices + info->queueFamilyIndexCount);
@@ -373,6 +510,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
   std::lock_guard render(device->render);
   PresentationLease presentation_scope;
   VkPresentInfoKHR present = *info; VkSemaphore last_signal = VK_NULL_HANDLE;
+  bool consumed_initial_waits = false;
   std::shared_ptr<Swap> drawing;
   try {
     for (uint32_t i = 0; i < info->swapchainCount; ++i) {
@@ -388,19 +526,29 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
       if (found_queue == device->queues.end()) throw VK_ERROR_FEATURE_NOT_PRESENT;
       const auto family = found_queue->second;
       InterlockedIncrement(&shared->present_calls); InterlockedExchange(&shared->api, 100); swap->Initialize(family);
+      const LONG capture_req = Read(shared->capture_request);
+      if (capture_req != 0 && capture_req != Read(shared->capture_done)) {
+        const uint32_t cap_wait_count = last_signal ? 1 : (consumed_initial_waits ? 0 : info->waitSemaphoreCount);
+        const auto cap_waits = last_signal ? &last_signal : (consumed_initial_waits ? nullptr : info->pWaitSemaphores);
+        if (swap->CaptureCleanFrame(queue, info->pImageIndices[i], *shared, capture_req, cap_wait_count, cap_waits)) {
+          last_signal = VK_NULL_HANDLE;
+          consumed_initial_waits = true;
+        }
+      }
       if (!swap->Record(info->pImageIndices[i], *shared)) continue;
       auto& frame = swap->frames[info->pImageIndices[i]];
-      const uint32_t wait_count = last_signal ? 1 : info->waitSemaphoreCount;
-      const auto waits = last_signal ? &last_signal : info->pWaitSemaphores;
+      const uint32_t wait_count = last_signal ? 1 : (consumed_initial_waits ? 0 : info->waitSemaphoreCount);
+      const auto waits = last_signal ? &last_signal : (consumed_initial_waits ? nullptr : info->pWaitSemaphores);
       std::vector<VkPipelineStageFlags> stages(wait_count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
       VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO}; submit.waitSemaphoreCount = wait_count; submit.pWaitSemaphores = waits; submit.pWaitDstStageMask = stages.data(); submit.commandBufferCount = 1; submit.pCommandBuffers = &frame.command; submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &frame.complete;
       Require(device->ResetFences(device->handle, 1, &frame.fence)); Require(device->QueueSubmit(queue, 1, &submit, frame.fence));
-      last_signal = frame.complete; frame.texture.uploaded = true; frame.generation = frame.recorded_generation; frame.candidate_generation = frame.recorded_candidate_generation;
+      last_signal = frame.complete; consumed_initial_waits = true; frame.texture.uploaded = true; frame.generation = frame.recorded_generation; frame.candidate_generation = frame.recorded_candidate_generation;
       InterlockedExchange(&shared->api, 100); InterlockedExchange(&shared->fullscreen, swap->exclusive ? 1 : 0); InterlockedIncrement(&shared->presents);
     }
   } catch (VkResult result) { if (drawing) drawing->failed = true; InterlockedExchange(&shared->render_error, static_cast<LONG>(result < 0 ? result : E_FAIL)); }
     catch (...) { if (drawing) drawing->failed = true; InterlockedExchange(&shared->render_error, E_FAIL); }
   if (last_signal) { present.waitSemaphoreCount = 1; present.pWaitSemaphores = &last_signal; }
+  else if (consumed_initial_waits) { present.waitSemaphoreCount = 0; present.pWaitSemaphores = nullptr; }
   // pNext, pResults, swapchains and their original image indices are preserved.
   return device->QueuePresentKHR(queue, &present);
 }

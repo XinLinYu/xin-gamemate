@@ -57,7 +57,7 @@ int wmain(int argc, wchar_t** argv) {
     library->Import({a.id}, "Same title"); library->Import({b.id}, "Same title"); library->Import({launcher.id});
     library->data().WriteEntry(a.id, "records", "A records"); library->data().WriteEntry(b.id, "records", "B records");
     gamemate::GameSessions sessions(library);
-    auto state = [&](const std::string& id) { for (const auto& item : sessions.States()) if (item.id == id) return item; throw std::runtime_error("Missing session"); };
+    auto state = [&](const std::string& id) { for (const auto& item : sessions.States()) if (item.id == id) return item; throw std::runtime_error("Missing session: " + sessions.error()); };
     sessions.Refresh();
     check(state(a.id).status == "unconfirmed", "absence of evidence is not a running game");
     sessions.Reveal(a.id); sessions.SetPage(a.id, "search");

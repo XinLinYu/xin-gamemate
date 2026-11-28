@@ -11,6 +11,13 @@
 
 Vulkan 配置位于本机资料目录下的 `vulkan/`。启用范围只包含已导入、实际识别或玩家确认过的程序，不扫描安装目录下所有 exe 作为注入白名单。已有可写用户配置采用定向合并并保留原文备份，删除条目时撤销自己的启用段；无法安全合并时，游戏详情显示原因，DXGI 功能不因此停止。设置与生命周期取舍见 [ADR 0008](adr/0008-scoped-vulkan-loader-layer.md)。
 
+## 2026-11-27：`v1.0-2` 兼容阶段 1（DX12 晚接入、多覆盖层共存与 Agility SDK）
+
+- **多 vtable 槽位分派与热补丁链共存**：`overlay_hook.cpp` 改为 8 槽位去重分派，覆盖 DX11／DX12 的 `CreateSwapChain`、`CreateSwapChainForHwnd`、`CreateSwapChainForComposition` 及 `CreateDXGIFactory2` 现代工厂；当目标入口已被 Steam `gameoverlayrenderer64.dll` 等前置覆盖层以 `EB F9` 热补丁挂钩导致 `MH_ERROR_UNSUPPORTED_FUNCTION` 时，安全沿跳转链（`EB` / `E9` / `FF 25`）串联挂钩。同步支持子窗口视口（`GetAncestor(..., GA_ROOT)`）与无 `OutputWindow` 的 DirectComposition 交换链（`overlay_renderer.h` `ResolveSwapChainTarget`）。
+- **DX12 后缓冲区精确 Barrier 溯源（`queue_source = 3`）与 Agility SDK 动态探测**：同时挂钩传统 `ID3D12GraphicsCommandList::ResourceBarrier`（`-> PRESENT`）与 Enhanced Barriers `ID3D12GraphicsCommandList7::Barrier`（`-> LAYOUT_PRESENT`），按当前后缓冲区精确指针与同设备校验确认唯一 Direct 队列，保留“多队列歧义拒绝猜测、无关队列绝不误用”边界；首次见到来自应用本地 `D3D12Core.dll`（如 `ID3D12SDKConfiguration1::CreateDeviceFactory`）的新 `ID3D12Device` vtable 时按需补挂该设备对应的队列与命令列表钩子。
+- **诊断快照落盘**：`OverlaySession::LogState` 完整输出 `api`、`present_calls`、`presents`、`queue_source`、`queue_pending`、`render_error`；`OverlaySession::Stop()` 退出前记录 `overlay.stopped`，等待态指标变化时记录 `overlay.waiting_updated`。
+- **硬件合约与回归入口**：新增 CTest 套件 `native_overlay_dx12_hooks`（`overlay_tests --dx12-hooks <dll>`），在真实 D3D12 硬件与 D3D12 Debug Layer 启用下通过 46 项检查，无需前台焦点即可验证传统与 Enhanced Barriers `queue_source = 3`、`CreateSwapChainForComposition`、子窗口交换链与热补丁跳转解析；真实游戏（《Slay the Spire 2》等）与交互桌面像素回读套件 `native_overlay` 仍由用户本机验收。
+
 ## 2026-11-05：已完成的通用链路修复
 
 - DXGI 同时接入 `Present`／`Present1`、`ResizeBuffers`／`ResizeBuffers1`。DX12 已有交换链从目标真实 Present 调用栈观察唯一、同设备 Direct 队列，不使用最近提交队列；无关队列不参与推断。普通缩放后重新确认，`ResizeBuffers1` 的轮换队列按后缓冲区关联，替代交换链创建前释放覆盖资源。

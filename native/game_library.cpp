@@ -46,7 +46,9 @@ std::string NewId() {
 }
 
 std::string Identity(const std::filesystem::path& path) {
-  auto canonical = std::filesystem::weakly_canonical(path).wstring();
+  std::error_code ec;
+  const auto resolved = std::filesystem::weakly_canonical(path, ec);
+  auto canonical = (ec ? path.lexically_normal() : resolved).wstring();
   std::transform(canonical.begin(), canonical.end(), canonical.begin(), towlower);
   return Utf8(canonical);
 }
@@ -505,6 +507,7 @@ void GameLibrary::Remove(const std::string& id) {
     std::error_code error;
     for (const auto* extension : {".jpg", ".png"}) { std::filesystem::remove(data_ / L"covers" / (entry.id + extension), error); if (error) Log("library.cover_cleanup_failed", error.value()); }
   }
+  storage_->RemoveGameAttachments(id);
 }
 
 std::vector<ProcessBinding> GameLibrary::ProcessBindings() {

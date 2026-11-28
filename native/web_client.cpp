@@ -27,6 +27,7 @@ std::string SearchUrl(const std::string& source, const std::string& query) {
   if (source == "google") return "https://www.google.com/search?q=" + encoded;
   if (source == "bilibili") return "https://search.bilibili.com/all?keyword=" + encoded;
   if (source == "youtube") return "https://www.youtube.com/results?search_query=" + encoded;
+  if (source == "xiaoheihe") return "https://www.xiaoheihe.cn/app/search/list?q=" + encoded;
   return {};
 }
 int ClampGuideZoomPercent(int percent) {

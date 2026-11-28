@@ -57,6 +57,13 @@ int main() {
         check(!gamemate::IsOfficialProviderBaseUrl(id, "https://custom-proxy.example.com/v1"), "custom proxy recognized as non-official");
       }
       check(gamemate::IsOfficialProviderBaseUrl("qwen", "https://dashscope-intl.aliyuncs.com/"), "Qwen Singapore region recognized as official");
+      const auto* glm_spec = gamemate::FindProviderSpec("glm");
+      const auto* qwen_spec = gamemate::FindProviderSpec("qwen");
+      bool has_glm_vision = false, has_qwen_vision = false;
+      for (const auto& m : glm_spec->recommended_models) if (m.id == "glm-4.5v" || m.id == "glm-4v-plus") has_glm_vision = true;
+      for (const auto& m : qwen_spec->recommended_models) if (m.id == "qwen-vl-max" || m.id == "qwen-vl-plus") has_qwen_vision = true;
+      check(has_glm_vision, "GLM catalog exposes official vision model presets");
+      check(has_qwen_vision, "Qwen catalog exposes official vision model presets");
       check(gamemate::FindProviderSpec("unknown") == nullptr, "unknown provider returns null");
     }
 

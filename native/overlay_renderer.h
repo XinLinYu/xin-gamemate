@@ -27,6 +27,31 @@ inline void ClearPresentationQueues(IDXGISwapChain* chain) {
   for (UINT i = 0; i < std::min(count, static_cast<UINT>(DXGI_MAX_SWAP_CHAIN_BUFFERS)); ++i) chain->SetPrivateDataInterface(PresentationQueueKey(i), nullptr);
   chain->SetPrivateData(kPresentationQueueCount, 0, nullptr); chain->SetPrivateDataInterface(kPresentationQueue, nullptr);
 }
+struct SwapChainTarget {
+  HWND window = nullptr;
+  UINT width = 0;
+  UINT height = 0;
+  bool composition = false;
+};
+inline bool ResolveSwapChainTarget(IDXGISwapChain* chain, HWND target_window, SwapChainTarget& out) {
+  if (!chain || !target_window) return false;
+  DXGI_SWAP_CHAIN_DESC desc{};
+  if (SUCCEEDED(chain->GetDesc(&desc)) && desc.OutputWindow) {
+    const bool matches = desc.OutputWindow == target_window || GetAncestor(desc.OutputWindow, GA_ROOT) == target_window;
+    if (!matches || !desc.BufferDesc.Width || !desc.BufferDesc.Height) return false;
+    out = {desc.OutputWindow, desc.BufferDesc.Width, desc.BufferDesc.Height, false};
+    return true;
+  }
+  // CreateSwapChainForComposition has no OutputWindow (GetDesc either fails or returns OutputWindow == nullptr).
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
+  DXGI_SWAP_CHAIN_DESC1 desc1{};
+  if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1))) && SUCCEEDED(chain1->GetDesc1(&desc1)) &&
+      desc1.Width >= 128 && desc1.Height >= 128 && IsWindow(target_window)) {
+    out = {target_window, desc1.Width, desc1.Height, true};
+    return true;
+  }
+  return false;
+}
 class Renderer {
  public:
   HRESULT Draw(IDXGISwapChain* chain, Shared& shared);
@@ -34,6 +59,7 @@ class Renderer {
  private:
   HRESULT Initialize(IDXGISwapChain* chain);
   HRESULT UpdateCandidates(Shared& shared, const RECT& client, UINT dpi);
+  void CaptureBackBuffer(ID3D11Resource* buffer, Shared& shared, LONG request_id);
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
   Microsoft::WRL::ComPtr<ID3D11Device1> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context_;

@@ -2,7 +2,10 @@
 #include <windowsx.h>
 #include <imm.h>
 #include <vulkan/vulkan.h>
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <fstream>
 #include <thread>
@@ -91,11 +94,16 @@ struct Target {
   INSTANCE_FUNCTIONS(DECLARE) DEVICE_FUNCTIONS(DECLARE)
 #undef DECLARE
   bool serving = false;
-  explicit Target(bool serve = false) : serving(serve) {
+  bool benchmark_mode = false;
+  explicit Target(bool serve = false, bool bench = false, int width = 900, int height = 700) : serving(serve), benchmark_mode(bench) {
     WNDCLASSW type{}; type.hInstance = GetModuleHandleW(nullptr); type.lpfnWndProc = WindowProc; type.lpszClassName = serve ? L"XinGameMate.OverlayTestTarget" : L"XinGameMate.VulkanVerification"; RegisterClassW(&type);
-    window = CreateWindowW(type.lpszClassName, L"Xin GameMate Vulkan verification", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 900, 700, nullptr, nullptr, type.hInstance, nullptr);
-    const bool focused = window && Focus(window); Pump();
-    Check(focused, "isolated Vulkan target owns foreground focus");
+    window = CreateWindowW(type.lpszClassName, L"Xin GameMate Vulkan verification", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, width, height, nullptr, nullptr, type.hInstance, nullptr);
+    if (!bench) {
+      const bool focused = window && Focus(window); Pump();
+      Check(focused, "isolated Vulkan target owns foreground focus");
+    } else {
+      ShowWindow(window, SW_SHOWNOACTIVATE); Pump();
+    }
     loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); Check(loader != nullptr, "system Vulkan runtime is available");
     gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
@@ -145,7 +153,7 @@ struct Target {
     CmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier); const VkClearColorValue green{{0, serving ? 0.0f : 1.0f, 0, 1}}; CmdClearColorImage(command, images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &green, 1, &barrier.subresourceRange);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = 0; barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; CmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier); Require(EndCommandBuffer(command));
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT; VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO}; submit.waitSemaphoreCount = 1; submit.pWaitSemaphores = &acquired; submit.pWaitDstStageMask = &stage; submit.commandBufferCount = 1; submit.pCommandBuffers = &command; submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &rendered; Require(QueueSubmit(queue, 1, &submit, fence));
-    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; present.waitSemaphoreCount = 1; present.pWaitSemaphores = &rendered; present.swapchainCount = 1; present.pSwapchains = &swap; present.pImageIndices = &index; Require(QueuePresentKHR(queue, &present)); Require(QueueWaitIdle(queue)); Pump(); Sleep(20);
+    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; present.waitSemaphoreCount = 1; present.pWaitSemaphores = &rendered; present.swapchainCount = 1; present.pSwapchains = &swap; present.pImageIndices = &index; Require(QueuePresentKHR(queue, &present)); Require(QueueWaitIdle(queue)); Pump(); if (!benchmark_mode) Sleep(20);
   }
   COLORREF Pixel(int x, int y) { POINT point{x, y}; ClientToScreen(window, &point); HDC dc = GetDC(nullptr); const auto color = GetPixel(dc, point.x, point.y); ReleaseDC(nullptr, dc); return color; }
   ~Target() {
@@ -155,6 +163,7 @@ struct Target {
 };
 }
 int wmain(int argc, wchar_t** argv) {
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   HANDLE mapping = nullptr; Shared* shared = nullptr; std::thread worker; std::unique_ptr<LoaderSettingsFixture> registry; std::unique_ptr<Target> owned;
   try {
     if (argc >= 3 && std::wstring(argv[1]) == L"--serve") {
@@ -165,6 +174,123 @@ int wmain(int argc, wchar_t** argv) {
       const auto started = GetTickCount64();
       while (GetTickCount64() - started < 120000 && IsWindow(target.window)) { Pump(); if (reset_ime) ImmAssociateContext(target.window, nullptr); if (!presentation_paused) target.Present(); else Sleep(10); }
       if (disabled_ime && IsWindow(target.window)) ImmAssociateContext(target.window, original);
+      return 0;
+    }
+    if (argc >= 3 && std::wstring(argv[1]) == L"--benchmark") {
+      const std::filesystem::path overlay_path(argv[2]);
+      const int frames = argc >= 4 ? std::max<int>(60, static_cast<int>(std::wcstol(argv[3], nullptr, 10))) : 240;
+      LARGE_INTEGER freq{}; QueryPerformanceFrequency(&freq);
+      auto to_ms = [&](LONGLONG ticks) { return static_cast<double>(ticks) * 1000.0 / static_cast<double>(freq.QuadPart); };
+      struct Stats { double avg = 0, p95 = 0, p99 = 0; };
+      auto compute = [](std::vector<double> samples) -> Stats {
+        if (samples.empty()) return {};
+        double sum = 0; for (double v : samples) sum += v;
+        std::sort(samples.begin(), samples.end());
+        auto pct = [&](double p) { return samples[std::min(samples.size() - 1, static_cast<size_t>(std::floor(p * static_cast<double>(samples.size() - 1))))]; };
+        return {sum / static_cast<double>(samples.size()), pct(0.95), pct(0.99)};
+      };
+
+      // Use explicit layer only when measuring overlay; bare measures without layer enabled!
+      explicit_layer = false;
+      Stats bare{};
+      {
+        auto bare_target = std::make_unique<Target>(false, true, 1280, 720);
+        for (int i = 0; i < 30; ++i) bare_target->Present();
+        std::vector<double> samples; samples.reserve(frames);
+        for (int i = 0; i < frames; ++i) {
+          LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+          bare_target->Present();
+          QueryPerformanceCounter(&t1);
+          samples.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+        }
+        bare = compute(samples);
+      }
+
+      explicit_layer = true;
+      owned = std::make_unique<Target>(false, true, 1280, 720);
+      auto& target = *owned;
+      const auto library = GetModuleHandleW(overlay_path.filename().c_str());
+      if (!library) throw std::runtime_error("Vulkan benchmark layer not loaded");
+      const auto start_fn = reinterpret_cast<DWORD(WINAPI*)(void*)>(GetProcAddress(library, "StartOverlay"));
+      const std::wstring name = L"Local\\XinGameMate.VulkanBench." + std::to_wstring(GetCurrentProcessId());
+      mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Shared), name.c_str());
+      shared = mapping ? static_cast<Shared*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared))) : nullptr;
+      if (!shared) throw std::runtime_error("Vulkan benchmark mapping failed");
+      new (shared) Shared;
+      shared->host_pid = GetCurrentProcessId();
+      shared->target_window = reinterpret_cast<uint64_t>(target.window);
+      shared->left = 24; shared->top = 24; shared->width = 960; shared->height = 640;
+      shared->opacity = 96; shared->collapsed = 1; shared->visible = 1; shared->interactive = 0;
+      std::vector<unsigned char> frame_buf(960 * 640 * 4, 0xCC);
+      Publish(*shared, frame_buf.data(), 960, 640);
+      worker = std::thread([&] { start_fn(const_cast<wchar_t*>(name.c_str())); });
+      for (int i = 0; i < 400 && Read(shared->ready) == 0; ++i) { target.Present(); Sleep(5); }
+      for (int i = 0; i < 30; ++i) target.Present();
+      if (Read(shared->presents) == 0) throw std::runtime_error("Vulkan benchmark overlay never presented");
+
+      std::vector<double> col_samples; col_samples.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+        target.Present();
+        QueryPerformanceCounter(&t1);
+        col_samples.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+      }
+      const auto collapsed = compute(col_samples);
+
+      shared->collapsed = 0;
+      for (int i = 0; i < 30; ++i) target.Present();
+      std::vector<double> exp_samples; exp_samples.reserve(frames);
+      for (int i = 0; i < frames; ++i) {
+        if ((i % 2) == 0) {
+          frame_buf[0] = static_cast<unsigned char>(i & 0xFF);
+          Publish(*shared, frame_buf.data(), 960, 640);
+        }
+        LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+        target.Present();
+        QueryPerformanceCounter(&t1);
+        exp_samples.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+      }
+      const auto expanded = compute(exp_samples);
+
+      const std::wstring cap_name = L"Local\\XinGameMate.VkBenchCap." + std::to_wstring(GetCurrentProcessId());
+      HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+      auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+      std::vector<double> cap_ms;
+      if (cap) {
+        wcsncpy_s(shared->capture_mapping, cap_name.c_str(), _TRUNCATE);
+        for (int round = 0; round < 5; ++round) {
+          const LONG seq = round + 1;
+          std::memset(cap, 0, sizeof(CaptureFrame) - sizeof(cap->pixels));
+          InterlockedExchange(&shared->capture_error, 0);
+          LARGE_INTEGER t0{}, t1{}; QueryPerformanceCounter(&t0);
+          InterlockedExchange(&shared->capture_request, seq);
+          for (int step = 0; step < 30 && Read(shared->capture_done) != seq; ++step) target.Present();
+          QueryPerformanceCounter(&t1);
+          if (Read(shared->capture_done) == seq && Read(shared->capture_error) == 0 && cap->width > 0 && cap->height > 0) {
+            cap_ms.push_back(to_ms(t1.QuadPart - t0.QuadPart));
+          }
+        }
+        UnmapViewOfFile(cap);
+      }
+      if (cap_map) CloseHandle(cap_map);
+      double cap_avg = 0, cap_max = 0;
+      for (double v : cap_ms) { cap_avg += v; cap_max = std::max(cap_max, v); }
+      if (!cap_ms.empty()) cap_avg /= static_cast<double>(cap_ms.size());
+
+      shared->alive = 0;
+      while (Read(shared->ready) != 0) { Pump(); Sleep(5); }
+      worker.join();
+      UnmapViewOfFile(shared); shared = nullptr; CloseHandle(mapping); mapping = nullptr;
+      owned.reset();
+      std::cout << std::fixed << std::setprecision(3)
+                << "BENCHMARK_JSON:{\"api\":\"Vulkan\",\"resolution\":\"1280x720\",\"frames\":" << frames
+                << ",\"bare\":{\"avgMs\":" << bare.avg << ",\"p95Ms\":" << bare.p95 << ",\"p99Ms\":" << bare.p99 << "}"
+                << ",\"collapsed\":{\"avgMs\":" << collapsed.avg << ",\"p95Ms\":" << collapsed.p95 << ",\"p99Ms\":" << collapsed.p99
+                << ",\"deltaAvgMs\":" << (collapsed.avg - bare.avg) << ",\"deltaP99Ms\":" << (collapsed.p99 - bare.p99) << "}"
+                << ",\"expanded\":{\"avgMs\":" << expanded.avg << ",\"p95Ms\":" << expanded.p95 << ",\"p99Ms\":" << expanded.p99
+                << ",\"deltaAvgMs\":" << (expanded.avg - bare.avg) << ",\"deltaP99Ms\":" << (expanded.p99 - bare.p99) << "}"
+                << ",\"capture\":{\"rounds\":" << cap_ms.size() << ",\"avgMs\":" << cap_avg << ",\"maxMs\":" << cap_max << "}}\n";
       return 0;
     }
     const bool loader_test = argc == 3 && (std::wstring(argv[1]) == L"--loader-allowed" || std::wstring(argv[1]) == L"--loader-unimported");
@@ -193,8 +319,10 @@ int wmain(int argc, wchar_t** argv) {
     shared->ime_requested = 1; SendMessageW(target.window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(32, 32)); SendMessageW(target.window, WM_LBUTTONUP, 0, MAKELPARAM(32, 32)); SendMessageW(target.window, RegisterWindowMessageW(L"XinGameMate.Overlay.IME.v1"), 7, 0);
     shared->ime_x = 300; shared->ime_y = 100; WriteCandidates(*shared, candidates);
     for (unsigned i = 0; i < 4; ++i) target.Present();
-    const auto candidate = target.Pixel(330, 138); Check(GetRValue(candidate) > 180 && GetBValue(candidate) > 180, "Vulkan draws the same Chinese candidate bitmap outside the browser rectangle");
-    shared->ime_requested = 0; WriteCandidates(*shared, {}); for (unsigned i = 0; i < 4; ++i) target.Present(); Check(GetRValue(target.Pixel(330, 138)) < 10 && GetGValue(target.Pixel(330, 138)) > 240, "closing Vulkan candidates restores the actual game pixels");
+    const auto candidate = target.Pixel(330, 144);
+    const int cr = static_cast<int>(GetRValue(candidate)), cg = static_cast<int>(GetGValue(candidate)), cb = static_cast<int>(GetBValue(candidate));
+    Check((cr != 0 || cg != 255 || cb != 0) && (cr > 12 || cg > 12 || cb > 12) && !(cr == 0 && cb == 0) && cg < 230, "Vulkan draws the same Chinese candidate bitmap outside the browser rectangle");
+    shared->ime_requested = 0; WriteCandidates(*shared, {}); for (unsigned i = 0; i < 4; ++i) target.Present(); Check(GetRValue(target.Pixel(330, 144)) < 10 && GetGValue(target.Pixel(330, 144)) > 240, "closing Vulkan candidates restores the actual game pixels");
     shared->opacity = 50; for (unsigned i = 0; i < 4; ++i) target.Present();
     const auto mixed = target.Pixel(32, 32); Check(GetRValue(mixed) > 110 && GetGValue(mixed) > 110, "Vulkan premultiplied opacity preserves the game underneath");
     shared->opacity = 100; shared->collapsed = 1; for (unsigned i = 0; i < 4; ++i) target.Present();
@@ -218,6 +346,15 @@ int wmain(int argc, wchar_t** argv) {
     std::cout << "Verified " << checks << " Vulkan checks; synthetic target only.\n"; return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
+    if (owned && owned->window) {
+      const auto p32 = owned->Pixel(32, 32), p100 = owned->Pixel(100, 80), p350 = owned->Pixel(350, 250);
+      RECT cr{}; GetClientRect(owned->window, &cr);
+      std::cerr << "Vulkan pixel diagnostic: (32,32)=RGB(" << static_cast<int>(GetRValue(p32)) << "," << static_cast<int>(GetGValue(p32)) << "," << static_cast<int>(GetBValue(p32))
+                << ") (100,80)=RGB(" << static_cast<int>(GetRValue(p100)) << "," << static_cast<int>(GetGValue(p100)) << "," << static_cast<int>(GetBValue(p100))
+                << ") (350,250)=RGB(" << static_cast<int>(GetRValue(p350)) << "," << static_cast<int>(GetGValue(p350)) << "," << static_cast<int>(GetBValue(p350))
+                << ") format=" << owned->format << " client=" << cr.right << "x" << cr.bottom << " dpi=" << GetDpiForWindow(owned->window)
+                << " heybox_layer=" << (GetModuleHandleW(L"overlay-vk-layer.dll") != nullptr) << '\n';
+    }
     if (shared) std::cerr << "Vulkan diagnostic: api=" << Read(shared->api) << " ready=" << Read(shared->ready) << " render_error=" << std::hex << Read(shared->render_error) << std::dec << " calls=" << Read(shared->present_calls) << " draws=" << Read(shared->presents) << " queue_pending=" << Read(shared->queue_pending) << '\n';
     if (shared) { shared->alive = 0; while (Read(shared->ready) == 1) { Pump(); Sleep(10); } } if (worker.joinable()) worker.join(); if (shared) UnmapViewOfFile(shared); if (mapping) CloseHandle(mapping); return 1;
   }

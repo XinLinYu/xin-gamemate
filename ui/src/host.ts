@@ -142,6 +142,23 @@ export interface AiSourceCitation {
   url: string;
 }
 
+export interface AiAttachment {
+  id: string;
+  url: string;
+  width: number;
+  height: number;
+  bytes: number;
+}
+
+export interface AiDraftAttachment {
+  draftId: string;
+  url: string;
+  width: number;
+  height: number;
+  bytes: number;
+  source?: string;
+}
+
 export interface AiConversation {
   id: string;
   gameId: string;
@@ -166,6 +183,8 @@ export interface AiTurn {
   answer: string;
   reasoning: string;
   sources: AiSourceCitation[];
+  attachments: AiAttachment[];
+  skippedHistoryImages: boolean;
   status: AiTurnStatus;
   stage: AiTurnStage;
   errorCode: string;
@@ -182,7 +201,34 @@ export interface AiSendResponse {
   turn: AiTurn;
 }
 
-type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
+export type UpdatePhase = 'idle' | 'checking' | 'up_to_date' | 'downloading' | 'ready' | 'installing' | 'error';
+
+export interface UpdateStatus {
+  status: UpdatePhase;
+  currentVersion: string;
+  latestVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  installerName: string;
+  sha256: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  progressPercent: number;
+  installedBuild: boolean;
+  manual: boolean;
+  checkedAt: string;
+  error: string;
+}
+
+export interface UpdateInstallResponse {
+  launched: boolean;
+  dryRun: boolean;
+  installerName: string;
+}
+
+type HostMethod = 'app.info' | 'app.openLicenses' | 'app.openLogs' | 'window.hide' | 'window.show' | 'app.quit' |
   'window.minimize' | 'window.toggleMaximize' | 'window.close' | 'window.resolveClose' |
   'window.opacity' | 'window.layout' |
   'library.list' | 'library.scanSteam' | 'library.pickManual' | 'library.import' |
@@ -193,9 +239,11 @@ type HostMethod = 'app.info' | 'window.hide' | 'window.show' | 'app.quit' |
   'models.providers' | 'models.list' | 'models.save' | 'models.remove' | 'models.setDefault' | 'models.test' |
   'ai.conversations' | 'ai.turns' | 'ai.create' | 'ai.rename' | 'ai.selectModel' | 'ai.send' |
   'ai.retry' | 'ai.stop' | 'ai.deleteConversation' | 'ai.openSource' |
+  'ai.captureScreen' | 'ai.stageImage' | 'ai.cropDraft' | 'ai.discardDraft' | 'ai.restoreTurnAttachments' |
   'records.list' | 'records.save' | 'records.remove' |
   'session.status' | 'session.current' | 'session.page' | 'session.correct' |
-  'session.candidate' | 'session.bind' | 'session.cancel';
+  'session.candidate' | 'session.bind' | 'session.cancel' |
+  'update.status' | 'update.check' | 'update.install';
 
 export interface OverlayStatus extends ShortcutPreferences {
   entryId: string;
@@ -240,7 +288,8 @@ export function callHost<T = void>(method: HostMethod, params?: Record<string, u
     const timer = method === 'library.pickManual' || method === 'library.pickSteam' || method === 'library.open' ? undefined : window.setTimeout(() => {
       window.gamemateQueryCancel?.(id);
       reject(new Error('响应超时，请稍后重试。'));
-    }, method === 'library.scanSteam' ? 60000 : method === 'models.test' ? 45000 : 10000);
+    }, method === 'library.scanSteam' ? 60000 : method === 'models.test' ? 45000 :
+      (method === 'ai.captureScreen' || method === 'ai.stageImage' || method === 'ai.cropDraft') ? 15000 : 10000);
     id = query({
       request: JSON.stringify({ version: 1, method, ...(params ? { params } : {}) }),
       persistent: false,

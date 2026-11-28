@@ -94,6 +94,7 @@ bool HostWindow::Create(HINSTANCE instance) {
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
   }
   taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
+  graceful_quit_ = RegisterWindowMessageW(L"XinGameMate.GracefulQuit");
   if (!companion_) AddTray();
   if (!companion_) Show();
   Log("window.created");
@@ -244,6 +245,9 @@ void HostWindow::BrowserZoomChanged(int percent) {
   const auto script = "window.dispatchEvent(new CustomEvent('gamemate-browser-zoom',{detail:{zoomPercent:" +
       std::to_string(percent) + "}}));";
   ExecuteUiScript(script.c_str());
+}
+void HostWindow::UpdateChanged() {
+  ExecuteUiScript("window.dispatchEvent(new Event('gamemate-update-changed'));");
 }
 
 void HostWindow::ReportWindowError(const char* event) {
@@ -731,6 +735,11 @@ LRESULT CALLBACK HostWindow::WindowProc(HWND hwnd, UINT message, WPARAM wparam, 
 
 LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
   if (taskbar_created_ && message == taskbar_created_) { if (!companion_) AddTray(); return 0; }
+  if (!companion_ && graceful_quit_ && message == graceful_quit_) {
+    Log("window.graceful_quit_received");
+    RequestQuit();
+    return 1;
+  }
   if (companion_ && HandleEntryMouse(message, wparam, lparam)) return 0;
   LRESULT surface_result = 0;
   if (surface_ && surface_->HandleMessage(message, wparam, lparam, surface_result)) return surface_result;

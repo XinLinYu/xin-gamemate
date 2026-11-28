@@ -74,7 +74,7 @@ try {
   check('React connects to the normal host entry', await waitFor(`document.querySelector('.app-shell')?.dataset.hostState === 'ready'`));
   const database = new DatabaseSync(path.join(profile, 'library.sqlite3'), { readOnly: true });
   try {
-    check('normal host migrates the legacy profile', database.prepare('PRAGMA user_version').get().user_version === 5);
+    check('normal host migrates the legacy profile', database.prepare('PRAGMA user_version').get().user_version === 6);
     if (phase === 'save') {
       check('new entry has no saved record', (await call('data.read', { id: first, key: 'records' })).data.value === null);
       check('first entry saves through the real bridge', (await call('data.write', { id: first, key: 'records', value: records })).ok);

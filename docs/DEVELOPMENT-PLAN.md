@@ -1,6 +1,11 @@
 # Xin GameMate 开发待办清单
 
-状态：当前版本 `v0.9.0-alpha`。模块 01、03、04、05、06、07 已完成开发及适用本机自查。08 的多标签、五站公开搜索及实站攻略恢复已通过，真实账号会话验收待补齐。09 已实现伴侣内视频全屏并通过 B 站公开样本，YouTube 播放待验收。02 通用覆盖已修复启动期超时重试，真实游戏全图形后端与多平台扩展已记入文末专项待办。2026-11-25 `v0.8.0-alpha` 已完成扁平精准沉浸画廊界面、双主题、首次引导与 `Ctrl+K` 命令面板重构（见[界面设计](UI-DESIGN.md)与 [ADR 0009](adr/0009-frontend-ui-preferences.md)）；2026-11-26 至 2026-11-27 `v0.9.0-alpha` 已完成模块 10（大模型 API 管理）、模块 11（统一 AI 问答与对话记录，含 [ADR 0011](adr/0011-allow-uninvoked-context-answers-and-realtime-streaming.md) 上下文直答与实时流式输出）、伴侣默认 `960 × 640 DIP` 及网页缩放与隔离自查（DeepSeek 已通过模块 10 实网探测，四家完整实网问答与其余三家实网验收待补齐）。
+状态：已正式发布 **`v1.0.0`**（正式显示名称 **`Xin GameMate`**，发布者 **`Xinlindeyu`**）。详见 [v1.0.0 正式版发布说明](RELEASE-V1.0.md)。
+
+2026-11-27 复盘与里程碑重整（`grill-with-docs` 共识，含 [ADR 0012](adr/0012-screenshot-question-capture-storage-and-window.md) 与 [ADR 0013](adr/0013-inno-setup-user-scope-installer.md)）：
+- 采用**双层跟踪结构**：开发交付进度按里程碑推进，真实网站、模型密钥与真实游戏验收单列于文末**用户人工实网与实机验收矩阵**，继续严守“模拟／回环不替代真实环境验收”的红线。
+- **`v1.0` 收口主线（按序执行）**：① **小黑盒网页搜索来源**（内置 CEF 直开官网免登录搜索页）→ ② **兼容阶段 1**（DX12 晚接入、Steam 覆盖共存、Agility SDK 与诊断快照）→ ③ **截图提问**（解冻纳入 `v1.0`，覆盖层纯净抓帧 + `Ctrl+V`、单轮最多 5 张、独立 JPEG 附件与五图有界滑窗）→ ④ **模块 12**（全流程联调、性能基线、Inno Setup 用户级安装程序 + 便携 ZIP）。
+- **`v1.1` / `v1.2` 后续扩展**：`v1.1` 推进**兼容阶段 2**（x86 + OpenGL + D3D9），`v1.2` 推进**兼容阶段 3**（Epic / Ubisoft Connect / EA App）。
 
 2026-11-05 覆盖专项：补齐 DXGI 已有交换链、呈现入口及长加载恢复，并接入仅对已确认程序启用的 Vulkan Layer。运行、检查入口与具体后端范围见[覆盖验证说明](OVERLAY-VALIDATION.md)。
 
@@ -178,27 +183,72 @@
 
   验收边界：以上隔离回环 SSE 验证不计作四家真实服务商 API 实网问答通过。DeepSeek、GLM、Qwen、Doubao 四家真实 API 密钥的实网多轮问答、实站来源跳转与长对话摘要验收待补齐，模块 11 保持未勾选，待实网验收补齐后勾选。
 
-- [ ] **12｜整体验证、游戏适配与安装交付**
+- [ ] **12｜整体验证、游戏适配与安装交付（`v1.0` 收口）**
 
-  范围：联调前述模块，覆盖从导入、启动、首次查看记录，到搜索、视频、AI、陪伴、收起和重开的完整流程；检查跨游戏隔离、移除条目清空资料、共享会话保留和后台任务清理。逐项记录六款重点游戏的实际兼容情况，测量不同状态下的内存、CPU/GPU、游戏帧时间与响应，修复问题并完成依赖分发和安装包。
+  范围：联调前述全部模块（含小黑盒网页搜索来源、兼容阶段 1 与截图提问），覆盖从导入、启动、首次查看记录，到搜索、视频、AI 问答／截图提问、陪伴、收起和重开的完整流程；检查跨游戏隔离、移除条目清空资料（含 `ai-attachments`）、共享会话保留和后台任务清理。按文末技术特征矩阵记录真实游戏兼容情况，测量不同状态下的内存、CPU/GPU、游戏帧时间与响应，完成依赖分发与 Windows 11 安装交付。
 
-  完成条件：逐项对应软件设计第 6 节验收目标，留下构建、自动检查、真实网站、真实游戏和性能证据及各自未验证项；完成独立 Windows 11 安装、启动和已有资料的重启恢复检查，不要求另装覆盖平台客户端。准确呈现未验证及确实不支持的条件，整理供用户自行验收的安装包与说明，不以文档记录替代实际验证。
+  安装交付方案（见 [ADR 0013](adr/0013-inno-setup-user-scope-installer.md)）：采用 **Inno Setup 用户级安装程序**（产出 `XinGameMate-Setup-x64.exe`，默认安装到 `%LOCALAPPDATA%\Programs\XinGameMate`，无需 UAC 提权，避免 MSIX 虚拟化与 Vulkan Layer 冲突，支持原地覆盖升级；卸载默认保留 `%LOCALAPPDATA%\XinGameMate\` 用户资料并提供可选勾选彻底清空），同步产出一份便携免安装 ZIP；无商业代码签名证书时如实注明 SmartScreen 提示边界。
 
-## 后续游戏兼容与多平台扩展待办
+  完成条件：逐项对应软件设计第 6 节与文末验收矩阵，留下构建、自动检查、真实网站、真实游戏和性能证据及各自未验证项；完成独立 Windows 11 安装、首次启动、覆盖升级、卸载数据保留／清空及重启恢复检查，不要求另装覆盖平台客户端。
 
-目标：在坚持“游戏内原生绘制、不要求改无边框、不绕过反作弊／保护机制、不含模拟器”的前提下，将伴侣悬浮入口与游戏库兼容面覆盖到 Steam 正规主流游戏，并逐步扩展至 Epic Games、Ubisoft Connect 与 EA App。
+  实施与自查记录（2026-11-28，详见 [v1.0 发布与验收报告](RELEASE-V1.0.md)）：
+  - **版本元数据、合规与安全生命周期**：全工程版本号升至 `1.0.0-rc.1`，为 `XinGameMate.exe`、`XinGameMate.dll`、`XinGameMate.Overlay.dll` 统一写入 Windows `VS_VERSION_INFO`（`Xin GameMate` / `Xinlindeyu`），补齐 `licenses/Vulkan-Headers.txt`，主界面「设置 → 关于」新增 CEF 内核版本显示及「查看开源许可」「打开日志目录」只读入口（伴侣窗口 `403` 拒绝）；新增 `XinGameMate.GracefulQuit` 优雅退出消息、`Local\XinGameMate.Instance` 非测试实例互斥与 `--gamemate-cleanup-vulkan` 卸载精准清理（不伤第三方 Vulkan 层），并同步修复 `game_library.cpp` `Identity()` 对受保护系统路径抛异常中断 `GameSessions::Refresh()` 的隐患及 3 处旧脚本 SQLite v5 断言。
+  - **全量构建、回归与性能基线**：默认目录 `out/build/windows-x64` Release 全量编译通过（静态 `/MT` 零 VC++ 运行库依赖）；10 个非前台原生 CTest 套件 100% 通过（含新增 `vulkan_cleanup` 21 项与 `game_sessions` 35 项），真实 CEF 端到端通过模块 02 Vulkan 配置、03（66 项）、07（67 项）、10（78 项）、11 含小黑盒与截图提问（66 项）及全链路深度审计（39 项）。自动化性能基线（`scripts/benchmark-module12.ps1`，Ryzen 7 9700X / RX 9070 XT / Win11 26H2）实测稳态空闲 CPU `0.58%`、悬浮入口 `0.73%`、展开／收起 `33~41 ms` / `14~16 ms`，DX11/DX12 1080p 硬件合成悬浮入口帧时间增量 `+0.12~0.14 ms`（P99 `+0.28 ms`）、展开态 `+0.25~0.38 ms`、1080p 纯净抓帧 `4.4~10.9 ms`（Max `14.0 ms`）。
+  - **Inno Setup 安装程序与便携 ZIP 打包验证**：通过 `scripts/package-release.ps1` 产出 `out/packages/XinGameMate-Setup-1.0.0-rc.1-x64.exe`（134.95 MB）、`out/packages/XinGameMate-1.0.0-rc.1-portable-x64.zip`（186.00 MB）与 `SHA256SUMS.txt`；`scripts/verify-installer.ps1` 在 `%TEMP%` 完全隔离环境下 28/28 项全通过（覆盖 SHA-256、便携启动与 `GracefulQuit`、静默安装、运行中覆盖升级保数据、`Overlay.dll` 占锁拒绝、保留资料卸载精准剥离 `xin_gamemate_owned`、`/PURGEDATA` 彻底清空卸载，并核对本机正式 `%LOCALAPPDATA%\XinGameMate\` 与 `HKCU` Vulkan 注册表零污染）。
+  - **验收边界**：依赖桌面托盘与前台焦点的 4 个 CTest 图形套件、前台挂钩 Vulkan 帧时间基准、真实游戏全流程及独立 Windows 11 无参默认安装／交互卸载留待用户桌面与独立机实测（见下方矩阵），模块 12 复选框按红线保留待补齐后勾选。
+
+## 分里程碑开发待办（2026-11-27 重整）
+
+目标：先以 4 步收口出稳定可独立安装的 **`v1.0`**，再按 `v1.1` / `v1.2` 扩展全架构老图形后端与多游戏平台。坚持“游戏内原生绘制、不要求改无边框、不绕过反作弊／保护机制、不接入逆向私有签名爬虫、不含模拟器”的既有红线。
 
 客观红线：启用严格内核级反作弊或强制签名 DLL 校验的联机游戏（如部分 EAC、BattlEye、Vanguard、EA Anticheat 等受保护进程）可能拒绝未签名覆盖组件；本软件**不**绕过反作弊或要求关闭保护，此类游戏仅在主界面「伴侣接入状态」中如实展示原因与诊断信息。
 
-- [ ] **兼容阶段 1｜DX12 通用晚接入、多覆盖层共存与 Agility SDK 兼容**
+### `v1.0` 收口阶段（按 1 → 4 顺序执行）
 
-  目标：解决以《Slay the Spire 2》（Godot 4.5 x64 D3D12）为代表的已创建 DX12 交换链晚接入不出图问题，并补强现代 DX12 游戏覆盖稳定性。
+- [x] **v1.0-1｜小黑盒网页搜索来源**
+
+  目标：将「小黑盒」作为正规网页**搜索来源**接入伴侣「搜索」下拉框，满足游戏内快捷检索小黑盒社区攻略与评论区的诉求。
+
+  范围：
+  - 在 `SearchUrl` 与伴侣搜索来源下拉框新增 `xiaoheihe`（「小黑盒」），映射实测官方免登录搜索页 `https://www.xiaoheihe.cn/app/search/list?q=<URL编码关键词>`，直接由内置 CEF 浏览器渲染，不接入受 `hkey` 签名保护的非官方私有接口。
+  - 复用现有自动拼游戏名、多标签页、前进／后退、网页缩放（`60%–150%`）、重启恢复与跨游戏共享**网页登录状态**（遇站内人机验证或登录提示由玩家在内置网页正常操作）。
+  - 同步补充原生策略单测与真实 CEF 搜索链路验证，并将实站读帖／评论纳入下方人工验收矩阵。
+
+  完成日期：2026-11-27。已完成 `native/policy.h`（`IsSearchSource`）、`native/web_client.cpp`（`SearchUrl("xiaoheihe", ...)`）、`ui/src/CompanionBrowser.tsx`（下拉框「小黑盒」）与领域词汇 [GLOSSARY.md](../GLOSSARY.md) 更新。本机构建与验证：React / TypeScript 生产构建、`XinGameMate.dll` 与全部 7 个非 GUI 原生 CTest 套件（`host_policy`、`game_library`、`local_data`、`native_overlay_protocol`、`companion_windows`、`ai_models`、`ai_chat`）100% 通过；真实 CEF 双重启验证 `scripts/verify-module11.ps1` 共 47 项（33 / 14 项）全通过，覆盖下拉单行显示、非法论坛 ID 400 拒绝、自动拼接游戏名打开 `https://www.xiaoheihe.cn/app/search/list?q=...` 新标签页、SQLite `browser.guide-session` 持久化与正常退出无子进程残留，并已查看 `companion-search-xiaoheihe.png` 实图。证据：`out/verification/v10-step1-xiaoheihe-cef-20261127-164833/`。验收边界：因当前运行中的游戏占用未改动的 `XinGameMate.Overlay.dll`，本次未重链覆盖 DLL；实站点击帖子过验证／登录后的正文与评论区体验保留于下方人工验收矩阵由用户实测。
+
+- [x] **v1.0-2｜兼容阶段 1：DX12 通用晚接入、多覆盖层共存与 Agility SDK 兼容**
+
+  目标：解决以《Slay the Spire 2》（Godot 4.5 x64 D3D12）为代表的已创建 DX12 交换链晚接入不出图问题，并补强现代 DX12 游戏覆盖稳定性与诊断可见性。
 
   范围：
   - 补强 DX12 晚接入呈现队列识别（除 `Present` 调用栈同步观察外，评估结合当前后缓冲区 `ResourceBarrier`／呈现调用关联识别，保持不盲猜无关队列边界）。
   - 补齐 `IDXGIFactory2::CreateSwapChainForComposition`（DirectComposition 交换链）与 Steam 覆盖层（`gameoverlayrenderer64.dll`）等前置覆盖层共存时的挂钩兼容。
   - 兼容自带 DirectX 12 Agility SDK（`D3D12Core.dll`，如《PRAGMATA》《生化危机 Requiem》等）的游戏队列 vtable 探测。
   - 在 `OverlaySession::Stop()` 及等待态关键指标变化时落盘最终诊断快照（`api`、`present_calls`、`presents`、`queue_source`、`queue_pending`、`render_error`），消除长加载后日志停留在初始快照的盲区。
+
+  完成日期：2026-11-27。已完成 `native/overlay_hook_utils.h`、`native/overlay_hook.cpp`、`native/overlay_renderer.h`、`native/overlay_renderer.cpp`、`native/overlay_protocol.h`、`native/overlay_session.h` 与 `native/overlay_session.cpp` 升级：
+  - **多 vtable 槽位分派与前置覆盖层热补丁共存**：取消硬编码双槽位限制，改为 8 槽位去重分派，覆盖 DX11／DX12 下 `CreateSwapChain`、`CreateSwapChainForHwnd`、`CreateSwapChainForComposition` 及 `CreateDXGIFactory2` 现代工厂；当目标入口已被 Steam `gameoverlayrenderer64.dll` 等前置覆盖层以 `EB F9` 热补丁挂钩导致 `MH_ERROR_UNSUPPORTED_FUNCTION` 时，安全沿跳转链（`EB` / `E9` / `FF 25`）落桩串联而非破坏原挂钩；同步支持子窗口视口（`GetAncestor(..., GA_ROOT)`）与无 `OutputWindow` 的 DirectComposition 交换链（含实测修正 Windows 11 下 `GetDesc` 返回空 `OutputWindow` 的路径）。
+  - **DX12 后缓冲区精确 Barrier 队列溯源（`queue_source = 3`）与 Agility SDK 动态探测**：保留 `queue_source = 1/2` 既有边界，新增同时挂钩传统 `ID3D12GraphicsCommandList::ResourceBarrier`（`-> PRESENT`）与 Enhanced Barriers `ID3D12GraphicsCommandList7::Barrier`（`-> LAYOUT_PRESENT`），按当前后缓冲区精确 COM 指针与同设备校验确认唯一 Direct 队列（遇多队列冲突标为歧义拒绝猜测，永不 `AddRef` 后缓冲区）；在 `Present` / `RememberQueue` 首次见到新 `ID3D12Device` vtable（含通过 `ID3D12SDKConfiguration1::CreateDeviceFactory` 加载应用本地 `D3D12Core.dll` 的 Agility SDK 游戏）时按需补挂该设备的队列与命令列表钩子，并用 `ProbeScope` 隔离探针与 `D3D11On12` 内部自调用。
+  - **诊断快照落盘**：`OverlaySession::LogState` 完整记录 `api`、`present_calls`、`presents`、`queue_source`、`queue_pending`、`render_error`；`OverlaySession::Stop()` 结束前写入 `overlay.stopped` 最终快照；等待态指标变化时动态刷新阶段说明并写入 `overlay.waiting_updated`。
+
+  本机与硬件 DX12 验证：在独立构建目录 `out/build/v10-compat1` 完成全量 Release 构建（含 `XinGameMate.Overlay.dll`、`XinGameMate.dll`、`XinGameMate.exe` 与全部测试目标）；CTest 8 个非交互桌面套件 100% 通过——`host_policy`（187 项）、`game_library`（54 项）、`local_data`（109 项）、`native_overlay_protocol`（22 项，含真实可执行页 `EB F9` / `E9` / `FF 25` 跳转链解析）、新增真实硬件 DX12 合约套件 `native_overlay_dx12_hooks`（46 项，覆盖真实 `XinGameMate.Overlay.dll` + D3D12 Debug Layer 零报错下的传统 `ResourceBarrier` 与 Enhanced Barriers `queue_source = 3`、忽略无关队列、`CreateSwapChainForComposition`、子窗口交换链、无关窗口隔离与干净卸载）、`companion_windows`（37 项）、`ai_models`（51 项）与 `ai_chat`（71 项）；真实 CEF 双重启 `scripts/verify-module11.ps1 -BuildDirectory out/build/v10-compat1` 共 47 项（33 / 14 项）全通过，正常退出无子进程残留。证据：`out/verification/v10-step2-compat1-20261127-170843/`。验收边界：需交互桌面焦点的完整像素回读套件 `native_overlay`、`vulkan_loader_*` 及真实游戏《Slay the Spire 2》与 Steam 覆盖层共存实测留待用户在桌面环境验收（见下方矩阵）。
+
+- [x] **v1.0-3｜截图提问（Screenshot Question）**
+
+  目标：按 [ADR 0012](adr/0012-screenshot-question-capture-storage-and-window.md) 实现“截取纯净游戏画面 / 粘贴截图 → 预览或裁剪 → 补充问题 → 主动发送”的多模态 AI 攻略问答，覆盖单轮最多 5 张图与不失忆的追问体验。
+
+  范围：
+  - **纯净抓帧与交互**：伴侣 AI 输入区提供「截取游戏画面」按钮（覆盖层在 DX11 / DX12 / Vulkan `Present` 绘制伴侣之前回读纯净后缓冲区；桌面模式回退抓取目标游戏窗口客户区），同时支持输入框 `Ctrl+V` 粘贴剪贴板图片；单轮最多 5 张，逐张支持放大预览、一键采用全图或框选局部裁剪与删除，须玩家手动发送；不新增第三组全局快捷键，不提供任意本地文件选择器。
+  - **独立附件存储与清理**：未发送草稿仅暂存于当前运行期内存／临时区，退出软件不持久化；发送后压缩为可控体积 JPEG（长边上限 1920px）存入 `%LOCALAPPDATA%\XinGameMate\ai-attachments\<game_id>\`，SQLite 升级并在 `ai_turns` 保存附件元信息 JSON；伴侣与主界面只读「AI 历史」均可回看，失败原地重试免重截；删除单组对话或移除游戏条目连带彻底删除对应文件。
+  - **五图有界滑窗与四家多模态适配**：单次请求总图片上限 5 张（优先包含当前轮新附 1–5 张，剩余配额按时间倒序自动附带仍在最近原文窗口内的历史轮次截图，摘要轮次不再带旧图）；保持扁平单层**模型配置**不变，为 GLM / Qwen 补齐视觉推荐预设，原生 `AiChatService` 适配 DeepSeek / Doubao `input_image`、GLM `image_url` 与 Qwen `multimodal-generation` 流式端点；本轮带新图但所选模型不支持视觉时严格报错并保留草稿、绝不静默丢图，中途切换纯文本模型做纯文字追问时自动跳过历史旧图并轻提示。
+
+  完成日期：2026-11-27。已完成 `native/ai_attachments.h/.cpp`、`native/overlay_protocol.h`（升级至 `kProtocol = 7` 与按需 `CaptureFrame` 临时映射，支持 BGRA8 / RGBA8 / R10G10B10A2 / RGBA16F HDR 转换与长边 `1920px` 缩放）、`native/overlay_renderer.h/.cpp`（DX11 / D3D11On12 绘制伴侣前纯净后缓冲区回读）、`native/overlay_vulkan.cpp`（按能力请求 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` 并在渲染通道前纯净拷贝回读）、`native/overlay_session.h/.cpp`（覆盖层优先 + 桌面 `PrintWindow`/`BitBlt` 自动回退）、`native/local_data.h/.cpp`（SQLite 升级至版本 6，新增 `attachments_json` 与 `skipped_history_images`，`RemoveConversation` 与 `GameLibrary::Remove` 同步删除独立 JPEG 文件与目录）、`native/ai_models.cpp`（GLM 补齐 `glm-4.5v`/`glm-4v-plus`，Qwen 补齐 `qwen-vl-max`/`qwen-vl-plus`）、`native/ai_chat.h/.cpp`（四家多模态载荷、Qwen 带图自动切换 `multimodal-generation` 流式端点与数组 SSE 解析、五图有界滑窗与 `vision_unsupported` 分流）、`native/policy.h` / `native/shell_app.h/.cpp`（`assets/ai-drafts/` 内存临时资源与 `assets/ai-attachments/` 受控本地资源，维持 `img-src 'self'` 严格 CSP 与主界面 `403` 隔离）及前端 `ui/src/host.ts` / `CompanionAi.tsx` / `TheaterAiHistory.tsx` / `styles.css`（截图按钮、`Ctrl+V` 贴图、预览与拖拽裁剪弹窗、最多 5 张草稿托盘、失败保留草稿与就地重试、伴侣与主界面只读大图灯箱、纯文本追问轻提示与陪伴模式自动隐藏）。
+
+  本机与隔离 CEF 验证：在独立构建目录 `out/build/v10-screenshot` 完成全量 Release 与 TypeScript/Vite 构建；CTest 全部 8 个非交互桌面套件 100% 通过——`host_policy`（201 项）、`game_library`（54 项）、`local_data`（119 项，含 WIC 编码/裁剪、v1–v5→v6 迁移、删对话清文件与删条目递归清目录）、`native_overlay_protocol`（27 项，含四格式抓帧转换与 4K→1920 缩放）、`native_overlay_dx12_hooks`（51 项，真实 D3D12 + Debug Layer）、`companion_windows`（37 项）、`ai_models`（53 项）与 `ai_chat`（84 项，含四家多模态载荷、Qwen `multimodal-generation` 数组 SSE 解析、五图滑窗配额、`vision_unsupported` 硬拦截 vs 纯文字追问跳旧图重发与就地重试复用持久化截图）。真实 CEF + WinHTTP SSE 回环双重启 `scripts/verify-module11.ps1 -BuildDirectory out/build/v10-screenshot` 共 **66 项（46 / 20 项）** 全通过并正常退出无子进程残留，已核对 `companion-ai-crop-modal.png`、`companion-ai-screenshots.png`、`theater-ai-screenshots.png` 实图。证据：`out/verification/v10-step3-screenshot-20261127-173818/`。验收边界：四家真实 API 密钥多模态识图与真实 DX11 / DX12 / Vulkan 游戏纯净抓帧保留于下方人工验收矩阵由用户实测。
+
+- [ ] **v1.0-4｜模块 12：整体验证、游戏适配与安装交付**（开发、性能基线、Inno Setup 安装程序与便携 ZIP 隔离自查已于 2026-11-28 完结，详见 [v1.0 发布与验收报告](RELEASE-V1.0.md) 与 [ADR 0013](adr/0013-inno-setup-user-scope-installer.md)；保留未勾选待用户实机与独立 Windows 11 安装验收）
+
+### `v1.1` 阶段
 
 - [ ] **兼容阶段 2｜32 位（x86）覆盖组件与 OpenGL / Direct3D 9 图形后端**
 
@@ -210,6 +260,8 @@
   - 新增原生 **Direct3D 9** 覆盖后端（`d3d9.dll` `Present` / `PresentEx` / `Reset` / `ResetEx` 挂钩与资源重建，支持 x64/x86），覆盖 Steam 经典老游戏与 32 位独立／日厂作品。
   - 维持 [ADR 0008](adr/0008-scoped-vulkan-loader-layer.md) 定向按程序启用的 Vulkan Layer 策略（不注册污染全系统的全局隐式层），同步优化 Vulkan 首次识别需重开游戏一次时的引导提示与体验。
 
+### `v1.2` 阶段
+
 - [ ] **兼容阶段 3｜多平台游戏来源扩展（Epic / Ubisoft Connect / EA App）**
 
   目标：将主界面游戏库与实际游戏进程识别从 Steam / 手动添加扩展至 Epic Games、Ubisoft Connect 与 EA App 正规 PC 游戏（不含模拟器）。
@@ -219,8 +271,52 @@
   - 按各平台正规 URI／启动入口发起启动请求，保持“启动请求 ≠ 实际游戏运行”与同名多平台安装的 `条目资料` 严格隔离。
   - 将 Epic / Ubisoft / EA 客户端、更新器与中间启动器进程纳入 `IsPlatformProgram` 与启动器过滤规则，确保只追踪并接入 `实际游戏进程`。
 
-## 首发范围边界
+## 用户人工实网与实机验收矩阵
 
-以上清单仅覆盖已确认首发范围（以及上节单列的后续兼容与多平台扩展专项）。综合搜索、截图问 AI、备忘录富文本与图片附件、网页文件下载、账号与云同步、本地备份导出导入、MOD、模拟器专项适配和游戏存档功能均不因本清单自动纳入开发。
+以下真实环境验收与上述开发交付进度拆层跟踪，严守“自动化回环／自建图形目标不替代真实环境验收”原则；暂缺外部 Key 或站点条件的项如实留空待补，不注水。
 
-当前进度：当前版本 `v0.9.0-alpha`。6 / 12 个模块完成开发及适用本机自查（01、03、04、05、06、07）。08 待真实账号会话及受限外站样本复测；09 已实现伴侣内全屏，B 站公开样本通过，YouTube 播放待站点条件满足后验收；10 已完成大模型 API 管理实现与隔离 78 项自查（DeepSeek 实网探测已通过，其余三家待补齐）；11 已完成统一 AI 问答、主界面 AI 历史、非联网上下文直答（`ADR 0011`）及伴侣浏览尺寸／缩放优化与自查（四家实网问答待补齐）；02 已修复启动期子类化超时重试，保持未勾选并单列三阶段游戏兼容与多平台扩展待办。下一执行项：按「兼容阶段 1 → 兼容阶段 2 → 兼容阶段 3」推进全游戏兼容与多平台支持，并同步补齐模块 10／11 实网验收与模块 12 安装交付。
+### 1. 外部网站会话与播放（对应模块 08 / 09 / v1.0-1）
+
+| 验收项 | `v1.0` 基线 | 当前状态 | 说明与边界 |
+| :--- | :--- | :--- | :--- |
+| B 站公开播放与伴侣内全屏 | 必验 | 已自查通过（2026-11-10） | 公开样本 `BV1hd4y1G7Xj` 通过播放、全屏、切页暂停与陪伴模式 |
+| B 站真实账号登录、跨游戏共享与重启恢复 | 必验 | 待用户实测 | 核对登录态跨条目共享、退出与过期行为 |
+| 小黑盒站内搜索、读帖正文与评论区 | 必验 | 开发与隔离 CEF 自查已过，待用户实测 | 已实测内置 CEF 打开 `xiaoheihe.cn/app/search/list?q=` 并保存会话；待用户本机实测过验证／登录后的读帖与评论体验 |
+| YouTube 伴侣内实际播放与全屏 | 条件满足时补测 | 待补测 | 此前未登录被站点拦住，视本机网络与账号条件复测 |
+| 公开跨站链接样本 | 条件满足时补测 | 待补测 | 补测有效可达的跨站跳转并保留标签恢复证据 |
+
+### 2. 四家大模型实网验收（对应模块 10 / 11 / v1.0-3）
+
+| 服务商 | 隔离回环自查 | 模型探测实网（10） | 多轮问答／摘要／来源跳转（11） | 截图提问多模态（v1.0-3） | `v1.0` 基线 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **DeepSeek**（`deepseek-flash`） | 通过 | **已通过**（2026-11-27，9 条真实来源） | 待实测 | 开发与隔离 CEF 自查已过，待实测 | **`v1.0` 必验** |
+| **GLM**（智谱 BigModel） | 通过 | 待补真实 Key | 待补真实 Key | 待补真实 Key | 暂缺 Key，待补 |
+| **Qwen**（阿里云百炼） | 通过 | 待补真实 Key | 待补真实 Key | 待补真实 Key | 暂缺 Key，待补 |
+| **Doubao**（火山方舟） | 通过 | 待补真实 Key | 待补真实 Key | 待补真实 Key | 暂缺 Key，待补 |
+
+### 3. 本机真实游戏技术特征回归矩阵（对应模块 02 / 兼容阶段 1–2 / 12）
+
+原定 6 款重点游戏（《博德之门 3》《艾尔登法环》《极限竞速：地平线 6》《死亡搁浅 2》《赛博朋克 2077》《潜水员戴夫》）继续保留作产品级代表定位；执行与回归以本机真实已安装样本按技术特征验收：
+
+| 图形后端 × 架构 | 代表本机样本 | 启动器／覆盖共存与显示模式重点 | 目标里程碑 | 当前状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **DX11 × x64** | 《Muse Dash》 | Steam 覆盖、微软拼音中文候选、操作／陪伴与输入交还 | `v1.0` 必验 | 中文输入与启动期重连已实测通过；待补整机全流程与截图提问 |
+| **DX12 × x64（常规）** | 《Kingdom Rush Vengeance》等 | Steam 启动与覆盖共存、启动期长加载 | `v1.0` 必验 | 启动期超时修复已实测恢复入口；待补全流程 |
+| **DX12 × x64（晚接入 / Agility SDK）** | 《Slay the Spire 2》（Godot 4.5 D3D12）等 | 已创建交换链晚接入、Steam 覆盖层共存、独占全屏 | `v1.0` 必验 | **用户本机实测通过**（2026-11-27）；待补截图提问与整机全流程 |
+| **Vulkan × x64** | 任一已装本机 Vulkan 游戏（如《博德之门 3》等） | 定向 `LoaderSettings` 首次启用重开、启动器交接 | `v1.0` 必验 | 自建 Vulkan 67 项已过，待本机真实游戏实测 |
+| **x86 / OpenGL / D3D9** | 《Raging Loop》（x86）等 | 32 位覆盖分发、OpenGL / D3D9 原生绘制与状态恢复 | `v1.1` | 排入兼容阶段 2 |
+
+### 4. 独立 Windows 11 安装、升级与卸载验收（对应模块 12 / ADR 0013）
+
+| 验收项 | `v1.0` 基线 | 当前状态 | 说明与边界 |
+| :--- | :--- | :--- | :--- |
+| 便携 ZIP 解压运行、版本元数据与 `GracefulQuit` | 必验 | 隔离自查已通过（2026-11-28） | `verify-installer.ps1` 28/28 通过；待独立机核验 |
+| 默认安装 `%LOCALAPPDATA%\Programs\XinGameMate`（免 UAC、简体中文向导、SmartScreen 边界） | 必验 | 已随 `v1.0.0` 正式发布 | 产物：`out/packages/XinGameMate-Setup-1.0.0-x64.exe` |
+| 运行中原地覆盖升级 & 游戏占锁 `Overlay.dll` 提示 | 必验 | 隔离自查已通过，待交互向导复核 | 隔离下确认优雅退出保数据与占锁安全拒绝 |
+| 卸载保留资料（默认否）与清空资料（二次确认）及 Vulkan 注册表清理 | 必验 | 隔离自查已通过，待独立机交互实测 | 保留模式确认精准剥离 `xin_gamemate_owned` 不伤第三方层 |
+
+## 首发与后续范围边界
+
+以上清单覆盖已完成的基础与业务模块（01–11）、`v1.0` 收口四步（小黑盒网页搜索来源、兼容阶段 1、截图提问、模块 12 整体验证／性能基线／Inno Setup 用户级安装交付）以及 `v1.1` / `v1.2` 兼容与多平台扩展专项。综合搜索、AI 防剧透提示程度控制、攻略片段／图片固定显示、备忘录富文本与图片附件、网页文件下载、账号与云同步、本地备份导出导入、手柄直接操作伴侣、MOD、模拟器专项适配和游戏存档功能继续冻结，不因本清单自动纳入开发。
+
+当前进度：已正式发布 **`v1.0.0`**（详见 [v1.0.0 正式版发布说明](RELEASE-V1.0.md)）。后续版本按规划推进 `v1.1`（兼容阶段 2：x86 / OpenGL / D3D9）与 `v1.2`（兼容阶段 3：Epic / Ubisoft Connect / EA App）。

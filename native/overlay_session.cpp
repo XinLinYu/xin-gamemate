@@ -99,10 +99,13 @@ void OverlaySession::Select(HostWindow& desktop, const GameEntry& entry) {
   }
 }
 void OverlaySession::Stop() {
+  capture_abort_.store(true);
+  std::lock_guard capture_lock(capture_mutex_);
   frame_pending_ = false; frame_retries_ = 0;
   if (shared_) {
     diagnostics_ = {overlay::Read(shared_->api), overlay::Read(shared_->present_calls), overlay::Read(shared_->presents),
       overlay::Read(shared_->queue_source), overlay::Read(shared_->queue_pending), overlay::Read(shared_->render_error), overlay::Read(shared_->error)};
+    LogState("overlay.stopped", diagnostics_.render_error ? diagnostics_.render_error : diagnostics_.initialization_error);
     InterlockedExchange(&shared_->alive, 0);
   }
   if (worker_.joinable()) worker_.join();
@@ -116,6 +119,7 @@ void OverlaySession::Stop() {
   if (process_) { CloseHandle(process_); process_ = nullptr; }
   if (shared_) { UnmapViewOfFile(shared_); shared_ = nullptr; }
   if (mapping_) { CloseHandle(mapping_); mapping_ = nullptr; }
+  capture_abort_.store(false);
   if (host_) host_->SetGameTarget(nullptr);
   if (surface_) surface_->SetInteraction(true);
   interactive_ = true;
@@ -235,7 +239,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   Stop();
   if (!same_target) transient_retries_ = 0;
   retry_after_ = 0;
-  attempted_target_ = captured; retry_on_foreground_ = false; diagnostics_ = {};
+  attempted_target_ = captured; retry_on_foreground_ = false; diagnostics_ = {}; last_waiting_ = {};
   interactive_ = interactive;
   if (!GameSessions::IsCurrent(captured)) { std::lock_guard lock(mutex_); error_ = "原游戏进程已变化，请重新唤出。"; return; }
   // Preparing a different companion can activate its desktop window. Return focus
@@ -329,12 +333,130 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   DWORD exit_code = STILL_ACTIVE; GetExitCodeThread(remote_thread_, &exit_code);
   throw AttachFailure("install_hooks", code ? static_cast<DWORD>(code) : exit_code != STILL_ACTIVE && exit_code ? exit_code : WAIT_TIMEOUT, "当前图形呈现路径未能接入，请在主界面查看具体接入诊断。");
 }
+CapturedGameFrame OverlaySession::CaptureGameFrame(HWND fallback_window) {
+  std::lock_guard capture_lock(capture_mutex_);
+  HWND target_window = fallback_window;
+  // 1. Prefer clean pre-overlay backbuffer capture when the in-game overlay is attached.
+  if (shared_ && overlay::Read(shared_->alive) && overlay::Read(shared_->ready) == 1 &&
+      overlay::Read(shared_->presents) > 0 && !overlay::Read(shared_->render_error) && !capture_abort_.load()) {
+    if (!target_window) target_window = reinterpret_cast<HWND>(shared_->target_window);
+    GUID guid{};
+    wchar_t token[40]{};
+    if (SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid, token, 40) >= 38) {
+      const std::wstring map_name = L"Local\\XinGameMate.Capture." + std::wstring(token);
+      HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          static_cast<DWORD>(sizeof(overlay::CaptureFrame)), map_name.c_str());
+      auto* cap_view = cap_map
+          ? static_cast<overlay::CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlay::CaptureFrame)))
+          : nullptr;
+      if (cap_view) {
+        cap_view->magic = overlay::kMagic;
+        cap_view->width = 0;
+        cap_view->height = 0;
+        wcsncpy_s(shared_->capture_mapping, map_name.c_str(), _TRUNCATE);
+        InterlockedExchange(&shared_->capture_error, 0);
+        InterlockedExchange(&shared_->capture_width, 0);
+        InterlockedExchange(&shared_->capture_height, 0);
+        const LONG req = InterlockedIncrement(&shared_->capture_request);
+        const ULONGLONG deadline = GetTickCount64() + 1200;
+        while (GetTickCount64() < deadline && !capture_abort_.load() && overlay::Read(shared_->alive)) {
+          if (overlay::Read(shared_->capture_done) == req) break;
+          Sleep(10);
+        }
+        const bool ok = overlay::Read(shared_->capture_done) == req && overlay::Read(shared_->capture_error) == 0 &&
+                        cap_view->magic == overlay::kMagic && cap_view->width > 0 && cap_view->height > 0 &&
+                        cap_view->width <= static_cast<uint32_t>(overlay::kCaptureMaxEdge) &&
+                        cap_view->height <= static_cast<uint32_t>(overlay::kCaptureMaxEdge);
+        if (ok) {
+          const int w = static_cast<int>(cap_view->width);
+          const int h = static_cast<int>(cap_view->height);
+          EncodedImage encoded = EncodeBgraToJpeg(cap_view->pixels, w, h, w * 4);
+          UnmapViewOfFile(cap_view);
+          CloseHandle(cap_map);
+          Log("overlay.capture_completed");
+          return {std::move(encoded), "overlay"};
+        }
+        Log("overlay.capture_fallback", static_cast<int>(overlay::Read(shared_->capture_error)));
+        UnmapViewOfFile(cap_view);
+      }
+      if (cap_map) CloseHandle(cap_map);
+    }
+  }
+
+  // 2. Fallback: capture the target game window's client area via PrintWindow / BitBlt.
+  if (!target_window || !IsWindow(target_window)) {
+    throw std::runtime_error("当前未检测到可截取的游戏画面，请确认游戏正在运行后重试。");
+  }
+  if (IsIconic(target_window)) {
+    throw std::runtime_error("游戏窗口当前已最小化，请恢复游戏画面后再截图。");
+  }
+  RECT client{};
+  if (!GetClientRect(target_window, &client) || client.right <= 0 || client.bottom <= 0) {
+    throw std::runtime_error("无法读取游戏窗口画面区域，请切回游戏后重试。");
+  }
+  const int w = std::min<int>(client.right, 8192);
+  const int h = std::min<int>(client.bottom, 8192);
+  HDC screen_dc = GetDC(nullptr);
+  if (!screen_dc) throw std::runtime_error("无法访问图形设备上下文。");
+  HDC mem_dc = CreateCompatibleDC(screen_dc);
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = w;
+  bmi.bmiHeader.biHeight = -h;  // top-down BGRA
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP bmp = mem_dc ? CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+  if (!mem_dc || !bmp || !bits) {
+    if (bmp) DeleteObject(bmp);
+    if (mem_dc) DeleteDC(mem_dc);
+    ReleaseDC(nullptr, screen_dc);
+    throw std::runtime_error("无法分配截图缓冲区，请重试。");
+  }
+  HGDIOBJ old_obj = SelectObject(mem_dc, bmp);
+  BOOL copied = PrintWindow(target_window, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+  if (!copied) {
+    HDC win_dc = GetDC(target_window);
+    if (win_dc) {
+      copied = BitBlt(mem_dc, 0, 0, w, h, win_dc, 0, 0, SRCCOPY);
+      ReleaseDC(target_window, win_dc);
+    }
+  }
+  EncodedImage encoded;
+  std::string capture_err;
+  if (copied) {
+    auto* pixels = static_cast<uint8_t*>(bits);
+    const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < pixel_count; ++i) pixels[i * 4 + 3] = 255;
+    try {
+      encoded = EncodeBgraToJpeg(pixels, w, h, w * 4);
+    } catch (const std::exception& reason) {
+      capture_err = reason.what();
+    }
+  } else {
+    capture_err = "无法截取当前游戏画面，请确认游戏未被独占锁定，或使用 Ctrl+V 粘贴截图。";
+  }
+  SelectObject(mem_dc, old_obj);
+  DeleteObject(bmp);
+  DeleteDC(mem_dc);
+  ReleaseDC(nullptr, screen_dc);
+  if (!capture_err.empty()) throw std::runtime_error(capture_err);
+  Log("window.capture_completed");
+  return {std::move(encoded), "window"};
+}
 void OverlaySession::LogState(const char* event, int error) {
+  const LONG api = shared_ ? overlay::Read(shared_->api) : diagnostics_.api;
+  const LONG calls = shared_ ? overlay::Read(shared_->present_calls) : diagnostics_.calls;
+  const LONG presents = shared_ ? overlay::Read(shared_->presents) : diagnostics_.presents;
+  const LONG queue_source = shared_ ? overlay::Read(shared_->queue_source) : diagnostics_.queue_source;
+  const LONG queue_pending = shared_ ? overlay::Read(shared_->queue_pending) : diagnostics_.queue_pending;
+  const LONG render_error = shared_ ? overlay::Read(shared_->render_error) : diagnostics_.render_error;
   Log(std::string(event) + " entry=" + selected_id_ + " pid=" + std::to_string(attempted_target_ ? attempted_target_->pid : 0) +
     " created=" + std::to_string(attempted_target_ ? attempted_target_->created : 0) + " stage=" + failure_stage_ +
-    " api=" + std::to_string(shared_ ? overlay::Read(shared_->api) : diagnostics_.api) +
-    " present_calls=" + std::to_string(shared_ ? overlay::Read(shared_->present_calls) : diagnostics_.calls) +
-    " queue_source=" + std::to_string(shared_ ? overlay::Read(shared_->queue_source) : diagnostics_.queue_source), error);
+    " api=" + std::to_string(api) + " present_calls=" + std::to_string(calls) + " presents=" + std::to_string(presents) +
+    " queue_source=" + std::to_string(queue_source) + " queue_pending=" + std::to_string(queue_pending) +
+    " render_error=" + std::to_string(render_error), error);
 }
 void OverlaySession::PublishFrame(const void* pixels, int width, int height) {
   frame_pending_ = shared_ && !overlay::Publish(*shared_, pixels, width, height);
@@ -391,11 +513,34 @@ void OverlaySession::Poll() {
       ShowWindow(desktop_, SW_HIDE); visibility_changed_(foreground_ && visible_ && !collapsed_); LogState("overlay.presenting");
     } else if (phase_ == "attaching" && presentation_wait_ > 8000) {
       phase_ = "waiting"; failure_code_ = WAIT_TIMEOUT;
-      failure_stage_ = overlay::Read(shared_->queue_pending) ? "presentation_queue" : overlay::Read(shared_->present_calls) ? "first_frame" : "presentation_entry";
-      error_ = overlay::Read(shared_->queue_pending) ? "已收到游戏画面，正在等待可确认的呈现队列。" : "覆盖组件已加载，正在等待游戏呈现画面。";
-      if (!overlay::Read(shared_->present_calls) && overlay::Read(shared_->vulkan_runtime) && !overlay::Read(shared_->vulkan_layer))
+      const LONG api = overlay::Read(shared_->api);
+      const LONG calls = overlay::Read(shared_->present_calls);
+      const LONG presents = overlay::Read(shared_->presents);
+      const LONG queue_source = overlay::Read(shared_->queue_source);
+      const LONG queue_pending = overlay::Read(shared_->queue_pending);
+      failure_stage_ = queue_pending ? "presentation_queue" : calls ? "first_frame" : "presentation_entry";
+      error_ = queue_pending ? "已收到游戏画面，正在等待可确认的呈现队列。" : "覆盖组件已加载，正在等待游戏呈现画面。";
+      if (!calls && overlay::Read(shared_->vulkan_runtime) && !overlay::Read(shared_->vulkan_layer))
         error_ = "检测到 Vulkan 运行库，但本次游戏没有预加载伴侣 Layer。配置就绪后，请正常退出并重开这款游戏一次。";
+      last_waiting_ = {api, calls, presents, queue_source, queue_pending, failure, overlay::Read(shared_->error)};
       LogState("overlay.presentation_waiting", WAIT_TIMEOUT);
+    } else if (phase_ == "waiting" && !failure) {
+      const LONG api = overlay::Read(shared_->api);
+      const LONG calls = overlay::Read(shared_->present_calls);
+      const LONG presents = overlay::Read(shared_->presents);
+      const LONG queue_source = overlay::Read(shared_->queue_source);
+      const LONG queue_pending = overlay::Read(shared_->queue_pending);
+      failure_stage_ = queue_pending ? "presentation_queue" : calls ? "first_frame" : "presentation_entry";
+      error_ = queue_pending ? "已收到游戏画面，正在等待可确认的呈现队列。" : "覆盖组件已加载，正在等待游戏呈现画面。";
+      if (!calls && overlay::Read(shared_->vulkan_runtime) && !overlay::Read(shared_->vulkan_layer))
+        error_ = "检测到 Vulkan 运行库，但本次游戏没有预加载伴侣 Layer。配置就绪后，请正常退出并重开这款游戏一次。";
+      const bool changed = api != last_waiting_.api || (calls > 0) != (last_waiting_.calls > 0) ||
+          presents != last_waiting_.presents || queue_source != last_waiting_.queue_source ||
+          queue_pending != last_waiting_.queue_pending || failure != last_waiting_.render_error;
+      if (changed) {
+        last_waiting_ = {api, calls, presents, queue_source, queue_pending, failure, overlay::Read(shared_->error)};
+        LogState("overlay.waiting_updated", WAIT_TIMEOUT);
+      }
     }
   }
   overlay::Input input;

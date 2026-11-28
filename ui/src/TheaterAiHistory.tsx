@@ -6,9 +6,11 @@ import {
   Copy,
   Globe,
   History,
+  ImageOff,
   LoaderCircle,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { callHost } from './host';
 import type { AiConversation, AiTurn } from './host';
@@ -48,12 +50,21 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState('');
+  const [lightbox, setLightbox] = useState<{ url: string; width: number; height: number } | null>(null);
 
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const copyTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => () => { window.clearTimeout(copyTimer.current); }, []);
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setLightbox(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightbox]);
 
   const loadTurns = useCallback(async (conversationId: string, showSpinner = false) => {
     if (!conversationId) {
@@ -261,7 +272,24 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
                 <article key={turn.id} className={`ai-turn status-${turn.status}`} data-turn-id={turn.id}>
                   <div className="ai-turn-user">
                     <span className="ai-turn-role">你</span>
-                    <div className="ai-turn-question">{turn.question}</div>
+                    <div className="ai-turn-user-body">
+                      <div className="ai-turn-question">{turn.question}</div>
+                      {turn.attachments && turn.attachments.length > 0 && (
+                        <div className="ai-turn-attachments" aria-label={`附带 ${turn.attachments.length} 张游戏截图`}>
+                          {turn.attachments.map((att, idx) => (
+                            <button
+                              key={att.id}
+                              type="button"
+                              className="ai-turn-thumb"
+                              title={`查看截图 ${idx + 1} (${att.width}×${att.height})`}
+                              onClick={() => setLightbox({ url: att.url, width: att.width, height: att.height })}
+                            >
+                              <img src={att.url} alt={`游戏截图 ${idx + 1}`} />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                   <div className="ai-turn-assistant">
                     <header className="ai-turn-meta">
@@ -271,10 +299,21 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
                       {turn.status === 'streaming' && <span className="ai-turn-badge streaming"><LoaderCircle size={11} className="spin" />生成中</span>}
                       {turn.status === 'interrupted' && <span className="ai-turn-badge interrupted">已中断</span>}
                       {turn.status === 'failed' && <span className="ai-turn-badge failed">未完成</span>}
+                      {turn.skippedHistoryImages && (
+                        <span className="ai-turn-badge history-images-skipped" title="当时使用的纯文本模型仅读取历史文字，未回看旧截图">
+                          <ImageOff size={10} />未回看旧截图
+                        </span>
+                      )}
                       {turn.status === 'completed' && turn.sources.length === 0 && (
                         <span className="ai-turn-badge local-only" title="本轮未触发外部联网，基于当时游戏记录与模型知识回答">未联网</span>
                       )}
                     </header>
+
+                    {turn.skippedHistoryImages && (
+                      <p className="ai-history-skip-note">
+                        <ImageOff size={11} />本轮使用纯文本模型，仅读取历史文字，未回看旧截图。
+                      </p>
+                    )}
 
                     {turn.reasoning && (
                       <details className="ai-reasoning">
@@ -323,6 +362,27 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
             </div>
           )}
         </>
+      )}
+      {lightbox && (
+        <div
+          className="ai-lightbox-modal is-main-window"
+          role="dialog"
+          aria-modal="true"
+          aria-label="查看大图"
+          onClick={() => setLightbox(null)}
+        >
+          <div className="ai-lightbox-card" onClick={event => event.stopPropagation()}>
+            <header className="ai-lightbox-head">
+              <span>{lightbox.width} × {lightbox.height}</span>
+              <button type="button" className="icon-button" aria-label="关闭大图" onClick={() => setLightbox(null)}>
+                <X size={14} />
+              </button>
+            </header>
+            <div className="ai-lightbox-body">
+              <img src={lightbox.url} alt="游戏截图大图" />
+            </div>
+          </div>
+        </div>
       )}
     </section>
   );

@@ -290,7 +290,7 @@ const std::vector<ProviderSpec>& ProviderCatalog() {
               {"official", "官方默认", "https://api.deepseek.com"},
           },
           {
-              {"deepseek-flash", "deepseek-flash（支持内置联网）", 128000, 8192, "支持 Responses 服务端内置 deepseek_web_search"},
+              {"deepseek-flash", "deepseek-flash（支持内置联网与识图）", 128000, 8192, "支持 Responses 服务端内置 deepseek_web_search 与截图识图"},
               {"deepseek-v4-pro", "deepseek-v4-pro（支持内置联网）", 128000, 8192, "支持服务端内置联网与复杂攻略推理"},
           },
           "例如 deepseek-flash 或 deepseek-v4-pro",
@@ -307,9 +307,11 @@ const std::vector<ProviderSpec>& ProviderCatalog() {
           {
               {"glm-4-plus", "glm-4-plus", 128000, 4096, "通用 PaaS 支持 web_search 工具与来源回传"},
               {"glm-4.5", "glm-4.5", 128000, 8192, "新一代通用模型，支持对话内联网搜索"},
+              {"glm-4.5v", "glm-4.5v（支持视觉识图）", 65536, 8192, "智谱视觉推理模型，支持截图提问与对话内联网"},
+              {"glm-4v-plus", "glm-4v-plus（支持视觉识图）", 16384, 4096, "智谱多模态视觉模型，适合游戏画面截图提问"},
               {"glm-4-air", "glm-4-air", 128000, 4096, "响应较快，适合轻量游戏攻略问答"},
           },
-          "例如 glm-4-plus、glm-4.5 或 glm-5",
+          "例如 glm-4-plus、glm-4.5、glm-4.5v 或 glm-4v-plus",
           "请使用通用 PaaS 端点 https://open.bigmodel.cn/api/paas/v4（其他套餐端点协议可能不等价）",
           "通过对话内 web_search 工具（开启 search_result）获取真实来源引用。",
       },
@@ -324,9 +326,11 @@ const std::vector<ProviderSpec>& ProviderCatalog() {
           {
               {"qwen-plus", "qwen-plus", 131072, 8192, "均衡推荐，支持强制联网搜索与来源列表"},
               {"qwen-max", "qwen-max", 32768, 8192, "旗舰通用模型，支持强制联网搜索与来源列表"},
+              {"qwen-vl-max", "qwen-vl-max（支持视觉识图）", 32768, 8192, "视觉旗舰模型，支持截图提问（自动切换多模态接口）与联网检索"},
+              {"qwen-vl-plus", "qwen-vl-plus（支持视觉识图）", 32768, 8192, "视觉均衡模型，支持截图提问与联网检索"},
               {"qwen-turbo", "qwen-turbo", 131072, 8192, "高速响应，支持强制联网搜索与来源列表"},
           },
-          "例如 qwen-plus、qwen-max 或 qwen4-max",
+          "例如 qwen-plus、qwen-max、qwen-vl-max 或 qwen-vl-plus",
           "密钥需与所选地域一致；默认走百炼原生接口以确保返回完整搜索来源列表",
           "原生协议强制启用联网（forced_search）并要求回传来源列表（enable_source）。",
       },
@@ -338,7 +342,7 @@ const std::vector<ProviderSpec>& ProviderCatalog() {
               {"cn-beijing", "中国内地（北京）", "https://ark.cn-beijing.volces.com/api/v3"},
           },
           {
-              {"doubao-seed-1-6-250615", "doubao-seed-1-6-250615", 128000, 8192, "支持方舟 Responses API 联网内容插件"},
+              {"doubao-seed-1-6-250615", "doubao-seed-1-6-250615（支持联网与识图）", 128000, 8192, "支持方舟 Responses API 联网内容插件与截图识图"},
           },
           "填写模型 ID 或方舟接入点 ID（如 ep-2026...）",
           "默认 https://ark.cn-beijing.volces.com/api/v3（需先在火山方舟控制台开通联网内容插件）",

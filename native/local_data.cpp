@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <fstream>
 #include <stdexcept>
 #include "json_mini.h"
 #include "policy.h"
@@ -130,6 +131,7 @@ void Execute(sqlite3* database, const char* sql) { Statement statement(database,
 
 LocalData::LocalData(const std::filesystem::path& root) : root_(root) {
   std::filesystem::create_directories(root_ / L"covers");
+  std::filesystem::create_directories(root_ / L"ai-attachments");
   const auto path = (root_ / L"library.sqlite3").u8string();
   if (sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &database_,
       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
@@ -147,8 +149,8 @@ LocalData::LocalData(const std::filesystem::path& root) : root_(root) {
     }
     int version = 0;
     { Statement query(database_, "PRAGMA user_version"); if (query.Row()) version = query.Number(0); }
-    if (version > 5) throw std::runtime_error("本机资料来自较新的软件版本，请使用新版本打开。");
-    if (version < 5) {
+    if (version > 6) throw std::runtime_error("本机资料来自较新的软件版本，请使用新版本打开。");
+    if (version < 6) {
       Execute(database_, "BEGIN IMMEDIATE");
       try {
         if (version == 0) {
@@ -173,9 +175,13 @@ LocalData::LocalData(const std::filesystem::path& root) : root_(root) {
           Execute(database_, "CREATE TABLE ai_turns(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL REFERENCES ai_conversations(id) ON DELETE CASCADE,game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,question TEXT NOT NULL,answer TEXT NOT NULL DEFAULT '',reasoning TEXT NOT NULL DEFAULT '',sources_json TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL CHECK(status IN ('streaming','completed','failed','interrupted')),stage TEXT NOT NULL DEFAULT '',error_code TEXT NOT NULL DEFAULT '',error_message TEXT NOT NULL DEFAULT '',provider TEXT NOT NULL DEFAULT '',model TEXT NOT NULL DEFAULT '',model_name TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL)");
           Execute(database_, "CREATE INDEX idx_ai_turns_conv ON ai_turns(conversation_id)");
         }
-        Execute(database_, "PRAGMA user_version=5");
+        if (version < 6) {
+          Execute(database_, "ALTER TABLE ai_turns ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'");
+          Execute(database_, "ALTER TABLE ai_turns ADD COLUMN skipped_history_images INTEGER NOT NULL DEFAULT 0");
+        }
+        Execute(database_, "PRAGMA user_version=6");
         Execute(database_, "COMMIT");
-        Log("data.schema_ready", 5);
+        Log("data.schema_ready", 6);
       } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
     }
     // Recover any interrupted streaming turns from an unclean previous exit without auto-retrying.
@@ -647,16 +653,30 @@ bool LocalData::SaveConversationSummary(const std::string& game_id, const std::s
 
 void LocalData::RemoveConversation(const std::string& game_id, const std::string& conversation_id) {
   if (!IsEntryId(conversation_id)) throw std::runtime_error("无法识别这组对话。");
-  std::lock_guard lock(mutex_);
-  Execute(database_, "BEGIN IMMEDIATE");
-  try {
-    RequireEntry(game_id);
-    Statement remove(database_, "DELETE FROM ai_conversations WHERE game_id=? AND id=?");
-    remove.Bind(1, game_id); remove.Bind(2, conversation_id);
-    remove.Row();
-    Execute(database_, "COMMIT");
-    Log("ai.conversation_removed");
-  } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+  std::vector<AiAttachmentMeta> attachments_to_delete;
+  {
+    std::lock_guard lock(mutex_);
+    Execute(database_, "BEGIN IMMEDIATE");
+    try {
+      RequireEntry(game_id);
+      {
+        Statement collect(database_, "SELECT attachments_json FROM ai_turns WHERE game_id=? AND conversation_id=? AND attachments_json != '[]'");
+        collect.Bind(1, game_id); collect.Bind(2, conversation_id);
+        while (collect.Row()) {
+          auto items = ParseAttachmentsJson(collect.Text(0));
+          attachments_to_delete.insert(attachments_to_delete.end(), items.begin(), items.end());
+        }
+      }
+      Statement remove(database_, "DELETE FROM ai_conversations WHERE game_id=? AND id=?");
+      remove.Bind(1, game_id); remove.Bind(2, conversation_id);
+      remove.Row();
+      Execute(database_, "COMMIT");
+      Log("ai.conversation_removed");
+    } catch (...) { sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+  }
+  if (!attachments_to_delete.empty()) {
+    DeleteAttachmentFiles(game_id, attachments_to_delete);
+  }
 }
 
 std::vector<AiTurn> LocalData::ListTurns(const std::string& game_id, const std::string& conversation_id) {
@@ -667,7 +687,7 @@ std::vector<AiTurn> LocalData::ListTurns(const std::string& game_id, const std::
   exists.Bind(1, game_id); exists.Bind(2, conversation_id);
   if (!exists.Row()) throw std::runtime_error("这组对话已不存在。");
   Statement query(database_,
-      "SELECT id,conversation_id,game_id,question,answer,reasoning,sources_json,status,stage,"
+      "SELECT id,conversation_id,game_id,question,answer,reasoning,sources_json,attachments_json,skipped_history_images,status,stage,"
       "error_code,error_message,provider,model,model_name,created_at,updated_at "
       "FROM ai_turns WHERE game_id=? AND conversation_id=? ORDER BY rowid ASC");
   query.Bind(1, game_id); query.Bind(2, conversation_id);
@@ -675,8 +695,9 @@ std::vector<AiTurn> LocalData::ListTurns(const std::string& game_id, const std::
   while (query.Row()) {
     result.push_back({
         query.Text(0), query.Text(1), query.Text(2), query.Text(3), query.Text(4), query.Text(5),
-        query.Text(6), query.Text(7), query.Text(8), query.Text(9), query.Text(10),
+        query.Text(6), query.Text(7), query.Number(8) != 0, query.Text(9), query.Text(10),
         query.Text(11), query.Text(12), query.Text(13), query.Text(14), query.Text(15),
+        query.Text(16), query.Text(17),
     });
   }
   return result;
@@ -686,15 +707,16 @@ std::optional<AiTurn> LocalData::FindTurn(const std::string& game_id, const std:
   if (!IsEntryId(game_id) || !IsEntryId(conversation_id) || !IsEntryId(turn_id)) return std::nullopt;
   std::lock_guard lock(mutex_);
   Statement query(database_,
-      "SELECT id,conversation_id,game_id,question,answer,reasoning,sources_json,status,stage,"
+      "SELECT id,conversation_id,game_id,question,answer,reasoning,sources_json,attachments_json,skipped_history_images,status,stage,"
       "error_code,error_message,provider,model,model_name,created_at,updated_at "
       "FROM ai_turns WHERE game_id=? AND conversation_id=? AND id=?");
   query.Bind(1, game_id); query.Bind(2, conversation_id); query.Bind(3, turn_id);
   if (!query.Row()) return std::nullopt;
   return AiTurn{
       query.Text(0), query.Text(1), query.Text(2), query.Text(3), query.Text(4), query.Text(5),
-      query.Text(6), query.Text(7), query.Text(8), query.Text(9), query.Text(10),
+      query.Text(6), query.Text(7), query.Number(8) != 0, query.Text(9), query.Text(10),
       query.Text(11), query.Text(12), query.Text(13), query.Text(14), query.Text(15),
+      query.Text(16), query.Text(17),
   };
 }
 
@@ -702,6 +724,8 @@ AiTurn LocalData::CreateTurn(const std::string& game_id, const std::string& conv
   turn.question = Trim(turn.question);
   if (turn.question.empty() || turn.question.size() > 16384) throw std::runtime_error("请输入 16 KiB 以内的问题内容。");
   if (!IsEntryId(conversation_id)) throw std::runtime_error("无法识别这组对话。");
+  if (turn.attachments_json.empty()) turn.attachments_json = "[]";
+  if (turn.attachments_json.size() > 8192) throw std::runtime_error("附件元信息过长。");
   std::lock_guard lock(mutex_);
   Execute(database_, "BEGIN IMMEDIATE");
   try {
@@ -724,15 +748,17 @@ AiTurn LocalData::CreateTurn(const std::string& game_id, const std::string& conv
     turn.created_at = now;
     turn.updated_at = now;
     Statement insert(database_,
-        "INSERT INTO ai_turns(id,conversation_id,game_id,question,answer,reasoning,sources_json,status,stage,"
+        "INSERT INTO ai_turns(id,conversation_id,game_id,question,answer,reasoning,sources_json,attachments_json,skipped_history_images,status,stage,"
         "error_code,error_message,provider,model,model_name,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     insert.Bind(1, turn.id); insert.Bind(2, turn.conversation_id); insert.Bind(3, turn.game_id);
     insert.Bind(4, turn.question); insert.Bind(5, turn.answer); insert.Bind(6, turn.reasoning);
-    insert.Bind(7, turn.sources_json); insert.Bind(8, turn.status); insert.Bind(9, turn.stage);
-    insert.Bind(10, turn.error_code); insert.Bind(11, turn.error_message);
-    insert.Bind(12, turn.provider); insert.Bind(13, turn.model); insert.Bind(14, turn.model_name);
-    insert.Bind(15, turn.created_at); insert.Bind(16, turn.updated_at);
+    insert.Bind(7, turn.sources_json); insert.Bind(8, turn.attachments_json);
+    insert.Bind(9, turn.skipped_history_images ? "1" : "0");
+    insert.Bind(10, turn.status); insert.Bind(11, turn.stage);
+    insert.Bind(12, turn.error_code); insert.Bind(13, turn.error_message);
+    insert.Bind(14, turn.provider); insert.Bind(15, turn.model); insert.Bind(16, turn.model_name);
+    insert.Bind(17, turn.created_at); insert.Bind(18, turn.updated_at);
     insert.Row();
     if (existing_count == 0 && (current_title.empty() || current_title == "新对话")) {
       Statement rename(database_, "UPDATE ai_conversations SET title=?,updated_at=? WHERE id=?");
@@ -768,8 +794,9 @@ AiTurn LocalData::ResetTurnForRetry(const std::string& game_id, const std::strin
       }
     }
     const std::string now = UtcNowIso8601();
+    // Preserves attachments_json untouched so retried turns reuse persisted screenshots without re-capturing.
     Statement reset(database_,
-        "UPDATE ai_turns SET answer='',reasoning='',sources_json='[]',status='streaming',stage='preparing',"
+        "UPDATE ai_turns SET answer='',reasoning='',sources_json='[]',skipped_history_images=0,status='streaming',stage='preparing',"
         "error_code='',error_message='',provider=?,model=?,model_name=?,updated_at=? "
         "WHERE game_id=? AND conversation_id=? AND id=?");
     reset.Bind(1, provider); reset.Bind(2, model); reset.Bind(3, model_name); reset.Bind(4, now);
@@ -786,7 +813,8 @@ AiTurn LocalData::ResetTurnForRetry(const std::string& game_id, const std::strin
 bool LocalData::UpdateTurnProgress(const std::string& game_id, const std::string& conversation_id, const std::string& turn_id,
                                    const std::string& status, const std::string& stage,
                                    const std::string& answer, const std::string& reasoning, const std::string& sources_json,
-                                   const std::string& error_code, const std::string& error_message) {
+                                   const std::string& error_code, const std::string& error_message,
+                                   bool skipped_history_images) {
   if (!IsEntryId(game_id) || !IsEntryId(conversation_id) || !IsEntryId(turn_id)) return false;
   if (status != "streaming" && status != "completed" && status != "failed" && status != "interrupted") return false;
   std::lock_guard lock(mutex_);
@@ -794,12 +822,14 @@ bool LocalData::UpdateTurnProgress(const std::string& game_id, const std::string
   try {
     const std::string now = UtcNowIso8601();
     Statement update(database_,
-        "UPDATE ai_turns SET status=?,stage=?,answer=?,reasoning=?,sources_json=?,error_code=?,error_message=?,updated_at=? "
+        "UPDATE ai_turns SET status=?,stage=?,answer=?,reasoning=?,sources_json=?,error_code=?,error_message=?,skipped_history_images=?,updated_at=? "
         "WHERE game_id=? AND conversation_id=? AND id=?");
     update.Bind(1, status); update.Bind(2, stage); update.Bind(3, answer); update.Bind(4, reasoning);
     update.Bind(5, sources_json.empty() ? "[]" : sources_json);
-    update.Bind(6, error_code); update.Bind(7, error_message); update.Bind(8, now);
-    update.Bind(9, game_id); update.Bind(10, conversation_id); update.Bind(11, turn_id);
+    update.Bind(6, error_code); update.Bind(7, error_message);
+    update.Bind(8, skipped_history_images ? "1" : "0");
+    update.Bind(9, now);
+    update.Bind(10, game_id); update.Bind(11, conversation_id); update.Bind(12, turn_id);
     update.Row();
     const bool updated = sqlite3_changes(database_) > 0;
     if (updated) {
@@ -825,5 +855,82 @@ bool LocalData::HasVerifiedCitationUrl(const std::string& game_id, std::string_v
     }
   }
   return false;
+}
+
+std::filesystem::path LocalData::AttachmentFilePath(const std::string& game_id, const std::string& filename) const {
+  if (!IsEntryId(game_id) || !IsValidAttachmentFilename(filename)) {
+    throw std::runtime_error("无效的附件路径标识。");
+  }
+  return root_ / L"ai-attachments" / game_id / filename;
+}
+
+AiAttachmentMeta LocalData::SaveAttachmentFile(const std::string& game_id, const EncodedImage& image) {
+  if (!IsEntryId(game_id) || image.jpeg.empty() || image.jpeg.size() > kMaxEncodedAttachmentBytes ||
+      image.width <= 0 || image.height <= 0) {
+    throw std::runtime_error("无法保存无效的截图附件。");
+  }
+  const std::string id = NewUuid();
+  const std::string filename = id + ".jpg";
+  const auto dir = root_ / L"ai-attachments" / game_id;
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) throw std::runtime_error("无法创建截图保存目录，请检查磁盘权限。");
+  const auto target = dir / filename;
+  auto temporary = target;
+  temporary += L".pending";
+  {
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(image.jpeg.data()), static_cast<std::streamsize>(image.jpeg.size()));
+    if (!out) {
+      std::filesystem::remove(temporary, ec);
+      throw std::runtime_error("无法写入截图附件，请检查磁盘空间与权限。");
+    }
+  }
+  if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    Log("ai.attachment_save_failed", static_cast<int>(GetLastError()));
+    std::filesystem::remove(temporary, ec);
+    throw std::runtime_error("无法保存截图附件，请重试。");
+  }
+  return {id, filename, image.width, image.height, static_cast<int>(image.jpeg.size())};
+}
+
+std::optional<std::vector<uint8_t>> LocalData::ReadAttachmentBytes(const std::string& game_id, const std::string& filename) const {
+  if (!IsEntryId(game_id) || !IsValidAttachmentFilename(filename)) return std::nullopt;
+  const auto path = root_ / L"ai-attachments" / game_id / filename;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) return std::nullopt;
+  const auto sz = std::filesystem::file_size(path, ec);
+  if (ec || sz == 0 || sz > kMaxEncodedAttachmentBytes) return std::nullopt;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+  in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz));
+  if (!in) return std::nullopt;
+  return bytes;
+}
+
+void LocalData::DeleteAttachmentFiles(const std::string& game_id, const std::vector<AiAttachmentMeta>& items) {
+  if (!IsEntryId(game_id)) return;
+  const auto dir = root_ / L"ai-attachments" / game_id;
+  for (const auto& item : items) {
+    if (!IsValidAttachmentFilename(item.file)) continue;
+    std::error_code ec;
+    std::filesystem::remove(dir / item.file, ec);
+    if (ec) Log("ai.attachment_cleanup_failed", ec.value());
+  }
+  std::error_code ec;
+  if (std::filesystem::is_directory(dir, ec) && std::filesystem::is_empty(dir, ec)) {
+    std::filesystem::remove(dir, ec);
+  }
+}
+
+void LocalData::RemoveGameAttachments(const std::string& game_id) {
+  if (!IsEntryId(game_id)) return;
+  std::error_code ec;
+  const auto dir = root_ / L"ai-attachments" / game_id;
+  if (std::filesystem::exists(dir, ec)) {
+    std::filesystem::remove_all(dir, ec);
+    if (ec) Log("ai.game_attachments_cleanup_failed", ec.value());
+  }
 }
 }  // namespace gamemate

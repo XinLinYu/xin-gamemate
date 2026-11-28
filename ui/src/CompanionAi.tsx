@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ClipboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import {
+  Camera,
   Check,
   ChevronDown,
   CircleAlert,
   Compass,
+  Crop,
   ExternalLink,
   Globe,
   History,
+  ImageOff,
   LoaderCircle,
   MessageSquarePlus,
   MessagesSquare,
@@ -21,6 +25,7 @@ import {
 import { callHost } from './host';
 import type {
   AiConversation,
+  AiDraftAttachment,
   AiSendResponse,
   AiTurn,
   GameRecord,
@@ -28,6 +33,18 @@ import type {
   ModelsListResponse,
 } from './host';
 import { SafeMarkdown } from './SafeMarkdown';
+
+const MAX_TURN_ATTACHMENTS = 5;
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunk = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
 
 const PROVIDER_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek',
@@ -94,9 +111,16 @@ export function CompanionAi({
 
   const [selectedModelId, setSelectedModelId] = useState('');
   const [draft, setDraft] = useState('');
+  const [draftImages, setDraftImages] = useState<AiDraftAttachment[]>([]);
+  const [capturing, setCapturing] = useState(false);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
+
+  const [cropModal, setCropModal] = useState<{ draft: AiDraftAttachment; existingIndex: number | null } | null>(null);
+  const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [cropping, setCropping] = useState(false);
+  const [lightbox, setLightbox] = useState<{ url: string; width: number; height: number } | null>(null);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [renamingId, setRenamingId] = useState('');
@@ -110,6 +134,13 @@ export function CompanionAi({
   const streamRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const menuWrapRef = useRef<HTMLDivElement>(null);
+  const cropImgRef = useRef<HTMLImageElement>(null);
+  const cropDragRef = useRef<{ startX: number; startY: number; rect: DOMRect } | null>(null);
+  const restoredVisionTurnsRef = useRef<Set<string>>(new Set());
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const draftImagesRef = useRef(draftImages);
+  draftImagesRef.current = draftImages;
   const autoStickRef = useRef(true);
 
   const activeConversation = useMemo(
@@ -220,6 +251,11 @@ export function CompanionAi({
     setTurns([]);
     setSelectedModelId('');
     setDraft('');
+    setDraftImages([]);
+    setCropModal(null);
+    setCropRect(null);
+    setLightbox(null);
+    restoredVisionTurnsRef.current.clear();
     setError('');
     setMenuOpen(false);
     setRenamingId('');
@@ -227,6 +263,47 @@ export function CompanionAi({
     setLoadingList(true);
     void Promise.all([loadModels(), loadConversations(), loadRecordsCount()]);
   }, [gameId, loadModels, loadConversations, loadRecordsCount]);
+
+  // Preserve question & screenshots in composer when the latest turn fails with vision_unsupported (ADR 0012).
+  useEffect(() => {
+    const latest = turns[turns.length - 1];
+    if (!latest || latest.status !== 'failed' || latest.errorCode !== 'vision_unsupported') return;
+    if (restoredVisionTurnsRef.current.has(latest.id)) return;
+    restoredVisionTurnsRef.current.add(latest.id);
+    if (draftRef.current.trim() || draftImagesRef.current.length > 0) return;
+    setDraft(latest.question);
+    if (latest.attachments.length > 0 && activeConvIdRef.current) {
+      void callHost<AiDraftAttachment[]>('ai.restoreTurnAttachments', {
+        gameId,
+        conversationId: activeConvIdRef.current,
+        turnId: latest.id,
+      }).then(restored => {
+        if (restored.length > 0 && draftImagesRef.current.length === 0) {
+          setDraftImages(restored.slice(0, MAX_TURN_ATTACHMENTS));
+        }
+      }).catch(() => { /* User can still retry in-place with persisted attachments */ });
+    }
+  }, [gameId, turns]);
+
+  // Close crop modal or lightbox with Escape
+  useEffect(() => {
+    if (!cropModal && !lightbox) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      if (lightbox) {
+        setLightbox(null);
+      } else if (cropModal && !cropping) {
+        if (cropModal.existingIndex === null) {
+          void callHost('ai.discardDraft', { gameId, draftId: cropModal.draft.draftId }).catch(() => {});
+        }
+        setCropModal(null);
+        setCropRect(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cropModal, lightbox, cropping, gameId]);
 
   // Live host events
   useEffect(() => {
@@ -388,20 +465,183 @@ export function CompanionAi({
     }
   }
 
+  async function handleCaptureScreen() {
+    if (capturing || sending || isGenerating || passive) return;
+    if (draftImages.length >= MAX_TURN_ATTACHMENTS) {
+      setError(`单轮提问最多附带 ${MAX_TURN_ATTACHMENTS} 张截图，请先移除部分截图后再截取。`);
+      return;
+    }
+    setCapturing(true);
+    setError('');
+    try {
+      const captured = await callHost<AiDraftAttachment>('ai.captureScreen', { gameId });
+      setCropRect(null);
+      setCropModal({ draft: captured, existingIndex: null });
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setCapturing(false);
+    }
+  }
+
+  async function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (passive || sending || isGenerating) return;
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; ++i) {
+      if (items[i].kind === 'file' && items[i].type.startsWith('image/')) {
+        const file = items[i].getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length === 0) return;
+    event.preventDefault();
+    const slots = MAX_TURN_ATTACHMENTS - draftImagesRef.current.length;
+    if (slots <= 0) {
+      setError(`单轮提问最多附带 ${MAX_TURN_ATTACHMENTS} 张截图，请先移除部分截图再粘贴。`);
+      return;
+    }
+    setCapturing(true);
+    setError('');
+    try {
+      const toAdd = files.slice(0, slots);
+      const staged: AiDraftAttachment[] = [];
+      for (const file of toAdd) {
+        const buffer = await file.arrayBuffer();
+        const dataBase64 = arrayBufferToBase64(buffer);
+        const item = await callHost<AiDraftAttachment>('ai.stageImage', { gameId, dataBase64 });
+        staged.push(item);
+      }
+      if (staged.length > 0) {
+        setDraftImages(prev => [...prev, ...staged].slice(0, MAX_TURN_ATTACHMENTS));
+      }
+      if (files.length > slots) {
+        setError(`单轮最多附带 ${MAX_TURN_ATTACHMENTS} 张截图，已添加前 ${slots} 张。`);
+      }
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setCapturing(false);
+    }
+  }
+
+  function handleRemoveDraft(index: number) {
+    const target = draftImages[index];
+    setDraftImages(prev => prev.filter((_, i) => i !== index));
+    if (target) {
+      void callHost('ai.discardDraft', { gameId, draftId: target.draftId }).catch(() => {});
+    }
+  }
+
+  function handleCancelCrop() {
+    if (!cropModal || cropping) return;
+    if (cropModal.existingIndex === null) {
+      void callHost('ai.discardDraft', { gameId, draftId: cropModal.draft.draftId }).catch(() => {});
+    }
+    setCropModal(null);
+    setCropRect(null);
+  }
+
+  function handleUseFullImage() {
+    if (!cropModal || cropping) return;
+    if (cropModal.existingIndex === null) {
+      setDraftImages(prev => [...prev, cropModal.draft].slice(0, MAX_TURN_ATTACHMENTS));
+    }
+    setCropModal(null);
+    setCropRect(null);
+    composerRef.current?.focus();
+  }
+
+  async function handleApplyCrop() {
+    if (!cropModal || !cropRect || cropping) return;
+    const img = cropImgRef.current;
+    if (!img || img.clientWidth <= 0 || img.clientHeight <= 0) return;
+    const scaleX = cropModal.draft.width / img.clientWidth;
+    const scaleY = cropModal.draft.height / img.clientHeight;
+    const x = Math.max(0, Math.round(cropRect.x * scaleX));
+    const y = Math.max(0, Math.round(cropRect.y * scaleY));
+    const width = Math.min(cropModal.draft.width - x, Math.round(cropRect.w * scaleX));
+    const height = Math.min(cropModal.draft.height - y, Math.round(cropRect.h * scaleY));
+    if (width < 16 || height < 16) {
+      setError('裁剪区域过小，请框选更大区域或直接使用全图。');
+      return;
+    }
+    setCropping(true);
+    setError('');
+    try {
+      const cropped = await callHost<AiDraftAttachment>('ai.cropDraft', {
+        gameId,
+        draftId: cropModal.draft.draftId,
+        x,
+        y,
+        width,
+        height,
+      });
+      void callHost('ai.discardDraft', { gameId, draftId: cropModal.draft.draftId }).catch(() => {});
+      if (cropModal.existingIndex === null) {
+        setDraftImages(prev => [...prev, cropped].slice(0, MAX_TURN_ATTACHMENTS));
+      } else {
+        const idx = cropModal.existingIndex;
+        setDraftImages(prev => prev.map((item, i) => (i === idx ? cropped : item)));
+      }
+      setCropModal(null);
+      setCropRect(null);
+      composerRef.current?.focus();
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setCropping(false);
+    }
+  }
+
+  function handleCropPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    const img = cropImgRef.current;
+    if (!img || event.button !== 0) return;
+    const rect = img.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, event.clientX - rect.left));
+    const y = Math.max(0, Math.min(rect.height, event.clientY - rect.top));
+    cropDragRef.current = { startX: x, startY: y, rect };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setCropRect({ x, y, w: 0, h: 0 });
+  }
+
+  function handleCropPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = cropDragRef.current;
+    if (!drag) return;
+    const cx = Math.max(0, Math.min(drag.rect.width, event.clientX - drag.rect.left));
+    const cy = Math.max(0, Math.min(drag.rect.height, event.clientY - drag.rect.top));
+    const x = Math.min(drag.startX, cx);
+    const y = Math.min(drag.startY, cy);
+    setCropRect({ x, y, w: Math.abs(cx - drag.startX), h: Math.abs(cy - drag.startY) });
+  }
+
+  function handleCropPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!cropDragRef.current) return;
+    cropDragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setCropRect(prev => (prev && (prev.w < 8 || prev.h < 8) ? null : prev));
+  }
+
   async function handleSend() {
     const question = draft.trim();
-    if (!question || sending || isGenerating || !!modelBlockedReason || passive) return;
+    if ((!question && draftImages.length === 0) || sending || capturing || isGenerating || !!modelBlockedReason || passive) return;
     setSending(true);
     setError('');
     autoStickRef.current = true;
     try {
+      const draftIds = draftImages.map(item => item.draftId);
       const response = await callHost<AiSendResponse>('ai.send', {
         gameId,
         question,
+        ...(draftIds.length > 0 ? { draftIds } : {}),
         ...(activeConvId ? { conversationId: activeConvId } : {}),
         ...(effectiveModelId ? { modelConfigId: effectiveModelId } : {}),
       });
       setDraft('');
+      setDraftImages([]);
       setActiveConvId(response.conversation.id);
       activeConvIdRef.current = response.conversation.id;
       setConversations(prev => [response.conversation, ...prev.filter(item => item.id !== response.conversation.id)]);
@@ -432,8 +672,20 @@ export function CompanionAi({
     }
   }
 
-  function handleEditReask(question: string) {
-    setDraft(question);
+  async function handleEditReask(turn: AiTurn) {
+    setDraft(turn.question);
+    if (turn.attachments.length > 0 && activeConvId) {
+      try {
+        const restored = await callHost<AiDraftAttachment[]>('ai.restoreTurnAttachments', {
+          gameId,
+          conversationId: activeConvId,
+          turnId: turn.id,
+        });
+        if (restored.length > 0) setDraftImages(restored.slice(0, MAX_TURN_ATTACHMENTS));
+      } catch (reason) {
+        setError(errorText(reason));
+      }
+    }
     composerRef.current?.focus();
   }
 
@@ -664,7 +916,24 @@ export function CompanionAi({
                 <article key={turn.id} className={`ai-turn status-${turn.status}`} data-turn-id={turn.id}>
                   <div className="ai-turn-user">
                     <span className="ai-turn-role">你</span>
-                    <div className="ai-turn-question">{turn.question}</div>
+                    <div className="ai-turn-user-body">
+                      <div className="ai-turn-question">{turn.question}</div>
+                      {turn.attachments && turn.attachments.length > 0 && (
+                        <div className="ai-turn-attachments" aria-label={`附带 ${turn.attachments.length} 张游戏截图`}>
+                          {turn.attachments.map((att, idx) => (
+                            <button
+                              key={att.id}
+                              type="button"
+                              className="ai-turn-thumb"
+                              title={`查看截图 ${idx + 1} (${att.width}×${att.height})`}
+                              onClick={() => setLightbox({ url: att.url, width: att.width, height: att.height })}
+                            >
+                              <img src={att.url} alt={`游戏截图 ${idx + 1}`} />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="ai-turn-assistant">
@@ -681,6 +950,11 @@ export function CompanionAi({
                       {turn.status === 'failed' && (
                         <span className="ai-turn-badge failed">未完成</span>
                       )}
+                      {turn.skippedHistoryImages && (
+                        <span className="ai-turn-badge history-images-skipped" title="当前纯文本模型仅读取历史文字，不回看旧截图">
+                          <ImageOff size={10} />未回看旧截图
+                        </span>
+                      )}
                       {isLocalOnly && (
                         <span className="ai-turn-badge local-only" title="本轮未触发外部联网，基于当前游戏记录与模型知识回答">未联网</span>
                       )}
@@ -696,6 +970,12 @@ export function CompanionAi({
                         </button>
                       )}
                     </header>
+
+                    {turn.skippedHistoryImages && (
+                      <p className="ai-history-skip-note" role="status">
+                        <ImageOff size={11} />当前纯文本模型仅读取历史文字，不回看旧截图。
+                      </p>
+                    )}
 
                     {showProgress && (
                       <div className="ai-stage-row" role="status">
@@ -765,7 +1045,7 @@ export function CompanionAi({
                               type="button"
                               className="text-button ai-small-btn"
                               disabled={sending}
-                              onClick={() => handleEditReask(turn.question)}
+                              onClick={() => { void handleEditReask(turn); }}
                             >
                               编辑重问
                             </button>
@@ -783,52 +1063,195 @@ export function CompanionAi({
       </div>
 
       {!passive && (
-        <form
-          className="ai-composer"
-          onSubmit={event => {
-            event.preventDefault();
-            if (isGenerating) void handleStop();
-            else void handleSend();
-          }}
-        >
-          <textarea
-            ref={composerRef}
-            className="ai-composer-input"
-            aria-label="输入 AI 提问"
-            rows={2}
-            placeholder={modelBlockedReason ? '请先在主界面配置可用的联网大模型…' : '提问攻略、配装、任务路线或结合待办推进思路…（Enter 发送，Shift+Enter 换行）'}
-            value={draft}
-            disabled={sending}
-            onChange={event => setDraft(event.target.value)}
-            onKeyDown={event => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                if (!isGenerating) void handleSend();
-              }
+        <div className="ai-composer-wrap">
+          {draftImages.length > 0 && (
+            <div className="ai-draft-tray" aria-label="待发送截图">
+              <div className="ai-draft-list">
+                {draftImages.map((item, idx) => (
+                  <div key={item.draftId} className="ai-draft-item" data-draft-id={item.draftId}>
+                    <button
+                      type="button"
+                      className="ai-draft-thumb"
+                      title={`预览或重新裁剪 (${item.width}×${item.height})`}
+                      onClick={() => {
+                        setCropRect(null);
+                        setCropModal({ draft: item, existingIndex: idx });
+                      }}
+                    >
+                      <img src={item.url} alt={`待发送截图 ${idx + 1}`} />
+                    </button>
+                    <button
+                      type="button"
+                      className="ai-draft-remove"
+                      aria-label={`移除第 ${idx + 1} 张截图`}
+                      onClick={() => handleRemoveDraft(idx)}
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <span className="ai-draft-count">{draftImages.length}/{MAX_TURN_ATTACHMENTS}</span>
+            </div>
+          )}
+
+          <form
+            className="ai-composer"
+            onSubmit={event => {
+              event.preventDefault();
+              if (isGenerating) void handleStop();
+              else void handleSend();
             }}
-          />
-          {isGenerating ? (
+          >
             <button
               type="button"
-              className="danger-button ai-send-btn"
-              disabled={stopping}
-              onClick={() => { void handleStop(); }}
+              className="icon-button ai-capture-btn"
+              aria-label="截取游戏画面"
+              title={draftImages.length >= MAX_TURN_ATTACHMENTS ? `已达单轮 ${MAX_TURN_ATTACHMENTS} 张截图上限` : '截取游戏画面（支持预览裁剪；也可 Ctrl+V 粘贴截图）'}
+              disabled={capturing || sending || isGenerating || draftImages.length >= MAX_TURN_ATTACHMENTS}
+              onClick={() => { void handleCaptureScreen(); }}
             >
-              {stopping ? <LoaderCircle size={14} className="spin" /> : <Square size={13} />}
-              <span>停止生成</span>
+              {capturing ? <LoaderCircle size={15} className="spin" /> : <Camera size={15} />}
             </button>
-          ) : (
-            <button
-              type="submit"
-              className="primary-button ai-send-btn"
-              disabled={sending || !draft.trim() || !!modelBlockedReason}
+            <textarea
+              ref={composerRef}
+              className="ai-composer-input"
+              aria-label="输入 AI 提问"
+              rows={2}
+              placeholder={modelBlockedReason ? '请先在主界面配置可用的联网大模型…' : '提问攻略、配装或结合截图分析…（可点击截图或 Ctrl+V 贴图，Enter 发送）'}
+              value={draft}
+              disabled={sending}
+              onChange={event => setDraft(event.target.value)}
+              onPaste={event => { void handleComposerPaste(event); }}
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault();
+                  if (!isGenerating) void handleSend();
+                }
+              }}
+            />
+            {isGenerating ? (
+              <button
+                type="button"
+                className="danger-button ai-send-btn"
+                disabled={stopping}
+                onClick={() => { void handleStop(); }}
+              >
+                {stopping ? <LoaderCircle size={14} className="spin" /> : <Square size={13} />}
+                <span>停止生成</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="primary-button ai-send-btn"
+                disabled={sending || capturing || (!draft.trim() && draftImages.length === 0) || !!modelBlockedReason}
+              >
+                {sending ? <LoaderCircle size={14} className="spin" /> : <SendHorizontal size={14} />}
+                <span>发送</span>
+              </button>
+            )}
+          </form>
+        </div>
+      )}
+
+      {cropModal && !passive && (
+        <div className="ai-crop-modal" role="dialog" aria-modal="true" aria-label="截图预览与裁剪">
+          <header className="ai-crop-head">
+            <div className="ai-crop-title">
+              <Crop size={14} />
+              <span>截图预览与裁剪</span>
+              <small>{cropModal.draft.width} × {cropModal.draft.height}</small>
+            </div>
+            <button type="button" className="icon-button" aria-label="取消截图" disabled={cropping} onClick={handleCancelCrop}>
+              <X size={14} />
+            </button>
+          </header>
+
+          <div className="ai-crop-stage">
+            <div
+              className="ai-crop-canvas-wrap"
+              onPointerDown={handleCropPointerDown}
+              onPointerMove={handleCropPointerMove}
+              onPointerUp={handleCropPointerUp}
             >
-              {sending ? <LoaderCircle size={14} className="spin" /> : <SendHorizontal size={14} />}
-              <span>发送</span>
-            </button>
-          )}
-        </form>
+              <img
+                ref={cropImgRef}
+                src={cropModal.draft.url}
+                alt="待裁剪游戏截图"
+                draggable={false}
+              />
+              {cropRect && cropRect.w >= 4 && cropRect.h >= 4 && (
+                <div
+                  className="ai-crop-rect"
+                  style={{
+                    left: `${cropRect.x}px`,
+                    top: `${cropRect.y}px`,
+                    width: `${cropRect.w}px`,
+                    height: `${cropRect.h}px`,
+                  }}
+                />
+              )}
+            </div>
+          </div>
+
+          <footer className="ai-crop-foot">
+            <span className="ai-crop-hint">
+              {cropRect ? '已框选区域，可重新拖拽或直接应用裁剪' : '在画面上按住鼠标左键拖拽可框选裁剪区域'}
+            </span>
+            <div className="ai-crop-actions">
+              {cropRect && (
+                <button type="button" className="text-button ai-small-btn" disabled={cropping} onClick={() => setCropRect(null)}>
+                  清除框选
+                </button>
+              )}
+              <button type="button" className="secondary-button ai-small-btn" disabled={cropping} onClick={handleCancelCrop}>
+                取消
+              </button>
+              <button
+                type="button"
+                className={(cropRect ? 'secondary-button' : 'primary-button') + ' ai-small-btn ai-crop-full-btn'}
+                disabled={cropping}
+                onClick={handleUseFullImage}
+              >
+                {cropModal.existingIndex === null ? '直接使用全图' : '保持原图'}
+              </button>
+              {cropRect && (
+                <button
+                  type="button"
+                  className="primary-button ai-small-btn ai-crop-apply-btn"
+                  disabled={cropping}
+                  onClick={() => { void handleApplyCrop(); }}
+                >
+                  {cropping ? <LoaderCircle size={12} className="spin" /> : <Crop size={12} />}
+                  {cropModal.existingIndex === null ? '应用裁剪并添加' : '应用裁剪'}
+                </button>
+              )}
+            </div>
+          </footer>
+        </div>
+      )}
+
+      {lightbox && (
+        <div
+          className="ai-lightbox-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="查看大图"
+          onClick={() => setLightbox(null)}
+        >
+          <div className="ai-lightbox-card" onClick={event => event.stopPropagation()}>
+            <header className="ai-lightbox-head">
+              <span>{lightbox.width} × {lightbox.height}</span>
+              <button type="button" className="icon-button" aria-label="关闭大图" onClick={() => setLightbox(null)}>
+                <X size={14} />
+              </button>
+            </header>
+            <div className="ai-lightbox-body">
+              <img src={lightbox.url} alt="游戏截图大图" />
+            </div>
+          </div>
+        </div>
       )}
     </section>
   );

@@ -6,11 +6,16 @@
 #include "shell_app.h"
 #include "runtime.h"
 #include "frameless_dialog.h"
+#include "vulkan_cleanup.h"
 
 namespace {
 struct ComApartment {
   HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   ~ComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+};
+struct ScopedHandle {
+  HANDLE handle = nullptr;
+  ~ScopedHandle() { if (handle) CloseHandle(handle); }
 };
 int RunMain(HINSTANCE instance, void* sandbox_info) {
   CefMainArgs args(instance);
@@ -19,6 +24,26 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   if (subprocess_exit >= 0) return subprocess_exit;
   ComApartment com;
   if (FAILED(com.result)) return 1;
+  auto command = CefCommandLine::CreateCommandLine();
+  command->InitFromString(GetCommandLineW());
+  PWSTR local_app_data = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &local_app_data))) return 1;
+  std::filesystem::path data = std::filesystem::path(local_app_data) / L"XinGameMate";
+  CoTaskMemFree(local_app_data);
+  if (command->HasSwitch("gamemate-cleanup-vulkan")) {
+    if (command->HasSwitch("gamemate-data-dir")) {
+      data = std::filesystem::path(command->GetSwitchValue("gamemate-data-dir").ToWString());
+      if (!data.is_absolute()) return 1;
+    }
+    const bool purge_data = command->HasSwitch("gamemate-purge-data");
+    const bool touch_registry = !command->HasSwitch("gamemate-no-registry");
+    try {
+      gamemate::CleanupVulkanForUninstall(data, purge_data, touch_registry);
+      return 0;
+    } catch (...) {
+      return 1;
+    }
+  }
   if (!sandbox_info) {
     gamemate::FramelessMessageBox(nullptr, L"请通过 XinGameMate.exe 启动，浏览器沙箱必须保持启用。", L"Xin GameMate", MB_OK);
     return 1;
@@ -31,17 +56,13 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
     gamemate::FramelessMessageBox(nullptr, L"未找到本地界面资源。请重新构建，或恢复程序旁的 ui 文件夹。", L"Xin GameMate", MB_OK);
     return 1;
   }
-  PWSTR local_app_data = nullptr;
-  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &local_app_data))) return 1;
-  std::filesystem::path data = std::filesystem::path(local_app_data) / L"XinGameMate";
-  CoTaskMemFree(local_app_data);
-  auto command = CefCommandLine::CreateCommandLine();
-  command->InitFromString(GetCommandLineW());
   const bool test_mode = command->HasSwitch("gamemate-test");
   if (test_mode && command->HasSwitch("gamemate-data-dir")) {
     data = std::filesystem::path(command->GetSwitchValue("gamemate-data-dir").ToWString());
     if (!data.is_absolute()) return 1;
   }
+  ScopedHandle instance_mutex;
+  if (!test_mode) instance_mutex.handle = CreateMutexW(nullptr, FALSE, L"Local\\XinGameMate.Instance");
   std::error_code error;
   std::filesystem::create_directories(data / L"logs", error);
   if (error) {
@@ -50,7 +71,15 @@ int RunMain(HINSTANCE instance, void* sandbox_info) {
   }
   gamemate::SetLogFile(data / L"logs" / L"host.log");
   gamemate::Log("app.starting");
-  app->Configure(instance, assets, data, test_mode);
+  std::string update_url_override;
+  bool update_dry_run = false;
+  if (test_mode) {
+    if (command->HasSwitch("gamemate-update-url")) {
+      update_url_override = command->GetSwitchValue("gamemate-update-url").ToString();
+    }
+    update_dry_run = command->HasSwitch("gamemate-update-dry-run");
+  }
+  app->Configure(instance, assets, data, test_mode, std::move(update_url_override), update_dry_run);
   CefSettings settings;
   settings.command_line_args_disabled = true;
   settings.windowless_rendering_enabled = true;

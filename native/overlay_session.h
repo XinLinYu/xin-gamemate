@@ -2,15 +2,21 @@
 
 #include <filesystem>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+#include "ai_attachments.h"
 #include "offscreen_view.h"
 #include "game_sessions.h"
 
 namespace gamemate {
+struct CapturedGameFrame {
+  EncodedImage image;
+  std::string source;  // "overlay" | "window"
+};
 struct GameEntry;
 class GameLibrary;
 class HostWindow;
@@ -35,6 +41,8 @@ class OverlaySession {
   void SetForegroundHandler(std::function<void(HWND)> handler) { foreground_changed_ = std::move(handler); }
   void SetConfirmedTargets(std::vector<std::filesystem::path> paths) { confirmed_targets_ = std::move(paths); }
   void SetRevealTarget(const GameProcess& target) { reveal_target_ = target; }
+  // Thread-safe clean game-frame capture: uses pre-overlay backbuffer when attached, falling back to window capture.
+  CapturedGameFrame CaptureGameFrame(HWND fallback_window);
  private:
   static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
   void Toggle(HWND target = nullptr, bool test_target = false);
@@ -60,10 +68,12 @@ class OverlaySession {
   overlay::Shared* shared_ = nullptr;
   std::thread worker_;
   std::mutex mutex_;
+  std::mutex capture_mutex_;
+  std::atomic<bool> capture_abort_{false};
   std::string phase_ = "idle", error_;
   std::string selected_id_, failure_stage_;
   int failure_code_ = 0;
-  struct Diagnostics { LONG api = 0, calls = 0, presents = 0, queue_source = 0, queue_pending = 0, render_error = 0, initialization_error = 0; } diagnostics_;
+  struct Diagnostics { LONG api = 0, calls = 0, presents = 0, queue_source = 0, queue_pending = 0, render_error = 0, initialization_error = 0; } diagnostics_, last_waiting_;
   std::optional<GameProcess> attempted_target_;
   bool retry_on_foreground_ = false;
   unsigned transient_retries_ = 0;

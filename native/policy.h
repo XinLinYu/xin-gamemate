@@ -7,11 +7,21 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "0.9.0-alpha";
+inline constexpr char kVersion[] = "1.0.0";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));
   return url == kUiUrl;
+}
+
+inline bool IsEntryId(std::string_view id) {
+  if (id.size() != 36) return false;
+  for (size_t index = 0; index < id.size(); ++index) {
+    if (index == 8 || index == 13 || index == 18 || index == 23) { if (id[index] != '-') return false; }
+    else if (!((id[index] >= '0' && id[index] <= '9') || (id[index] >= 'a' && id[index] <= 'f') ||
+               (id[index] >= 'A' && id[index] <= 'F'))) return false;
+  }
+  return true;
 }
 
 inline std::optional<std::string> AssetPath(std::string_view url) {
@@ -33,13 +43,24 @@ inline std::optional<std::string> AssetPath(std::string_view url) {
       return std::nullopt;
     }
   }
+  if (path.starts_with("assets/ai-drafts/")) {
+    const auto suffix = path.substr(17);
+    if (suffix.size() != 40 || !IsEntryId(suffix.substr(0, 36)) || !suffix.ends_with(".jpg")) return std::nullopt;
+    return std::string(path);
+  }
+  if (path.starts_with("assets/ai-attachments/")) {
+    const auto suffix = path.substr(22);
+    if (suffix.size() != 77 || suffix[36] != '/' ||
+        !IsEntryId(suffix.substr(0, 36)) || !IsEntryId(suffix.substr(37, 36)) || !suffix.ends_with(".jpg")) return std::nullopt;
+    return std::string(path);
+  }
   if (!(path.ends_with(".js") || path.ends_with(".css") ||
         path.ends_with(".svg") || path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".woff2"))) return std::nullopt;
   return std::string(path);
 }
 
 inline bool IsAllowedMethod(std::string_view method) {
-  return method == "app.info" || method == "window.hide" ||
+  return method == "app.info" || method == "app.openLicenses" || method == "app.openLogs" || method == "window.hide" ||
          method == "window.show" || method == "window.minimize" || method == "window.toggleMaximize" ||
          method == "window.close" || method == "window.resolveClose" || method == "app.quit" || method == "library.list" ||
          method == "window.opacity" || method == "window.layout" ||
@@ -58,24 +79,16 @@ inline bool IsAllowedMethod(std::string_view method) {
          method == "ai.conversations" || method == "ai.turns" || method == "ai.create" ||
          method == "ai.rename" || method == "ai.selectModel" || method == "ai.send" ||
          method == "ai.retry" || method == "ai.stop" || method == "ai.deleteConversation" ||
-         method == "ai.openSource" ||
+         method == "ai.openSource" || method == "ai.captureScreen" || method == "ai.stageImage" ||
+         method == "ai.cropDraft" || method == "ai.discardDraft" || method == "ai.restoreTurnAttachments" ||
          method == "session.status" || method == "session.current" || method == "session.page" ||
          method == "session.correct" || method == "session.candidate" || method == "session.bind" ||
-         method == "session.cancel";
+         method == "session.cancel" ||
+         method == "update.status" || method == "update.check" || method == "update.install";
 }
 
 inline bool IsCloseResponseAction(std::string_view action) {
   return action == "cancel" || action == "hide" || action == "quit";
-}
-
-inline bool IsEntryId(std::string_view id) {
-  if (id.size() != 36) return false;
-  for (size_t index = 0; index < id.size(); ++index) {
-    if (index == 8 || index == 13 || index == 18 || index == 23) { if (id[index] != '-') return false; }
-    else if (!((id[index] >= '0' && id[index] <= '9') || (id[index] >= 'a' && id[index] <= 'f') ||
-               (id[index] >= 'A' && id[index] <= 'F'))) return false;
-  }
-  return true;
 }
 
 inline std::optional<std::string> SteamAssetPath(std::string_view app_id, std::string format, std::string_view file) {
@@ -102,6 +115,11 @@ inline bool IsDataKey(std::string_view key) {
 
 inline bool IsModelProvider(std::string_view provider) {
   return provider == "deepseek" || provider == "glm" || provider == "qwen" || provider == "doubao";
+}
+
+inline bool IsSearchSource(std::string_view source) {
+  return source == "baidu" || source == "bing" || source == "google" ||
+         source == "bilibili" || source == "youtube" || source == "xiaoheihe";
 }
 
 inline bool IsModelVerifyStatus(std::string_view status) {

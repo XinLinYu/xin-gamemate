@@ -25,6 +25,13 @@ int main() {
   check(IsEntryId("12345678-1234-1234-1234-123456789abc"), "stable game ID");
   check(AssetPath(std::string(kUiOrigin) + "/assets/covers/12345678-1234-1234-1234-123456789abc.png?v=123").has_value(), "cover revision reloads through the same protected handler");
   check(!AssetPath(std::string(kUiOrigin) + "/assets/covers/12345678-1234-1234-1234-123456789abc.jpg?v=../secret"), "cover query cannot address other files");
+  check(AssetPath(std::string(kUiOrigin) + "/assets/ai-drafts/12345678-1234-1234-1234-123456789abc.jpg").has_value(), "in-memory AI draft JPEG asset allowed");
+  check(!AssetPath(std::string(kUiOrigin) + "/assets/ai-drafts/not-a-uuid.jpg"), "malformed AI draft asset rejected");
+  check(!AssetPath(std::string(kUiOrigin) + "/assets/ai-drafts/12345678-1234-1234-1234-123456789abc.png"), "non-JPEG AI draft rejected");
+  check(AssetPath(std::string(kUiOrigin) + "/assets/ai-attachments/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222.jpg").has_value(), "persisted AI attachment JPEG asset allowed");
+  check(!AssetPath(std::string(kUiOrigin) + "/assets/ai-attachments/11111111-1111-4111-8111-111111111111/../22222222-2222-4222-8222-222222222222.jpg"), "AI attachment path traversal rejected");
+  check(!AssetPath(std::string(kUiOrigin) + "/assets/ai-attachments/11111111-1111-4111-8111-111111111111/secret.jpg"), "AI attachment non-UUID filename rejected");
+  check(!AssetPath(std::string(kUiOrigin) + "/assets/ai-attachments/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222.jpg?v=1"), "AI attachment query rejected");
   check(SteamAssetPath("42", "steam/apps/42/${FILENAME}?t=123", "resource/library_schinese.jpg") == "/store_item_assets/steam/apps/42/resource/library_schinese.jpg?t=123", "Steam asset preserves the returned per-resource path");
   for (const char* file : {"../other.jpg", "https://evil.test/a.jpg", "%2e%2e/private.jpg", "a\\b.jpg", "//evil.test/a.jpg", "x.jpg\r\nHeader:value"}) check(!SteamAssetPath("42", "steam/apps/42/${FILENAME}", file), "untrusted Steam asset path rejected");
   check(!SteamAssetPath("42", "steam/apps/43/${FILENAME}", "cover.jpg"), "Steam image must match the requested AppID");
@@ -40,10 +47,12 @@ int main() {
   for (const char* method : {"credentials.read", "credentials.use", "data.execute"}) check(!IsAllowedMethod(method), method);
   for (const char* method : {"models.providers", "models.list", "models.save", "models.remove", "models.setDefault", "models.test"}) check(IsAllowedMethod(method), method);
   for (const char* method : {"models.secret", "models.readKey", "models.rawHttp", "models.exec"}) check(!IsAllowedMethod(method), method);
-  for (const char* method : {"ai.conversations", "ai.turns", "ai.create", "ai.rename", "ai.selectModel", "ai.send", "ai.retry", "ai.stop", "ai.deleteConversation", "ai.openSource"}) check(IsAllowedMethod(method), method);
-  for (const char* method : {"ai.rawRequest", "ai.openExternal", "ai.clearAll", "ai.readKey"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"ai.conversations", "ai.turns", "ai.create", "ai.rename", "ai.selectModel", "ai.send", "ai.retry", "ai.stop", "ai.deleteConversation", "ai.openSource", "ai.captureScreen", "ai.stageImage", "ai.cropDraft", "ai.discardDraft", "ai.restoreTurnAttachments"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"ai.rawRequest", "ai.openExternal", "ai.clearAll", "ai.readKey", "ai.pickFile", "ai.readDiskImage"}) check(!IsAllowedMethod(method), method);
   for (const char* provider : {"deepseek", "glm", "qwen", "doubao"}) check(IsModelProvider(provider), provider);
   for (const char* provider : {"", "openai", "DEEPSEEK", "custom"}) check(!IsModelProvider(provider), "unsupported provider rejected");
+  for (const char* source : {"baidu", "bing", "google", "bilibili", "youtube", "xiaoheihe"}) check(IsSearchSource(source), source);
+  for (const char* source : {"", "file", "XIAOHEIHE", "https://www.xiaoheihe.cn/app/search/list?q=a", "nga"}) check(!IsSearchSource(source), "unsupported search source rejected");
   for (const char* status : {"unverified", "verified", "no_web_search", "failed"}) check(IsModelVerifyStatus(status), status);
   for (const char* status : {"", "ok", "pending"}) check(!IsModelVerifyStatus(status), "invalid verify status rejected");
   for (const char* url : {"https://api.deepseek.com", "https://open.bigmodel.cn/api/paas/v4", "https://dashscope.aliyuncs.com/", "https://ark.cn-beijing.volces.com/api/v3", "https://proxy.example.com:8443/v1"}) {
@@ -58,6 +67,8 @@ int main() {
   check(NormalizeModelBaseUrl("https://api.deepseek.com///") == "https://api.deepseek.com", "trailing slashes normalized");
   for (const char* method : {"session.status", "session.current", "session.page", "session.correct", "session.candidate", "session.bind", "session.cancel"}) check(IsAllowedMethod(method), method);
   for (const char* method : {"session.attachPid", "session.exec", "session.bindPath", "session.addCurrent"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"update.status", "update.check", "update.install"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"update.exec", "update.setUrl", "update.download", "update.run"}) check(!IsAllowedMethod(method), method);
   for (const char* path : {"../logs/host.log", "assets/../secret.js", "assets/%2e%2e/secret.js",
        "assets/%252e%252e/secret.js", "assets/a.js?path=secret", "assets/a.js/secret", "assets//a.js",
        "assets/a\\b.js", "assets/c:/a.js", "assets/.hidden", "assets/config.json", "index.html/evil",
@@ -66,8 +77,8 @@ int main() {
   }
   check(!AssetPath("https://example.com/assets/main.js"), "external resource");
   check(!AssetPath("https://app.xin-gamemate.invalid.evil/assets/a.js"), "spoofed asset origin");
-  for (const char* method : {"app.info", "window.hide", "window.show", "window.minimize", "window.toggleMaximize", "window.close", "window.resolveClose", "app.quit", "library.list", "library.scanSteam", "library.pickManual", "library.import", "library.open", "library.remove", "library.get", "settings.get", "settings.set"}) check(IsAllowedMethod(method), method);
-  for (const char* method : {"", "shell.exec", "file.read", "window.hide ", "window.close ", "Window.Minimize", "window.setBounds", "App.Info", "__proto__"}) check(!IsAllowedMethod(method), method);
+  for (const char* method : {"app.info", "app.openLicenses", "app.openLogs", "window.hide", "window.show", "window.minimize", "window.toggleMaximize", "window.close", "window.resolveClose", "app.quit", "library.list", "library.scanSteam", "library.pickManual", "library.import", "library.open", "library.remove", "library.get", "settings.get", "settings.set"}) check(IsAllowedMethod(method), method);
+  for (const char* method : {"", "shell.exec", "file.read", "app.openPath", "window.hide ", "window.close ", "Window.Minimize", "window.setBounds", "App.Info", "__proto__"}) check(!IsAllowedMethod(method), method);
   for (const char* action : {"cancel", "hide", "quit"}) check(IsCloseResponseAction(action), action);
   for (const char* action : {"", "ask", "exit", "QUIT", "quit "}) check(!IsCloseResponseAction(action), action);
   std::cout << checked << " policy checks, " << failed << " failures\n";

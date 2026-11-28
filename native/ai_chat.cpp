@@ -200,6 +200,20 @@ void InspectSearchToolState(const json::Value& obj, bool& invoked, bool& failed)
   }
 }
 
+std::string ExtractMessageContentText(const json::Value* content) {
+  if (!content) return {};
+  if (content->IsString()) return content->AsString();
+  if (const auto* arr = content->AsArray()) {
+    std::string out;
+    for (const auto& item : *arr) {
+      if (!item.IsObject()) continue;
+      out += item.GetString("text");
+    }
+    return out;
+  }
+  return {};
+}
+
 std::string ExtractTextFromCompletedObject(const json::Value& root) {
   std::string text;
   if (const auto* output = root.Get("output")) {
@@ -217,7 +231,7 @@ std::string ExtractTextFromCompletedObject(const json::Value& root) {
     } else if (output->IsObject()) {
       if (const auto* choices = output->Get("choices"); choices && choices->IsArray() && !choices->AsArray()->empty()) {
         const auto& c = (*choices->AsArray())[0];
-        if (const auto* msg = c.Get("message"); msg && msg->IsObject()) text += msg->GetString("content");
+        if (const auto* msg = c.Get("message"); msg && msg->IsObject()) text += ExtractMessageContentText(msg->Get("content"));
       } else {
         text += output->GetString("text");
       }
@@ -226,7 +240,7 @@ std::string ExtractTextFromCompletedObject(const json::Value& root) {
   if (text.empty()) {
     if (const auto* choices = root.Get("choices"); choices && choices->IsArray() && !choices->AsArray()->empty()) {
       const auto& c = (*choices->AsArray())[0];
-      if (const auto* msg = c.Get("message"); msg && msg->IsObject()) text += msg->GetString("content");
+      if (const auto* msg = c.Get("message"); msg && msg->IsObject()) text += ExtractMessageContentText(msg->Get("content"));
     }
   }
   return text;
@@ -263,6 +277,21 @@ bool LooksLikeContextOverflow(std::string_view lower_error) {
       "context_length_exceeded", "maximum context length", "context length",
       "token limit", "too many tokens", "range of input length", "input is too long",
       "exceeds the maximum", "prompt is too long", "上下文长度", "超出最大长度",
+  };
+  for (const auto signal : kSignals) {
+    if (lower_error.find(signal) != std::string_view::npos) return true;
+  }
+  return false;
+}
+
+bool LooksLikeVisionUnsupported(std::string_view lower_error) {
+  constexpr std::string_view kSignals[] = {
+      "image_url", "input_image", "multimodal", "vision", "visual",
+      "does not support image", "not support image", "unsupported image",
+      "image input", "cannot read image", "not a multimodal", "text-only",
+      "text only", "content must be a string", "expected a string",
+      "invalid content type", "unsupported content type", "unknown variant `image",
+      "不支持图片", "不支持图像", "不支持多模态", "不支持视觉", "仅支持文本", "无法识别图片",
   };
   for (const auto signal : kSignals) {
     if (lower_error.find(signal) != std::string_view::npos) return true;
@@ -319,7 +348,8 @@ std::optional<ParsedUrl> SplitUrl(std::string_view url, bool allow_loopback_http
 }
 
 std::pair<std::string, std::string> ClassifyStreamFailure(int status_code, int transport_error, bool timed_out,
-                                                          std::string_view raw_error, std::string_view secret) {
+                                                          std::string_view raw_error, std::string_view secret,
+                                                          bool request_had_images = false) {
   if (timed_out) return {"request_failed", "模型响应超时，请检查网络或代理设置后手动重试。"};
   if (transport_error != 0 || status_code == 0) return {"search_failed", "联网检索失败：无法连接到模型服务，请检查网络、代理或服务地址后重试。"};
   const auto parsed = json::Parse(raw_error);
@@ -331,6 +361,9 @@ std::pair<std::string, std::string> ClassifyStreamFailure(int status_code, int t
   if (status_code == 401) return {"request_failed", "API 密钥无效或鉴权失败，请前往主界面「模型配置」检查密钥。"};
   if (status_code == 402) return {"request_failed", "账户余额不足或配额已用尽，请检查服务商控制台。"};
   if (status_code == 429) return {"request_failed", "请求触发服务商频率限制（HTTP 429），请稍后手动重试。"};
+  if (request_had_images && (status_code == 400 || status_code == 404 || status_code == 422) && LooksLikeVisionUnsupported(lower)) {
+    return {"vision_unsupported", "当前所选模型不支持识别图片。已保留你的文字与截图，请切换支持视觉的模型（如 glm-4.5v、qwen-vl-max、deepseek-flash、doubao 等）后重试。"};
+  }
   if (LooksLikeSearchError(lower)) {
     return {"search_failed", "联网检索失败：当前模型或服务商联网工具不可用，请更换支持对话内联网的模型配置后重试。"};
   }
@@ -338,26 +371,65 @@ std::pair<std::string, std::string> ClassifyStreamFailure(int status_code, int t
   return {"request_failed", "请求未能完成（HTTP " + std::to_string(status_code) + "），请核对模型配置后重试。"};
 }
 
+constexpr int kEstimatedTokensPerImage = 768;
+
 int EstimateMessagesTokens(const std::vector<AiChatMessage>& messages) {
   int total = 0;
-  for (const auto& m : messages) total += EstimateTokens(m.content) + 12;
+  for (const auto& m : messages) {
+    total += EstimateTokens(m.content) + 12 + static_cast<int>(m.images.size()) * kEstimatedTokensPerImage;
+  }
   return total;
 }
 
-std::vector<AiChatMessage> BuildHistoryMessages(const std::string& summary, const std::vector<AiTurn>& turns) {
+std::vector<AiChatMessage> BuildHistoryMessages(const std::string& summary, const std::vector<AiTurn>& turns,
+                                                const LocalData* data = nullptr, const std::string& game_id = "",
+                                                size_t current_image_count = 0) {
   std::vector<AiChatMessage> out;
   if (!summary.empty()) {
-    out.push_back({"user", "【较早对话摘要】\n" + summary});
-    out.push_back({"assistant", "已了解较早对话背景，将继续结合最新游戏记录与联网攻略为你解答。"});
+    out.push_back({"user", "【较早对话摘要】\n" + summary, {}});
+    out.push_back({"assistant", "已了解较早对话背景，将继续结合最新游戏记录与联网攻略为你解答。", {}});
   }
-  for (const auto& turn : turns) {
-    out.push_back({"user", turn.question});
-    out.push_back({"assistant", turn.answer});
+  const auto selected_atts = data && !game_id.empty()
+      ? SelectWindowedHistoryAttachments(turns, current_image_count, kMaxRequestImages)
+      : std::vector<std::vector<AiAttachmentMeta>>(turns.size());
+  for (size_t i = 0; i < turns.size(); ++i) {
+    std::vector<AiChatImage> imgs;
+    if (data && !game_id.empty() && i < selected_atts.size()) {
+      for (const auto& meta : selected_atts[i]) {
+        const auto bytes = data->ReadAttachmentBytes(game_id, meta.file);
+        if (!bytes) {
+          Log("ai.history_attachment_missing");
+          continue;
+        }
+        imgs.push_back({"image/jpeg", Base64Encode(*bytes), meta.width, meta.height});
+      }
+    }
+    out.push_back({"user", turns[i].question, std::move(imgs)});
+    out.push_back({"assistant", turns[i].answer, {}});
   }
   return out;
 }
 
 }  // namespace
+
+std::vector<std::vector<AiAttachmentMeta>> SelectWindowedHistoryAttachments(
+    const std::vector<AiTurn>& unsummarized, size_t current_image_count, size_t max_total_images) {
+  std::vector<std::vector<AiAttachmentMeta>> selected(unsummarized.size());
+  size_t remaining = current_image_count >= max_total_images ? 0 : (max_total_images - current_image_count);
+  for (size_t i = unsummarized.size(); i > 0 && remaining > 0; --i) {
+    auto items = ParseAttachmentsJson(unsummarized[i - 1].attachments_json);
+    if (items.empty()) continue;
+    if (items.size() <= remaining) {
+      remaining -= items.size();
+      selected[i - 1] = std::move(items);
+    } else {
+      // Keep the most recent images from this turn while preserving their relative order.
+      selected[i - 1].assign(items.end() - static_cast<ptrdiff_t>(remaining), items.end());
+      remaining = 0;
+    }
+  }
+  return selected;
+}
 
 std::string SerializeCitationsJson(const std::vector<SourceCitation>& sources) {
   json::Array arr;
@@ -379,7 +451,7 @@ std::string BuildGameContextPrompt(const std::string& display_name, const std::s
       << "1. 涉及当前游戏的外部攻略、机制、任务流程、BOSS 打法、配装、收集位置或版本变动时，必须调用联网检索核对可靠资料后再作答。\n"
       << "2. 若玩家仅询问或整理自己已记录的待办事项与备忘录，或仅归纳、改写本对话前文已讨论的攻略内容，可直接基于当前游戏记录与对话历史准确作答，无需强行联网。\n"
       << "3. 严禁编造或猜测网页链接；仅依据真实检索到的资料引用链接。\n"
-      << "4. 充分结合玩家自己的待办进度和备忘录线索，避免给出与玩家当前进度矛盾的建议。\n";
+      << "4. 充分结合玩家自己的待办进度、备忘录线索以及附带的游戏截图画面（界面提示、地图位置、装备数值、任务文本等），避免给出与玩家当前进度矛盾的建议。\n";
   if (force_web_search) {
     out << "5. 【联网重答要求】玩家已明确要求本轮执行联网检索核对外部资料，请务必调用联网工具检索后再作答，切勿仅凭记忆回答。\n";
   }
@@ -420,13 +492,64 @@ std::string BuildGameContextPrompt(const std::string& display_name, const std::s
 
 AiStreamRequest BuildChatStreamRequest(const ModelConfig& config, const std::string& system_prompt,
                                        const std::vector<AiChatMessage>& history, const std::string& question,
-                                       bool force_web_search) {
+                                       bool force_web_search, const std::vector<AiChatImage>& current_images) {
   const std::string base = NormalizeModelBaseUrl(config.base_url);
-  auto build_messages = [&](bool include_system) {
+  bool has_any_images = !current_images.empty();
+  if (!has_any_images) {
+    for (const auto& item : history) {
+      if (!item.images.empty()) { has_any_images = true; break; }
+    }
+  }
+
+  auto data_url = [](const AiChatImage& img) {
+    return "data:" + (img.mime_type.empty() ? std::string("image/jpeg") : img.mime_type) + ";base64," + img.base64_data;
+  };
+
+  auto build_responses_messages = [&](bool include_system) {
+    auto make_msg = [&](const std::string& role, const std::string& text, const std::vector<AiChatImage>& imgs) {
+      if (imgs.empty()) return json::Object{{"role", role}, {"content", text}};
+      json::Array blocks;
+      if (!text.empty()) blocks.push_back(json::Object{{"type", "input_text"}, {"text", text}});
+      for (const auto& img : imgs) {
+        blocks.push_back(json::Object{{"type", "input_image"}, {"image_url", data_url(img)}});
+      }
+      return json::Object{{"role", role}, {"content", std::move(blocks)}};
+    };
     json::Array msgs;
-    if (include_system) msgs.push_back(json::Object{{"role", "system"}, {"content", system_prompt}});
-    for (const auto& item : history) msgs.push_back(json::Object{{"role", item.role}, {"content", item.content}});
-    msgs.push_back(json::Object{{"role", "user"}, {"content", question}});
+    if (include_system) msgs.push_back(make_msg("system", system_prompt, {}));
+    for (const auto& item : history) msgs.push_back(make_msg(item.role, item.content, item.images));
+    msgs.push_back(make_msg("user", question, current_images));
+    return msgs;
+  };
+
+  auto build_chat_completions_messages = [&](bool include_system) {
+    auto make_msg = [&](const std::string& role, const std::string& text, const std::vector<AiChatImage>& imgs) {
+      if (imgs.empty()) return json::Object{{"role", role}, {"content", text}};
+      json::Array blocks;
+      if (!text.empty()) blocks.push_back(json::Object{{"type", "text"}, {"text", text}});
+      for (const auto& img : imgs) {
+        blocks.push_back(json::Object{{"type", "image_url"}, {"image_url", json::Object{{"url", data_url(img)}}}});
+      }
+      return json::Object{{"role", role}, {"content", std::move(blocks)}};
+    };
+    json::Array msgs;
+    if (include_system) msgs.push_back(make_msg("system", system_prompt, {}));
+    for (const auto& item : history) msgs.push_back(make_msg(item.role, item.content, item.images));
+    msgs.push_back(make_msg("user", question, current_images));
+    return msgs;
+  };
+
+  auto build_dashscope_multimodal_messages = [&]() {
+    auto make_msg = [&](const std::string& role, const std::string& text, const std::vector<AiChatImage>& imgs) {
+      json::Array blocks;
+      for (const auto& img : imgs) blocks.push_back(json::Object{{"image", data_url(img)}});
+      blocks.push_back(json::Object{{"text", text}});
+      return json::Object{{"role", role}, {"content", std::move(blocks)}};
+    };
+    json::Array msgs;
+    msgs.push_back(make_msg("system", system_prompt, {}));
+    for (const auto& item : history) msgs.push_back(make_msg(item.role, item.content, item.images));
+    msgs.push_back(make_msg("user", question, current_images));
     return msgs;
   };
 
@@ -435,7 +558,7 @@ AiStreamRequest BuildChatStreamRequest(const ModelConfig& config, const std::str
     json::Object payload;
     payload["model"] = config.model;
     payload["instructions"] = system_prompt;
-    payload["input"] = build_messages(false);
+    payload["input"] = build_responses_messages(false);
     payload["tools"] = json::Array{json::Object{{"type", "deepseek_web_search"}}};
     payload["max_output_tokens"] = config.output_reserve;
     payload["stream"] = true;
@@ -448,7 +571,7 @@ AiStreamRequest BuildChatStreamRequest(const ModelConfig& config, const std::str
     ws["search_result"] = true;
     json::Object payload;
     payload["model"] = config.model;
-    payload["messages"] = build_messages(true);
+    payload["messages"] = build_chat_completions_messages(true);
     payload["tools"] = json::Array{json::Object{{"type", "web_search"}, {"web_search", std::move(ws)}}};
     payload["max_tokens"] = config.output_reserve;
     payload["stream"] = true;
@@ -462,18 +585,28 @@ AiStreamRequest BuildChatStreamRequest(const ModelConfig& config, const std::str
     if (base.ends_with("/compatible-mode/v1") || base.ends_with("/v1")) {
       json::Object payload;
       payload["model"] = config.model;
-      payload["messages"] = build_messages(true);
+      payload["messages"] = build_chat_completions_messages(true);
       payload["enable_search"] = true;
       payload["search_options"] = std::move(search_options);
       payload["max_tokens"] = config.output_reserve;
       payload["stream"] = true;
       return {base + "/chat/completions", json::Dump(payload), {}};
     }
-    const std::string endpoint = base.ends_with("/generation")
-        ? base
-        : (base + "/api/v1/services/aigc/text-generation/generation");
+    std::string endpoint;
+    if (has_any_images) {
+      constexpr std::string_view kTextGenSuffix = "/api/v1/services/aigc/text-generation/generation";
+      if (base.ends_with(kTextGenSuffix)) {
+        endpoint = base.substr(0, base.size() - kTextGenSuffix.size()) + "/api/v1/services/aigc/multimodal-generation/generation";
+      } else if (base.ends_with("/generation")) {
+        endpoint = base;
+      } else {
+        endpoint = base + "/api/v1/services/aigc/multimodal-generation/generation";
+      }
+    } else {
+      endpoint = base.ends_with("/generation") ? base : (base + "/api/v1/services/aigc/text-generation/generation");
+    }
     json::Object input;
-    input["messages"] = build_messages(true);
+    input["messages"] = has_any_images ? build_dashscope_multimodal_messages() : build_chat_completions_messages(true);
     json::Object parameters;
     parameters["result_format"] = "message";
     parameters["incremental_output"] = true;
@@ -494,7 +627,7 @@ AiStreamRequest BuildChatStreamRequest(const ModelConfig& config, const std::str
     tool["max_keyword"] = 3;
     json::Object payload;
     payload["model"] = config.model;
-    payload["input"] = build_messages(true);
+    payload["input"] = build_responses_messages(true);
     payload["tools"] = json::Array{std::move(tool)};
     payload["max_output_tokens"] = config.output_reserve;
     payload["stream"] = true;
@@ -512,7 +645,10 @@ ModelHttpRequest BuildSummaryRequest(const ModelConfig& config, const std::strin
   }
   content << "【新增较早对话】\n";
   for (const auto& turn : older_turns) {
-    content << "玩家：" << turn.question << "\n助手：" << turn.answer << "\n\n";
+    const auto atts = ParseAttachmentsJson(turn.attachments_json);
+    content << "玩家：" << turn.question;
+    if (!atts.empty()) content << "（本轮附带 " << atts.size() << " 张游戏截图）";
+    content << "\n助手：" << turn.answer << "\n\n";
   }
 
   const std::string sys = "你是对话摘要整理助手，只基于给定对话提炼事实摘要，无需联网搜索。";
@@ -759,8 +895,12 @@ ModelConfig AiChatService::ResolveModelConfig(const std::string& requested_model
 }
 
 AiSendResult AiChatService::SendQuestion(const GameEntry& game, const std::string& conversation_id,
-                                         const std::string& question, const std::string& requested_model_id) {
+                                         const std::string& question, const std::string& requested_model_id,
+                                         const std::vector<EncodedImage>& attachments) {
   if (shutting_down_.load()) throw std::runtime_error("程序正在退出，无法发送新问题。");
+  if (attachments.size() > static_cast<size_t>(kMaxTurnAttachments)) {
+    throw std::runtime_error("单轮提问最多附带 5 张截图。");
+  }
   std::optional<AiConversation> conv;
   if (!conversation_id.empty()) {
     conv = data_.FindConversation(game.id, conversation_id);
@@ -779,14 +919,38 @@ AiSendResult AiChatService::SendQuestion(const GameEntry& game, const std::strin
     conv->model_config_id = model.id;
   }
 
+  std::string effective_question = question;
+  const bool blank_question = effective_question.find_first_not_of(" \t\r\n") == std::string::npos;
+  if (blank_question && !attachments.empty()) {
+    effective_question = "请结合截图内容为我解答。";
+  }
+
+  std::vector<AiAttachmentMeta> saved_attachments;
+  saved_attachments.reserve(attachments.size());
+  try {
+    for (const auto& img : attachments) {
+      saved_attachments.push_back(data_.SaveAttachmentFile(game.id, img));
+    }
+  } catch (...) {
+    if (!saved_attachments.empty()) data_.DeleteAttachmentFiles(game.id, saved_attachments);
+    throw;
+  }
+
   AiTurn draft;
-  draft.question = question;
+  draft.question = effective_question;
+  draft.attachments_json = SerializeAttachmentsJson(saved_attachments);
   draft.status = "streaming";
   draft.stage = "preparing";
   draft.provider = model.provider;
   draft.model = model.model;
   draft.model_name = model.name;
-  const auto turn = data_.CreateTurn(game.id, conv->id, std::move(draft));
+  AiTurn turn;
+  try {
+    turn = data_.CreateTurn(game.id, conv->id, std::move(draft));
+  } catch (...) {
+    if (!saved_attachments.empty()) data_.DeleteAttachmentFiles(game.id, saved_attachments);
+    throw;
+  }
   conv = data_.FindConversation(game.id, conv->id);
   LaunchJob(game, *conv, turn, model);
   return {*conv, turn};
@@ -918,11 +1082,12 @@ void AiChatService::RunWorker(GameEntry game, std::string conversation_id, std::
   auto persist = [&](const std::string& status, const std::string& stage,
                      const std::string& answer, const std::string& reasoning,
                      const std::vector<SourceCitation>& sources,
-                     const std::string& error_code, const std::string& error_message) -> bool {
+                     const std::string& error_code, const std::string& error_message,
+                     bool skipped_history_images = false) -> bool {
     try {
       const bool ok = data_.UpdateTurnProgress(game.id, conversation_id, turn_id, status, stage,
                                                answer, reasoning, SerializeCitationsJson(sources),
-                                               error_code, error_message);
+                                               error_code, error_message, skipped_history_images);
       if (ok) notify();
       return ok;
     } catch (const std::exception&) {
@@ -939,21 +1104,37 @@ void AiChatService::RunWorker(GameEntry game, std::string conversation_id, std::
       secret_snapshot = std::string(secret);
     });
 
-    // 1. Read complete game records (including completed todos) and conversation state.
+    // 1. Read complete game records (including completed todos), conversation state, and current turn attachments.
     const auto records = data_.ReadRecords(game.id);
     const auto conv = data_.FindConversation(game.id, conversation_id);
     if (!conv) return;
     const auto all_turns = data_.ListTurns(game.id, conversation_id);
+    const auto current_turn = data_.FindTurn(game.id, conversation_id, turn_id);
+    if (!current_turn) return;
+
+    const auto current_metas = ParseAttachmentsJson(current_turn->attachments_json);
+    std::vector<AiChatImage> current_images;
+    current_images.reserve(current_metas.size());
+    for (const auto& meta : current_metas) {
+      const auto bytes = data_.ReadAttachmentBytes(game.id, meta.file);
+      if (!bytes) {
+        persist("failed", "", "", "", {}, "attachment_missing",
+                "本轮附带的截图文件已丢失，无法重试。请重新截图后再提问。");
+        return;
+      }
+      current_images.push_back({"image/jpeg", Base64Encode(*bytes), meta.width, meta.height});
+    }
 
     const std::string system_prompt = BuildGameContextPrompt(game.name, game.source_name, records, force_web_search);
     const int input_budget = std::max(1024, model_snapshot.context_window - model_snapshot.output_reserve);
     const int search_reserve = std::clamp(input_budget / 6, 1024, 6144);
-    const int base_tokens = EstimateTokens(system_prompt) + EstimateTokens(question) + 48;
+    const int base_tokens = EstimateTokens(system_prompt) + EstimateTokens(question) + 48 +
+                            static_cast<int>(current_images.size()) * kEstimatedTokensPerImage;
 
     // Rule Q27: If full game records + system + current question alone exceed model budget, stop without sending.
     if (base_tokens + search_reserve > input_budget) {
       persist("failed", "", "", "", {}, "records_too_large",
-              "当前游戏的完整待办与备忘录已超出所选模型的可用上下文容量，本次提问未发送。请更换更大上下文的模型，或手动精简部分记录后重试。");
+              "当前游戏的完整待办、备忘录或本轮截图已超出所选模型的可用上下文容量，本次提问未发送。请更换更大上下文的模型，或精简部分记录与截图后重试。");
       return;
     }
 
@@ -981,7 +1162,7 @@ void AiChatService::RunWorker(GameEntry game, std::string conversation_id, std::
       unsummarized = completed_turns;
     }
 
-    auto history_msgs = BuildHistoryMessages(active_summary, unsummarized);
+    auto history_msgs = BuildHistoryMessages(active_summary, unsummarized, &data_, game.id, current_images.size());
     if (base_tokens + EstimateMessagesTokens(history_msgs) + search_reserve > input_budget) {
       // On-demand summarization: keep 2..4 most recent turns verbatim (converging by remaining budget).
       size_t keep_recent = 0;
@@ -989,15 +1170,18 @@ void AiChatService::RunWorker(GameEntry game, std::string conversation_id, std::
       for (size_t candidate : {size_t{4}, size_t{3}, size_t{2}}) {
         if (unsummarized.size() <= candidate) continue;
         std::vector<AiTurn> recent(unsummarized.end() - static_cast<ptrdiff_t>(candidate), unsummarized.end());
-        if (base_tokens + summary_allowance + EstimateMessagesTokens(BuildHistoryMessages("", recent)) + search_reserve <= input_budget) {
+        if (base_tokens + summary_allowance +
+            EstimateMessagesTokens(BuildHistoryMessages("", recent, &data_, game.id, current_images.size())) +
+            search_reserve <= input_budget) {
           keep_recent = candidate;
           break;
         }
       }
       if (keep_recent == 0 && unsummarized.size() > 1) {
-        // Try keeping 1 recent turn or summarizing all older turns if 2 recent turns themselves are huge.
         std::vector<AiTurn> recent_one(unsummarized.end() - 1, unsummarized.end());
-        if (base_tokens + summary_allowance + EstimateMessagesTokens(BuildHistoryMessages("", recent_one)) + search_reserve <= input_budget) {
+        if (base_tokens + summary_allowance +
+            EstimateMessagesTokens(BuildHistoryMessages("", recent_one, &data_, game.id, current_images.size())) +
+            search_reserve <= input_budget) {
           keep_recent = 1;
         }
       }
@@ -1018,12 +1202,10 @@ void AiChatService::RunWorker(GameEntry game, std::string conversation_id, std::
       std::vector<AiTurn> older(unsummarized.begin(), unsummarized.begin() + static_cast<ptrdiff_t>(to_summarize_count));
       std::vector<AiTurn> recent(unsummarized.begin() + static_cast<ptrdiff_t>(to_summarize_count), unsummarized.end());
       const auto summary_req = BuildSummaryRequest(model_snapshot, active_summary, older);
-      std::string generated_summary;
-      ModelHttpResponse summary_resp;
-      summary_resp = summary_transport_
+      ModelHttpResponse summary_resp = summary_transport_
           ? summary_transport_(summary_req, secret_snapshot, cancel->cancelled, allow_loopback_http_)
           : SendModelHttpPost(summary_req, secret_snapshot, cancel->cancelled, allow_loopback_http_);
-      generated_summary = ExtractSummaryText(model_snapshot.provider, summary_resp);
+      const std::string generated_summary = ExtractSummaryText(model_snapshot.provider, summary_resp);
 
       if (cancel->cancelled.load()) {
         persist("interrupted", "", "", "", {}, "interrupted", "本次回答在整理历史摘要阶段已中断，可点击重试。");
@@ -1037,13 +1219,12 @@ void AiChatService::RunWorker(GameEntry game, std::string conversation_id, std::
 
       // Persist updated summary (never modifies raw turns).
       if (!data_.SaveConversationSummary(game.id, conversation_id, generated_summary, older.back().id)) {
-        return;  // Conversation or game entry was deleted.
+        return;
       }
       active_summary = generated_summary;
       unsummarized = std::move(recent);
-      history_msgs = BuildHistoryMessages(active_summary, unsummarized);
+      history_msgs = BuildHistoryMessages(active_summary, unsummarized, &data_, game.id, current_images.size());
 
-      // Final full-request budget check after summarization (Rule Q56).
       if (base_tokens + EstimateMessagesTokens(history_msgs) + search_reserve > input_budget) {
         persist("failed", "", "", "", {}, "context_overflow",
                 "整理历史摘要后，完整请求与输出预留仍超出所选模型上下文容量。请更换更大上下文的模型或精简游戏记录后重试。");
@@ -1056,188 +1237,208 @@ void AiChatService::RunWorker(GameEntry game, std::string conversation_id, std::
       return;
     }
 
-    // 2. Execute real-time streaming request with built-in web search & search-state gating (ADR 0010 / ADR 0011).
+    bool has_history_images = false;
+    for (const auto& m : history_msgs) {
+      if (!m.images.empty()) { has_history_images = true; break; }
+    }
+
+    // 2. Execute real-time streaming request with built-in web search & vision-unsupported fallback (ADR 0011 / ADR 0012).
     if (!persist("streaming", "searching", "", "", {}, "", "")) return;
-    const auto stream_req = BuildChatStreamRequest(model_snapshot, system_prompt, history_msgs, question, force_web_search);
 
-    std::string buffered_answer;
-    std::string buffered_reasoning;
-    std::vector<SourceCitation> verified_sources;
-    std::set<std::string> seen_urls;
-    bool search_invoked = false;
-    bool search_failed = false;
-    bool flushed_answer = false;
-    bool saw_sse = false;
-    std::string sse_line_buf;
-    std::string raw_non_sse;
-    std::string stream_error_payload;
-    std::string current_event;
-    auto last_flush = std::chrono::steady_clock::now();
-
-    auto maybe_flush = [&](bool force) {
-      if (search_failed && verified_sources.empty()) return;
-      const bool has_text = !buffered_answer.empty();
-      if (!has_text && buffered_reasoning.empty() && verified_sources.empty()) return;
-      const bool first_answer_token = !flushed_answer && has_text;
-      const auto now = std::chrono::steady_clock::now();
-      if (!force && !first_answer_token && now - last_flush < std::chrono::milliseconds(100)) return;
-      last_flush = now;
-      if (has_text) flushed_answer = true;
-      persist("streaming", has_text ? "answering" : "searching", buffered_answer, buffered_reasoning, verified_sources, "", "");
+    struct StreamAttemptOutcome {
+      bool done = false;
+      bool retry_without_history_images = false;
     };
 
-    auto process_json_event = [&](const json::Value& obj) {
-      if (!obj.IsObject()) return;
-      const auto type = obj.GetString("type");
-      if (type == "error" || type == "response.failed" || (obj.Get("error") && !obj.Get("error")->IsNull())) {
-        stream_error_payload = json::Dump(obj);
-        return;
-      }
+    auto run_stream_attempt = [&](const AiStreamRequest& stream_req, bool req_had_images,
+                                  bool allow_skip_history_retry, bool skipped_history_images) -> StreamAttemptOutcome {
+      std::string buffered_answer;
+      std::string buffered_reasoning;
+      std::vector<SourceCitation> verified_sources;
+      std::set<std::string> seen_urls;
+      bool search_invoked = false;
+      bool search_failed = false;
+      bool flushed_answer = false;
+      bool saw_sse = false;
+      std::string sse_line_buf;
+      std::string raw_non_sse;
+      std::string stream_error_payload;
+      std::string current_event;
+      auto last_flush = std::chrono::steady_clock::now();
 
-      const size_t before_sources = verified_sources.size();
-      InspectSearchToolState(obj, search_invoked, search_failed);
-      CollectCitationsFromObject(obj, verified_sources, seen_urls);
+      auto maybe_flush = [&](bool force) {
+        if (search_failed && verified_sources.empty()) return;
+        const bool has_text = !buffered_answer.empty();
+        if (!has_text && buffered_reasoning.empty() && verified_sources.empty()) return;
+        const bool first_answer_token = !flushed_answer && has_text;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && !first_answer_token && now - last_flush < std::chrono::milliseconds(100)) return;
+        last_flush = now;
+        if (has_text) flushed_answer = true;
+        persist("streaming", has_text ? "answering" : "searching", buffered_answer, buffered_reasoning,
+                verified_sources, "", "", skipped_history_images);
+      };
 
-      // Responses API streaming deltas (DeepSeek / Doubao)
-      if (type == "response.output_text.delta") {
-        buffered_answer += obj.GetString("delta");
-      } else if (type == "response.reasoning_text.delta" || type == "response.reasoning_summary_text.delta") {
-        buffered_reasoning += obj.GetString("delta");
-      } else if (type == "response.completed" || type == "response.done") {
-        if (buffered_answer.empty()) {
-          if (const auto* resp = obj.Get("response"); resp && resp->IsObject()) {
-            buffered_answer = ExtractTextFromCompletedObject(*resp);
-          } else {
-            buffered_answer = ExtractTextFromCompletedObject(obj);
-          }
+      auto process_json_event = [&](const json::Value& obj) {
+        if (!obj.IsObject()) return;
+        const auto type = obj.GetString("type");
+        if (type == "error" || type == "response.failed" || (obj.Get("error") && !obj.Get("error")->IsNull())) {
+          stream_error_payload = json::Dump(obj);
+          return;
         }
-      } else {
-        // Chat Completions streaming delta (GLM / Qwen compatible / DeepSeek chat fallback)
-        if (const auto* choices = obj.Get("choices"); choices && choices->IsArray()) {
-          for (const auto& choice : *choices->AsArray()) {
-            if (!choice.IsObject()) continue;
-            if (const auto* delta = choice.Get("delta"); delta && delta->IsObject()) {
-              buffered_answer += delta->GetString("content");
-              buffered_reasoning += delta->GetString("reasoning_content");
-            } else if (const auto* msg = choice.Get("message"); msg && msg->IsObject() && buffered_answer.empty()) {
-              buffered_answer += msg->GetString("content");
-              buffered_reasoning += msg->GetString("reasoning_content");
+
+        const size_t before_sources = verified_sources.size();
+        InspectSearchToolState(obj, search_invoked, search_failed);
+        CollectCitationsFromObject(obj, verified_sources, seen_urls);
+
+        if (type == "response.output_text.delta") {
+          buffered_answer += obj.GetString("delta");
+        } else if (type == "response.reasoning_text.delta" || type == "response.reasoning_summary_text.delta") {
+          buffered_reasoning += obj.GetString("delta");
+        } else if (type == "response.completed" || type == "response.done") {
+          if (buffered_answer.empty()) {
+            if (const auto* resp = obj.Get("response"); resp && resp->IsObject()) {
+              buffered_answer = ExtractTextFromCompletedObject(*resp);
+            } else {
+              buffered_answer = ExtractTextFromCompletedObject(obj);
             }
           }
-        }
-        // Qwen DashScope native SSE chunk (output.choices[0].message.content)
-        if (const auto* output = obj.Get("output"); output && output->IsObject()) {
-          if (const auto* choices = output->Get("choices"); choices && choices->IsArray()) {
+        } else {
+          if (const auto* choices = obj.Get("choices"); choices && choices->IsArray()) {
             for (const auto& choice : *choices->AsArray()) {
               if (!choice.IsObject()) continue;
-              if (const auto* msg = choice.Get("message"); msg && msg->IsObject()) {
-                buffered_answer += msg->GetString("content");
+              if (const auto* delta = choice.Get("delta"); delta && delta->IsObject()) {
+                buffered_answer += ExtractMessageContentText(delta->Get("content"));
+                buffered_reasoning += delta->GetString("reasoning_content");
+              } else if (const auto* msg = choice.Get("message"); msg && msg->IsObject() && buffered_answer.empty()) {
+                buffered_answer += ExtractMessageContentText(msg->Get("content"));
                 buffered_reasoning += msg->GetString("reasoning_content");
               }
             }
           }
+          // Qwen DashScope native SSE chunk (both text-generation string content & multimodal-generation array content)
+          if (const auto* output = obj.Get("output"); output && output->IsObject()) {
+            if (const auto* choices = output->Get("choices"); choices && choices->IsArray()) {
+              for (const auto& choice : *choices->AsArray()) {
+                if (!choice.IsObject()) continue;
+                if (const auto* msg = choice.Get("message"); msg && msg->IsObject()) {
+                  buffered_answer += ExtractMessageContentText(msg->Get("content"));
+                  buffered_reasoning += msg->GetString("reasoning_content");
+                }
+              }
+            }
+          }
+        }
+
+        maybe_flush(verified_sources.size() > before_sources);
+      };
+
+      auto on_chunk = [&](std::string_view chunk) {
+        if (cancel->cancelled.load()) return;
+        if (!saw_sse && raw_non_sse.size() < 2 * 1024 * 1024) raw_non_sse.append(chunk);
+        sse_line_buf.append(chunk);
+        size_t newline = 0;
+        while ((newline = sse_line_buf.find('\n')) != std::string::npos) {
+          std::string line = sse_line_buf.substr(0, newline);
+          sse_line_buf.erase(0, newline + 1);
+          if (!line.empty() && line.back() == '\r') line.pop_back();
+          if (line.empty()) { current_event.clear(); continue; }
+          if (line.starts_with("event:")) { current_event = line.substr(6); continue; }
+          if (line.starts_with("data:")) {
+            saw_sse = true;
+            std::string_view payload(line.data() + 5, line.size() - 5);
+            while (!payload.empty() && payload.front() == ' ') payload.remove_prefix(1);
+            if (payload.empty() || payload == "[DONE]") continue;
+            if (const auto parsed = json::Parse(payload)) process_json_event(*parsed);
+          }
+        }
+      };
+
+      Log("ai.chat_started");
+      AiStreamResult stream_result = stream_transport_
+          ? stream_transport_(stream_req, secret_snapshot, cancel, allow_loopback_http_, on_chunk)
+          : SendAiStreamPost(stream_req, secret_snapshot, cancel, allow_loopback_http_, on_chunk);
+
+      if (!cancel->cancelled.load() && stream_result.status_code >= 200 && stream_result.status_code < 300) {
+        if (!sse_line_buf.empty() && sse_line_buf.starts_with("data:")) {
+          on_chunk("\n");
+        } else if (!saw_sse && !raw_non_sse.empty()) {
+          if (const auto parsed = json::Parse(raw_non_sse)) {
+            process_json_event(*parsed);
+            if (buffered_answer.empty()) buffered_answer = ExtractTextFromCompletedObject(*parsed);
+          }
         }
       }
 
-      maybe_flush(verified_sources.size() > before_sources);
+      if (cancel->cancelled.load() || stream_result.cancelled) {
+        Log("ai.chat_interrupted");
+        if (flushed_answer && !buffered_answer.empty()) {
+          persist("interrupted", "", buffered_answer, buffered_reasoning, verified_sources,
+                  "interrupted", "回答已中断，已保留中断前收到的内容。", skipped_history_images);
+        } else {
+          persist("interrupted", "", "", "", {},
+                  "interrupted", "回答在联网检索阶段已中断，可点击重试。", skipped_history_images);
+        }
+        return {true, false};
+      }
+
+      if (stream_result.timed_out || stream_result.transport_error != 0 ||
+          stream_result.status_code < 200 || stream_result.status_code >= 300 || !stream_error_payload.empty()) {
+        const int effective_status = !stream_error_payload.empty() && stream_result.status_code == 200 ? 400 : stream_result.status_code;
+        const auto& err_body = !stream_error_payload.empty() ? stream_error_payload : stream_result.raw_body;
+        const auto [code, msg] = ClassifyStreamFailure(effective_status, stream_result.transport_error,
+                                                       stream_result.timed_out, err_body, secret_snapshot, req_had_images);
+        if (code == "vision_unsupported" && allow_skip_history_retry) {
+          Log("ai.chat_retry_skip_history_images");
+          return {false, true};
+        }
+        Log("ai.chat_failed", effective_status);
+        persist("failed", "", "", "", {}, code, msg, skipped_history_images);
+        return {true, false};
+      }
+
+      if (search_failed && verified_sources.empty()) {
+        Log("ai.chat_search_failed");
+        persist("failed", "", "", "", {}, "search_failed",
+                "联网检索失败：服务端联网工具未能获取有效结果，请稍后手动重试。", skipped_history_images);
+        return {true, false};
+      }
+
+      if ((search_invoked || force_web_search) && verified_sources.empty()) {
+        Log("ai.chat_no_sources");
+        persist("failed", "", "", "", {}, "no_sources",
+                force_web_search
+                    ? "本次联网重答未获取到外部来源引用，请调整问题关键词后重试，或更换支持强制联网的模型配置。"
+                    : "未找到相关资料。请调整问题关键词后手动重试，或更换支持对话内联网的模型配置。",
+                skipped_history_images);
+        return {true, false};
+      }
+
+      auto trimmed_answer = buffered_answer;
+      while (!trimmed_answer.empty() && (trimmed_answer.front() == ' ' || trimmed_answer.front() == '\t' || trimmed_answer.front() == '\r' || trimmed_answer.front() == '\n')) {
+        trimmed_answer.erase(trimmed_answer.begin());
+      }
+      if (trimmed_answer.empty()) {
+        persist("failed", "", "", "", {}, "empty_answer", "模型未返回有效回答内容，请手动重试。", skipped_history_images);
+        return {true, false};
+      }
+
+      Log("ai.chat_completed", static_cast<int>(verified_sources.size()));
+      persist("completed", "", buffered_answer, buffered_reasoning, verified_sources, "", "", skipped_history_images);
+      return {true, false};
     };
 
-    auto on_chunk = [&](std::string_view chunk) {
-      if (cancel->cancelled.load()) return;
-      if (!saw_sse && raw_non_sse.size() < 2 * 1024 * 1024) raw_non_sse.append(chunk);
-      sse_line_buf.append(chunk);
-      size_t newline = 0;
-      while ((newline = sse_line_buf.find('\n')) != std::string::npos) {
-        std::string line = sse_line_buf.substr(0, newline);
-        sse_line_buf.erase(0, newline + 1);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) { current_event.clear(); continue; }
-        if (line.starts_with("event:")) {
-          current_event = line.substr(6);
-          continue;
-        }
-        if (line.starts_with("data:")) {
-          saw_sse = true;
-          std::string_view payload(line.data() + 5, line.size() - 5);
-          while (!payload.empty() && payload.front() == ' ') payload.remove_prefix(1);
-          if (payload.empty() || payload == "[DONE]") continue;
-          if (const auto parsed = json::Parse(payload)) process_json_event(*parsed);
-        }
-      }
-    };
-
-    Log("ai.chat_started");
-    AiStreamResult stream_result = stream_transport_
-        ? stream_transport_(stream_req, secret_snapshot, cancel, allow_loopback_http_, on_chunk)
-        : SendAiStreamPost(stream_req, secret_snapshot, cancel, allow_loopback_http_, on_chunk);
-
-    // Flush any remaining partial SSE line or non-SSE JSON body.
-    if (!cancel->cancelled.load() && stream_result.status_code >= 200 && stream_result.status_code < 300) {
-      if (!sse_line_buf.empty() && sse_line_buf.starts_with("data:")) {
-        on_chunk("\n");
-      } else if (!saw_sse && !raw_non_sse.empty()) {
-        if (const auto parsed = json::Parse(raw_non_sse)) {
-          process_json_event(*parsed);
-          if (buffered_answer.empty()) buffered_answer = ExtractTextFromCompletedObject(*parsed);
-        }
-      }
+    const bool initial_has_images = !current_images.empty() || has_history_images;
+    const auto stream_req = BuildChatStreamRequest(model_snapshot, system_prompt, history_msgs, question,
+                                                   force_web_search, current_images);
+    const auto first_outcome = run_stream_attempt(stream_req, initial_has_images,
+                                                  current_images.empty() && has_history_images, false);
+    if (!first_outcome.done && first_outcome.retry_without_history_images && !cancel->cancelled.load()) {
+      for (auto& m : history_msgs) m.images.clear();
+      const auto text_only_req = BuildChatStreamRequest(model_snapshot, system_prompt, history_msgs, question,
+                                                        force_web_search, {});
+      run_stream_attempt(text_only_req, false, false, true);
     }
-
-    // Interruption handling (ADR 0011):
-    // Preserve partial text if streaming had already begun; discard if stopped before any text arrived.
-    if (cancel->cancelled.load() || stream_result.cancelled) {
-      Log("ai.chat_interrupted");
-      if (flushed_answer && !buffered_answer.empty()) {
-        persist("interrupted", "", buffered_answer, buffered_reasoning, verified_sources,
-                "interrupted", "回答已中断，已保留中断前收到的内容。");
-      } else {
-        persist("interrupted", "", "", "", {},
-                "interrupted", "回答在联网检索阶段已中断，可点击重试。");
-      }
-      return;
-    }
-
-    // Transport / HTTP / stream error handling (strictly discards unverified text).
-    if (stream_result.timed_out || stream_result.transport_error != 0 ||
-        stream_result.status_code < 200 || stream_result.status_code >= 300 || !stream_error_payload.empty()) {
-      const int effective_status = !stream_error_payload.empty() && stream_result.status_code == 200 ? 400 : stream_result.status_code;
-      const auto& err_body = !stream_error_payload.empty() ? stream_error_payload : stream_result.raw_body;
-      const auto [code, msg] = ClassifyStreamFailure(effective_status, stream_result.transport_error,
-                                                     stream_result.timed_out, err_body, secret_snapshot);
-      Log("ai.chat_failed", effective_status);
-      persist("failed", "", "", "", {}, code, msg);
-      return;
-    }
-
-    // Search tool explicitly failed with zero usable citations (ADR 0011).
-    if (search_failed && verified_sources.empty()) {
-      Log("ai.chat_search_failed");
-      persist("failed", "", "", "", {}, "search_failed",
-              "联网检索失败：服务端联网工具未能获取有效结果，请稍后手动重试。");
-      return;
-    }
-
-    // Search was invoked (or user explicitly requested forceWebSearch) yet produced zero citations (ADR 0011).
-    if ((search_invoked || force_web_search) && verified_sources.empty()) {
-      Log("ai.chat_no_sources");
-      persist("failed", "", "", "", {}, "no_sources",
-              force_web_search
-                  ? "本次联网重答未获取到外部来源引用，请调整问题关键词后重试，或更换支持强制联网的模型配置。"
-                  : "未找到相关资料。请调整问题关键词后手动重试，或更换支持对话内联网的模型配置。");
-      return;
-    }
-
-    auto trimmed_answer = buffered_answer;
-    while (!trimmed_answer.empty() && (trimmed_answer.front() == ' ' || trimmed_answer.front() == '\t' || trimmed_answer.front() == '\r' || trimmed_answer.front() == '\n')) {
-      trimmed_answer.erase(trimmed_answer.begin());
-    }
-    if (trimmed_answer.empty()) {
-      persist("failed", "", "", "", {}, "empty_answer", "模型未返回有效回答内容，请手动重试。");
-      return;
-    }
-
-    Log("ai.chat_completed", static_cast<int>(verified_sources.size()));
-    persist("completed", "", buffered_answer, buffered_reasoning, verified_sources, "", "");
   } catch (const std::exception& reason) {
     Log("ai.chat_exception");
     persist("failed", "", "", "", {}, "request_failed", reason.what());

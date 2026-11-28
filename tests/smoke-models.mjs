@@ -325,7 +325,7 @@ try {
     const db = new DatabaseSync(path.join(profile, 'library.sqlite3'), { readOnly: true });
     try {
       check('deleted config DPAPI credential is removed from SQLite', !db.prepare('SELECT 1 FROM credentials WHERE id=?').get(`model.${savedState.defaultId}`));
-      check('schema version is 5 with no foreign key errors', db.prepare('PRAGMA user_version').get().user_version === 5 && db.prepare('PRAGMA foreign_key_check').all().length === 0);
+      check('schema version is 6 with no foreign key errors', db.prepare('PRAGMA user_version').get().user_version === 6 && db.prepare('PRAGMA foreign_key_check').all().length === 0);
     } finally { db.close(); }
   }
 

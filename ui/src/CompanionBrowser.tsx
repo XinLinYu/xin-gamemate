@@ -159,6 +159,7 @@ export function CompanionBrowser({
             <option value="bing">必应</option>
             <option value="bilibili">哔哩哔哩</option>
             <option value="youtube">YouTube</option>
+            <option value="xiaoheihe">小黑盒</option>
           </select>
           <ChevronDown size={12} aria-hidden="true" />
         </div>

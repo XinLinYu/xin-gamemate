@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "ai_attachments.h"
 
 struct sqlite3;
 struct sqlite3_stmt;
@@ -78,6 +79,8 @@ struct AiTurn {
   std::string answer;
   std::string reasoning;
   std::string sources_json = "[]";
+  std::string attachments_json = "[]";
+  bool skipped_history_images = false;
   std::string status = "streaming";   // "streaming" | "completed" | "failed" | "interrupted"
   std::string stage;                  // "preparing" | "summarizing" | "searching" | "answering" | ""
   std::string error_code;
@@ -150,8 +153,17 @@ class LocalData {
   bool UpdateTurnProgress(const std::string& game_id, const std::string& conversation_id, const std::string& turn_id,
                           const std::string& status, const std::string& stage,
                           const std::string& answer, const std::string& reasoning, const std::string& sources_json,
-                          const std::string& error_code, const std::string& error_message);
+                          const std::string& error_code, const std::string& error_message,
+                          bool skipped_history_images = false);
   bool HasVerifiedCitationUrl(const std::string& game_id, std::string_view url);
+
+  // Persisted AI screenshot attachments under %LOCALAPPDATA%\XinGameMate\ai-attachments\<game_id>\.
+  std::filesystem::path AttachmentsRoot() const { return root_ / L"ai-attachments"; }
+  std::filesystem::path AttachmentFilePath(const std::string& game_id, const std::string& filename) const;
+  AiAttachmentMeta SaveAttachmentFile(const std::string& game_id, const EncodedImage& image);
+  std::optional<std::vector<uint8_t>> ReadAttachmentBytes(const std::string& game_id, const std::string& filename) const;
+  void DeleteAttachmentFiles(const std::string& game_id, const std::vector<AiAttachmentMeta>& items);
+  void RemoveGameAttachments(const std::string& game_id);
 
  private:
   void SaveCredentialLocked(const std::string& id, std::string_view secret);

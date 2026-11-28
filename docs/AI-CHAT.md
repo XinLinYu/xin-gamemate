@@ -4,13 +4,14 @@
 
 ## 架构与数据模型
 
-- **SQLite 版本 5**（复用现有 `LocalData` 单连接，`PRAGMA foreign_keys = ON`）：
+- **SQLite 版本 6**（复用现有 `LocalData` 单连接，`PRAGMA foreign_keys = ON`）：
   - `ai_conversations`：按 `game_id` 归属（`ON DELETE CASCADE`），记录 `id`、`title`、`model_config_id`、`summary`、`summary_through_turn_id`、`created_at`、`updated_at`。删除某条模型配置时仅清空 `model_config_id`，不删历史对话。
-  - `ai_turns`：按 `conversation_id` 与 `game_id` 双外键级联（`ON DELETE CASCADE`），记录每轮 `question`、`answer`、`reasoning`、`sources_json`、`status`（`streaming` / `completed` / `failed` / `interrupted`）、`stage`（`preparing` / `summarizing` / `searching` / `answering`）、`error_code`、`error_message`、历史归属快照（`provider`、`model`、`model_name`）及时间戳。
-  - 启动恢复：宿主打开数据库时自动将异常遗留的 `status='streaming'` 轮次转为 `interrupted` 并清空 `stage`，保留中断前已落盘的已核验片段，重启后绝不自动续发。
+  - `ai_turns`：按 `conversation_id` 与 `game_id` 双外键级联（`ON DELETE CASCADE`），记录每轮 `question`、`answer`、`reasoning`、`sources_json`、`attachments_json`（仅保存独立 JPEG 相对文件名与尺寸元信息，不写 BLOB）、`skipped_history_images`、`status`（`streaming` / `completed` / `failed` / `interrupted`）、`stage`（`preparing` / `summarizing` / `searching` / `answering`）、`error_code`、`error_message`、历史归属快照（`provider`、`model`、`model_name`）及时间戳。
+  - 独立截图附件与生命周期（[ADR 0012](adr/0012-screenshot-question-capture-storage-and-window.md)）：未发送草稿仅暂存于内存 `DraftAttachmentStore`（通过受控本地路径 `/assets/ai-drafts/<uuid>.jpg` 预览，退出即释放不落盘）；发送后经 Windows WIC 压缩为长边上限 `1920px` 的 JPEG 存入 `%LOCALAPPDATA%\XinGameMate\ai-attachments\<game_id>\<uuid>.jpg`（通过 `/assets/ai-attachments/<game_id>/<uuid>.jpg` 只读加载，维持严格 `img-src 'self'` CSP）；删除单组对话或移除游戏条目连带彻底删除对应文件与目录。
+  - 启动恢复：宿主打开数据库时自动将异常遗留的 `status='streaming'` 轮次转为 `interrupted` 并清空 `stage`，保留中断前已落盘的已核验片段与已持久化附件，重启后绝不自动续发。
 - **权限边界**：
-  - 伴侣窗口开放完整问答与分组管理接口（`ai.conversations`、`ai.turns`、`ai.create`、`ai.rename`、`ai.selectModel`、`ai.send`、`ai.retry`、`ai.stop`、`ai.deleteConversation`、`ai.openSource`），且校验 `gameId` 必须匹配当前伴侣条目。
-  - 主界面仅开放只读查询与单组删除（`ai.conversations`、`ai.turns`、`ai.deleteConversation`），调用 `ai.send` / `ai.create` / `ai.openSource` 等均返回 `403`；主界面点击来源引用仅复制链接，不唤起系统外部浏览器。
+  - 伴侣窗口开放完整问答、截图抓帧与分组管理接口（`ai.conversations`、`ai.turns`、`ai.create`、`ai.rename`、`ai.selectModel`、`ai.send`、`ai.retry`、`ai.stop`、`ai.deleteConversation`、`ai.openSource`、`ai.captureScreen`、`ai.stageImage`、`ai.cropDraft`、`ai.discardDraft`、`ai.restoreTurnAttachments`），且校验 `gameId` 必须匹配当前伴侣条目。
+  - 主界面仅开放只读查询（含只读回看历史截图缩略图与大图灯箱）与单组删除（`ai.conversations`、`ai.turns`、`ai.deleteConversation`），调用 `ai.send` / `ai.create` / `ai.openSource` / `ai.captureScreen` / `ai.stageImage` 等均返回 `403`；主界面点击来源引用仅复制链接，不唤起系统外部浏览器。
   - `ai.openSource` 在原生侧校验目标 URL 必须精确属于当前游戏已保存的已核验 `sources_json` 列表，且为合法 `http(s)://` 地址，通过 `GuideBrowser::OpenSourceUrl` 在伴侣「搜索」页新开攻略标签并持久化至 `browser.guide-session`。
 
 ## 四家服务商流式联网与门控规则（ADR 0010 / ADR 0011）
@@ -21,7 +22,7 @@
 | --- | --- | --- | --- |
 | DeepSeek | `POST /v1/responses` (`stream: true`) | `tools: [{ type: "deepseek_web_search" }]`（模型自主决策，联网重答附加明确检索指令） | `POST /v1/responses`（无 `tools`，`stream: false`） |
 | 智谱 GLM | `POST /chat/completions` (`stream: true`) | `tools: [{ type: "web_search", web_search: { enable: true, search_result: true } }]` | `POST /chat/completions`（无 `tools`，`stream: false`） |
-| 通义千问 Qwen | DashScope 原生 `POST /api/v1/services/aigc/text-generation/generation`（头 `X-DashScope-SSE: enable`，`incremental_output: true`；或兼容模式 `/chat/completions`） | `enable_search: true` + `search_options: { forced_search: false, enable_source: true }`（点击「联网重答」与模型探测时 `forced_search: true`） | 同接口（`enable_search: false`，`stream: false`） |
+| 通义千问 Qwen | DashScope 原生 `POST /api/v1/services/aigc/text-generation/generation`（含图片时自动切换至 `multimodal-generation/generation` 并解析数组 `content`，头 `X-DashScope-SSE: enable`，`incremental_output: true`；或兼容模式 `/chat/completions`） | `enable_search: true` + `search_options: { forced_search: false, enable_source: true }`（点击「联网重答」与模型探测时 `forced_search: true`） | 同接口（纯文本，`enable_search: false`，`stream: false`） |
 | 豆包 / 火山方舟 | `POST /responses` (`stream: true`) | `tools: [{ type: "web_search", limit: 8, max_keyword: 3 }]` | `POST /responses`（无 `tools`，`stream: false`） |
 
 核心门控与上下文规则：
@@ -33,7 +34,11 @@
    - **中断恢复**：收到正文增量前中断仅保留原问题并标记 `interrupted`；已开始呈现正文后中断则保存已呈现片段并标记 `interrupted`。
 2. **完整游戏记录与双名注入**：每次提问自动注入当前游戏的 `显示名称`、不同的 `来源原始名称` 以及**完整待办（含已完成项）与完整备忘录**；系统提示词明确区分“外部游戏攻略与机制必须联网核对”与“纯本地记录查询或前文归纳可直接作答”。记录为空时允许正常提问并给予温和提示。若系统提示 + 完整记录 + 当前问题已超出模型输入预算，则发送前即中止并提示 `records_too_large`。
 3. **按需对话摘要**：仅当完整请求超出当前模型上下文预算时触发，保留最近 2–4 轮 `completed` 对话原文，将更早已完成轮次与旧摘要交由当前所选模型（关闭联网）压缩为摘要并落盘，不删除任何原始轮次。摘要失败保留旧摘要并停止（`summary_failed`）；整理后仍超限停止（`context_overflow`）。`failed` 与 `interrupted` 轮次仅展示于界面，不进入后续对话历史。
-4. **并发、快照与安全清理**：同组对话严格串行（支持「停止生成」即时关闭底层 WinHTTP 请求句柄）；不同对话组与不同游戏条目可并行运行。任务启动时捕获模型配置与凭据快照，请求期间删除模型配置不影响已发起请求正常完成。删除对话组、移除游戏条目或软件彻底退出均立即取消对应请求，拒绝迟到回写，并在日志与错误提示中对密钥做脱敏擦除。
+4. **截图提问、五图有界滑窗与不支持视觉分流（ADR 0012）**：
+   - 游戏中点击「截取游戏画面」优先由 DX11 / DX12 / Vulkan 覆盖层在 `Present` 绘制伴侣 UI 之前抓取纯净游戏后缓冲区（桌面或未接入状态自动回退至 `PrintWindow` / `BitBlt` 目标窗口客户区），同时支持输入框 `Ctrl+V` 粘贴剪贴板图片；单轮最多 5 张，支持预览、一键使用全图或框选局部裁剪与删除。
+   - 每次发出请求总图片上限为 **5 张**：优先包含当前轮 1–5 张新图，剩余配额按时间倒序附带仍在最近原文窗口内的历史轮次截图；已压缩进对话摘要的更早轮次不再重复传图（摘要请求始终为纯文本）。
+   - 若**本轮新附截图**且模型拒绝视觉输入，严格判 `failed`（`vision_unsupported`）并自动保留文字与截图草稿，绝不静默丢图降级；切换支持视觉的模型后可直接原地「重试」复用已持久化 JPEG。若**本轮纯文字追问**但滑窗附带了历史旧图并被纯文本模型拒绝，则自动跳过历史旧图重试一次并在界面标注「未回看旧截图」轻提示。
+5. **并发、快照与安全清理**：同组对话严格串行（支持「停止生成」即时关闭底层 WinHTTP 请求句柄）；不同对话组与不同游戏条目可并行运行。任务启动时捕获模型配置与凭据快照，请求期间删除模型配置不影响已发起请求正常完成。删除对话组、移除游戏条目或软件彻底退出均立即取消对应请求，拒绝迟到回写，并在日志与错误提示中对密钥做脱敏擦除。
 
 ## 界面与安全渲染
 

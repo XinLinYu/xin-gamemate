@@ -10,11 +10,14 @@
 | --- | --- |
 | `library.sqlite3` | 游戏条目、条目资料、共享软件设置及 DPAPI 凭据密文 |
 | `covers/` | 以条目 ID 命名的游戏封面 |
+| `ai-attachments/<game_id>/` | 已发送截图提问的独立 JPEG 附件（未发送草稿仅存运行期内存），随对话删除或条目移除连带清理 |
 | `cef/ui/` | 可信应用界面的浏览器资料 |
 | `cef/web/` | 所有游戏共用的内置网页 Profile，由 CEF 管理 |
-| `logs/` | 仅记录事件与错误码的运行诊断 |
+| `vulkan/` | 按已确认程序生成的 Vulkan LoaderSettings（`vk_loader_settings.json`、`programs.json` 与集成前备份）；卸载时自动清理悬空注册项与自有段落 |
+| `updates/` | 自动更新后台下载并经 Windows CNG SHA-256 校验通过的正式安装包缓存（`XinGameMate-Setup-<ver>-x64.exe`）；每次启动检查自动清理旧版本及未完成的 `.part` 文件 |
+| `logs/` | 仅记录事件与错误码的运行诊断（主界面「设置 → 关于」提供只读打开目录入口） |
 
-`LocalData` 负责唯一连接的创建、外键启用、锁和数据库版本；游戏库继续通过这个连接操作，不另建数据库。当前数据库为版本 5：旧库 `user_version=0` 至版本 4 在同一事务中补齐所需结构并升级，保留游戏 ID、来源、启动入口、封面、设置、通用条目资料、记录、模型配置和凭据。版本 2 新增的 `game_records` 保留；版本 3 新增来源名称、自定义名称标记、置顶顺序和元数据缓存时间；版本 4 新增软件共享表 `model_configs` 存储扁平单层大模型配置元数据（服务商、名称、模型／接入点 ID、服务地址、上下文上限与输出预留、验证状态与说明），对应密钥继续加密存放在 `credentials` 表（键格式 `model.<config_id>`），全局默认配置 ID 保存在 `preferences` 的 `defaultModelConfigId`；版本 5 新增按条目归属的 `ai_conversations` 与 `ai_turns`（外键均带 `ON DELETE CASCADE`），并在启动打开数据库时自动将遗留的 `status='streaming'` 轮次恢复为 `interrupted`。旧名称无法确认来源时保留为玩家名称，不被自动更新覆盖。升级失败回滚；较新版本或损坏的数据库报错并保留原文件，不清空后重建。未增加云同步或备份导出导入。
+`LocalData` 负责唯一连接的创建、外键启用、锁和数据库版本；游戏库继续通过这个连接操作，不另建数据库。当前数据库为版本 6：旧库 `user_version=0` 至版本 5 在同一事务中补齐所需结构并升级，保留游戏 ID、来源、启动入口、封面、设置、通用条目资料、记录、模型配置、凭据与历史对话。版本 2 新增的 `game_records` 保留；版本 3 新增来源名称、自定义名称标记、置顶顺序和元数据缓存时间；版本 4 新增软件共享表 `model_configs` 存储扁平单层大模型配置元数据（服务商、名称、模型／接入点 ID、服务地址、上下文上限与输出预留、验证状态与说明），对应密钥继续加密存放在 `credentials` 表（键格式 `model.<config_id>`），全局默认配置 ID 保存在 `preferences` 的 `defaultModelConfigId`；版本 5 新增按条目归属的 `ai_conversations` 与 `ai_turns`（外键均带 `ON DELETE CASCADE`），并在启动打开数据库时自动将遗留的 `status='streaming'` 轮次恢复为 `interrupted`；版本 6 在 `ai_turns` 新增 `attachments_json` 与 `skipped_history_images` 支持截图提问（见 [ADR 0012](adr/0012-screenshot-question-capture-storage-and-window.md)）。安装版与免安装便携 ZIP 共用 `%LOCALAPPDATA%\XinGameMate\`；卸载默认保留本目录，仅在玩家二次确认或静默显式传 `/PURGEDATA` 时彻底清空（见 [ADR 0013](adr/0013-inno-setup-user-scope-installer.md)）。旧名称无法确认来源时保留为玩家名称，不被自动更新覆盖。升级失败回滚；较新版本或损坏的数据库报错并保留原文件，不清空后重建。未增加云同步或备份导出导入。
 
 ## 归属、保存与删除
 

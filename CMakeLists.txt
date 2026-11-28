@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 0.9.0 LANGUAGES C CXX)
+project(XinGameMate VERSION 1.0.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()
@@ -75,18 +75,19 @@ add_custom_target(gamemate_ui
 
 add_library(XinGameMate SHARED
   native/main.cpp native/runtime.cpp native/host_window.cpp native/shell_app.cpp native/game_library.cpp native/local_data.cpp
-  native/ai_models.cpp native/ai_chat.cpp native/offscreen_view.cpp native/web_client.cpp native/overlay_session.cpp native/game_sessions.cpp native/steam_metadata.cpp native/vulkan_integration.cpp)
+  native/ai_attachments.cpp native/ai_models.cpp native/ai_chat.cpp native/offscreen_view.cpp native/web_client.cpp native/overlay_session.cpp native/game_sessions.cpp native/steam_metadata.cpp native/vulkan_integration.cpp native/app_updater.cpp
+  native/resources/version.rc)
 SET_LIBRARY_TARGET_PROPERTIES(XinGameMate)
 target_compile_definitions(XinGameMate PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_compile_options(XinGameMate PRIVATE /EHsc /permissive- /utf-8)
 target_link_options(XinGameMate PRIVATE /IGNORE:4199)
-target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 dwmapi winsqlite3 imm32 crypt32 winhttp)
+target_link_libraries(XinGameMate PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32 ole32 oleaut32 windowscodecs dwmapi winsqlite3 imm32 crypt32 winhttp bcrypt)
 set_target_properties(XinGameMate PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
 add_dependencies(XinGameMate gamemate_ui)
 
-add_library(gamemate_overlay SHARED native/overlay_hook.cpp native/overlay_renderer.cpp native/overlay_ime_candidates.cpp native/overlay_vulkan.cpp native/overlay_exports.def)
+add_library(gamemate_overlay SHARED native/overlay_hook.cpp native/overlay_renderer.cpp native/overlay_ime_candidates.cpp native/overlay_vulkan.cpp native/overlay_exports.def native/resources/overlay_version.rc)
 target_include_directories(gamemate_overlay PRIVATE "${vulkan_headers_SOURCE_DIR}/include")
 target_compile_definitions(gamemate_overlay PRIVATE VK_USE_PLATFORM_WIN32_KHR VK_NO_PROTOTYPES)
 target_compile_definitions(gamemate_overlay PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
@@ -102,6 +103,9 @@ add_custom_target(gamemate_runtime ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CEF_BINARY_DIR_RELEASE}/bootstrap.exe" "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.exe"
   COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -NonInteractive -File "${CMAKE_SOURCE_DIR}/scripts/set-app-icon.ps1"
           -ExecutablePath "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.exe" -IconPath "${CMAKE_SOURCE_DIR}/native/resources/xingamemate.ico"
+          -ProductName "Xin GameMate" -CompanyName "Xinlindeyu" -FileDescription "Xin GameMate"
+          -FileVersion "1.0.0.0" -ProductVersion "1.0.0" -OriginalFilename "XinGameMate.exe"
+  COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/ui/dist" "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CEF_RESOURCE_DIR}" "$<TARGET_FILE_DIR:XinGameMate>"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:XinGameMate>/licenses"
@@ -109,6 +113,7 @@ add_custom_target(gamemate_runtime ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CEF_ROOT}/README.txt" "$<TARGET_FILE_DIR:XinGameMate>/licenses/CEF-README.txt"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CEF_ROOT}/CREDITS.html" "$<TARGET_FILE_DIR:XinGameMate>/licenses/Chromium-CREDITS.html"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${minhook_SOURCE_DIR}/LICENSE.txt" "$<TARGET_FILE_DIR:XinGameMate>/licenses/MinHook.txt"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${vulkan_headers_SOURCE_DIR}/LICENSE.md" "$<TARGET_FILE_DIR:XinGameMate>/licenses/Vulkan-Headers.txt"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/native/licenses/ImGui.txt" "$<TARGET_FILE_DIR:XinGameMate>/licenses/ImGui.txt"
   VERBATIM)
 foreach(binary ${CEF_BINARY_FILES})
@@ -143,30 +148,32 @@ target_compile_options(policy_tests PRIVATE /W4 /WX /utf-8)
 add_test(NAME host_policy COMMAND policy_tests)
 set_tests_properties(host_policy PROPERTIES TIMEOUT 15)
 
-add_executable(game_library_tests tests/game_library_tests.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
+add_executable(game_library_tests tests/game_library_tests.cpp native/game_library.cpp native/local_data.cpp native/ai_attachments.cpp native/runtime.cpp)
 target_include_directories(game_library_tests PRIVATE native)
 target_compile_definitions(game_library_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(game_library_tests PRIVATE /EHsc /utf-8)
-target_link_libraries(game_library_tests PRIVATE winsqlite3 shell32 ole32 advapi32 uuid crypt32)
+target_link_libraries(game_library_tests PRIVATE winsqlite3 shell32 ole32 oleaut32 windowscodecs advapi32 uuid crypt32)
 add_test(NAME game_library COMMAND game_library_tests)
 set_tests_properties(game_library PROPERTIES TIMEOUT 20)
 
-add_executable(local_data_tests tests/local_data_tests.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
+add_executable(local_data_tests tests/local_data_tests.cpp native/game_library.cpp native/local_data.cpp native/ai_attachments.cpp native/runtime.cpp)
 target_include_directories(local_data_tests PRIVATE native)
 target_compile_definitions(local_data_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(local_data_tests PRIVATE /EHsc /W4 /WX /utf-8)
-target_link_libraries(local_data_tests PRIVATE winsqlite3 shell32 ole32 advapi32 uuid crypt32)
+target_link_libraries(local_data_tests PRIVATE winsqlite3 shell32 ole32 oleaut32 windowscodecs advapi32 uuid crypt32)
 add_test(NAME local_data COMMAND local_data_tests)
 set_tests_properties(local_data PROPERTIES TIMEOUT 30)
 
-add_executable(overlay_tests tests/overlay_tests.cpp)
+add_executable(overlay_tests tests/overlay_tests.cpp native/overlay_renderer.cpp)
 target_include_directories(overlay_tests PRIVATE native)
 target_compile_definitions(overlay_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(overlay_tests PRIVATE /EHsc /utf-8)
-target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi imm32)
+target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi d3dcompiler imm32)
 add_dependencies(overlay_tests gamemate_overlay)
 add_test(NAME native_overlay_protocol COMMAND overlay_tests --protocol-only)
 set_tests_properties(native_overlay_protocol PROPERTIES TIMEOUT 15)
+add_test(NAME native_overlay_dx12_hooks COMMAND overlay_tests --dx12-hooks "$<TARGET_FILE:gamemate_overlay>")
+set_tests_properties(native_overlay_dx12_hooks PROPERTIES TIMEOUT 60)
 add_test(NAME native_overlay COMMAND overlay_tests "$<TARGET_FILE:gamemate_overlay>")
 set_tests_properties(native_overlay PROPERTIES TIMEOUT 180)
 
@@ -177,11 +184,11 @@ foreach(fixture GameMateSessionGame GameMateSessionGameOther GameMateSessionLaun
   target_link_libraries(${fixture} PRIVATE shell32)
 endforeach()
 target_compile_definitions(GameMateSessionLauncher PRIVATE SESSION_LAUNCHER)
-add_executable(game_sessions_tests tests/game_sessions_tests.cpp native/game_sessions.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
+add_executable(game_sessions_tests tests/game_sessions_tests.cpp native/game_sessions.cpp native/game_library.cpp native/local_data.cpp native/ai_attachments.cpp native/runtime.cpp)
 target_include_directories(game_sessions_tests PRIVATE native)
 target_compile_definitions(game_sessions_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(game_sessions_tests PRIVATE /EHsc /W4 /WX /utf-8)
-target_link_libraries(game_sessions_tests PRIVATE winsqlite3 shell32 ole32 advapi32 uuid crypt32)
+target_link_libraries(game_sessions_tests PRIVATE winsqlite3 shell32 ole32 oleaut32 windowscodecs advapi32 uuid crypt32)
 add_dependencies(game_sessions_tests GameMateSessionGame GameMateSessionGameOther GameMateSessionLauncher)
 add_test(NAME game_sessions COMMAND game_sessions_tests "$<TARGET_FILE:GameMateSessionGame>" "$<TARGET_FILE:GameMateSessionGameOther>" "$<TARGET_FILE:GameMateSessionLauncher>")
 set_tests_properties(game_sessions PROPERTIES TIMEOUT 45)
@@ -194,18 +201,34 @@ target_link_libraries(companion_tests PRIVATE ole32 uuid)
 add_test(NAME companion_windows COMMAND companion_tests)
 set_tests_properties(companion_windows PROPERTIES TIMEOUT 15)
 
-add_executable(ai_models_tests tests/ai_models_tests.cpp native/ai_models.cpp native/local_data.cpp native/runtime.cpp)
+add_executable(ai_models_tests tests/ai_models_tests.cpp native/ai_models.cpp native/local_data.cpp native/ai_attachments.cpp native/runtime.cpp)
 target_include_directories(ai_models_tests PRIVATE native)
 target_compile_definitions(ai_models_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(ai_models_tests PRIVATE /EHsc /W4 /WX /utf-8)
-target_link_libraries(ai_models_tests PRIVATE winsqlite3 crypt32 winhttp ole32 uuid)
+target_link_libraries(ai_models_tests PRIVATE winsqlite3 crypt32 winhttp ole32 oleaut32 windowscodecs uuid)
 add_test(NAME ai_models COMMAND ai_models_tests)
 set_tests_properties(ai_models PROPERTIES TIMEOUT 30)
 
-add_executable(ai_chat_tests tests/ai_chat_tests.cpp native/ai_chat.cpp native/ai_models.cpp native/game_library.cpp native/local_data.cpp native/runtime.cpp)
+add_executable(ai_chat_tests tests/ai_chat_tests.cpp native/ai_chat.cpp native/ai_models.cpp native/game_library.cpp native/local_data.cpp native/ai_attachments.cpp native/runtime.cpp)
 target_include_directories(ai_chat_tests PRIVATE native)
 target_compile_definitions(ai_chat_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(ai_chat_tests PRIVATE /EHsc /W4 /WX /utf-8)
-target_link_libraries(ai_chat_tests PRIVATE winsqlite3 shell32 advapi32 crypt32 winhttp ole32 uuid)
+target_link_libraries(ai_chat_tests PRIVATE winsqlite3 shell32 advapi32 crypt32 winhttp ole32 oleaut32 windowscodecs uuid)
 add_test(NAME ai_chat COMMAND ai_chat_tests)
 set_tests_properties(ai_chat PROPERTIES TIMEOUT 45)
+
+add_executable(vulkan_cleanup_tests tests/vulkan_cleanup_tests.cpp)
+target_include_directories(vulkan_cleanup_tests PRIVATE native)
+target_compile_definitions(vulkan_cleanup_tests PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_options(vulkan_cleanup_tests PRIVATE /EHsc /W4 /WX /utf-8)
+target_link_libraries(vulkan_cleanup_tests PRIVATE advapi32)
+add_test(NAME vulkan_cleanup COMMAND vulkan_cleanup_tests)
+set_tests_properties(vulkan_cleanup PROPERTIES TIMEOUT 20)
+
+add_executable(app_updater_tests tests/app_updater_tests.cpp native/app_updater.cpp native/runtime.cpp)
+target_include_directories(app_updater_tests PRIVATE native)
+target_compile_definitions(app_updater_tests PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+target_compile_options(app_updater_tests PRIVATE /EHsc /W4 /WX /utf-8)
+target_link_libraries(app_updater_tests PRIVATE winhttp bcrypt ws2_32 shell32)
+add_test(NAME app_updater COMMAND app_updater_tests)
+set_tests_properties(app_updater PROPERTIES TIMEOUT 45)
