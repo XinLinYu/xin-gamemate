@@ -67,7 +67,8 @@ class Renderer {
   Microsoft::WRL::ComPtr<ID3DDeviceContextState> state_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_;
-  Microsoft::WRL::ComPtr<ID3D11PixelShader> cursor_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> cursor_textures_[kCursorCount];
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursor_views_[kCursorCount];
   Microsoft::WRL::ComPtr<ID3D11BlendState> blend_;
   Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
   Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;

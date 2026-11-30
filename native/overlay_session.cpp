@@ -214,7 +214,7 @@ void OverlaySession::SetCollapsed(bool collapsed) {
   visible_ = true;
   if (shared_) {
     if (host_) { const auto bounds = host_->PresentationBounds(); shared_->left = bounds.left; shared_->top = bounds.top; }
-    InterlockedExchange(&shared_->entry_size, MulDiv(44, GetDpiForWindow(desktop_), 96));
+    InterlockedExchange(&shared_->entry_size, MulDiv(44, static_cast<int>(host_ ? host_->CompanionDpi() : GetDpiForWindow(desktop_)), 96));
     InterlockedExchange(&shared_->collapsed, collapsed ? 1 : 0);
     InterlockedExchange(&shared_->visible, foreground_ ? 1 : 0);
   }
@@ -337,7 +337,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
     const auto bounds = host_->PresentationBounds(); shared_->left = bounds.left; shared_->top = bounds.top;
     shared_->opacity = host_->settings().opacity;
   }
-  shared_->entry_size = MulDiv(44, GetDpiForWindow(desktop_), 96);
+  shared_->entry_size = MulDiv(44, static_cast<int>(host_ ? host_->CompanionDpi() : GetDpiForWindow(desktop_)), 96);
   shared_->host_pid = GetCurrentProcessId(); shared_->target_window = reinterpret_cast<uint64_t>(foreground);
   SyncShortcutsToShared();
   surface_->SetFrameSink([this](const void* pixels, int width, int height) { PublishFrame(pixels, width, height); });
@@ -648,6 +648,7 @@ void OverlaySession::Poll() {
   if (host_) {
     host_->RepairBounds();
     const auto bounds = host_->PresentationBounds(); shared_->left = bounds.left; shared_->top = bounds.top;
+    InterlockedExchange(&shared_->entry_size, MulDiv(44, static_cast<int>(host_->CompanionDpi()), 96));
     InterlockedExchange(&shared_->opacity, host_->settings().opacity);
   }
   if (overlay::Read(shared_->dropped_inputs)) { overlay::Input cancel; cancel.message = overlay::kCaptureLost; surface_->SendInput(cancel); InterlockedExchange(&shared_->dropped_inputs, 0); Log("overlay.input_queue_full"); }

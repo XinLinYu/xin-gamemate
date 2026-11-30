@@ -196,7 +196,7 @@ struct Swap {
     if (InterlockedCompareExchange(&shared.frame_lock, 1, 0)) return false;
     const int browser_width = shared.width, browser_height = shared.height;
     if (!ValidSize(browser_width, browser_height)) { InterlockedExchange(&shared.frame_lock, 0); return false; }
-    const int width = std::max({browser_width, candidate_width, 18}), height = browser_height + candidate_height + 24;
+    const int width = std::max({browser_width, candidate_width, kCursorSize * kCursorCount}), height = browser_height + candidate_height + kCursorSize;
     const LONG generation = Read(shared.frame_number);
     const bool resized = f.width != width || f.height != height;
     try {
@@ -226,12 +226,10 @@ struct Swap {
           const auto bitmap = CandidateBitmap(candidates, dpi, candidate_width, candidate_height); if (bitmap.empty()) throw VK_ERROR_OUT_OF_HOST_MEMORY;
           for (int row = 0; row < candidate_height; ++row) std::memcpy(static_cast<unsigned char*>(f.mapped) + static_cast<size_t>(browser_height + row) * width * 4, bitmap.data() + static_cast<size_t>(row) * candidate_width * 4, static_cast<size_t>(candidate_width) * 4);
         }
-        for (int y = 0; y < 24; ++y) for (int x = 0; x < 18; ++x) {
-          const float edge = std::min(static_cast<float>(x), std::min(y * .75f - x, 20 - x * .4f - y));
-          const auto alpha = static_cast<unsigned char>(std::clamp(edge + .5f, 0.0f, 1.0f) * 255);
-          const auto color = static_cast<unsigned char>(std::clamp(edge - .8f, 0.0f, 1.0f) * alpha);
-          auto* pixel = static_cast<unsigned char*>(f.mapped) + (static_cast<size_t>(browser_height + candidate_height + y) * width + x) * 4;
-          pixel[0] = pixel[1] = pixel[2] = color; pixel[3] = alpha;
+        for (int kind = 0; kind < kCursorCount; ++kind) {
+          auto* dst = static_cast<unsigned char*>(f.mapped) +
+              (static_cast<size_t>(browser_height + candidate_height) * width + static_cast<size_t>(kind * kCursorSize)) * 4;
+          PaintCursorGlyph(kind, dst, width * 4);
         }
       }
     } catch (...) { InterlockedExchange(&shared.frame_lock, 0); throw; }
@@ -252,7 +250,22 @@ struct Swap {
     };
     if (candidate_width && candidate_height) quad(static_cast<float>(candidate_bounds.left), static_cast<float>(candidate_bounds.top), static_cast<float>(candidate_width), static_cast<float>(candidate_height), static_cast<float>(browser_height));
     CURSORINFO cursor{sizeof(cursor)};
-    if (!Read(shared.collapsed) && Read(shared.interactive) && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) { POINT point{}; GetCursorPos(&point); ScreenToClient(window, &point); quad(static_cast<float>(point.x), static_cast<float>(point.y), 18, 24, static_cast<float>(browser_height + candidate_height)); }
+    if (!Read(shared.collapsed) && Read(shared.interactive) && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) {
+      POINT point{}; GetCursorPos(&point); ScreenToClient(window, &point);
+      const LONG kind = std::clamp(Read(shared.cursor_kind), 0L, static_cast<LONG>(kCursorCount - 1));
+      const float dim = static_cast<float>(MulDiv(kCursorSize, static_cast<int>(dpi ? dpi : 96), 96));
+      const float ratio = dim / static_cast<float>(kCursorSize);
+      const POINT hot = CursorHotspot(kind);
+      const float cx = static_cast<float>(point.x) - static_cast<float>(hot.x) * ratio;
+      const float cy = static_cast<float>(point.y) - static_cast<float>(hot.y) * ratio;
+      const float u0 = static_cast<float>(kind * kCursorSize) / static_cast<float>(width);
+      const float u1 = static_cast<float>((kind + 1) * kCursorSize) / static_cast<float>(width);
+      const float v0 = static_cast<float>(browser_height + candidate_height) / static_cast<float>(height);
+      const float v1 = static_cast<float>(browser_height + candidate_height + kCursorSize) / static_cast<float>(height);
+      vertices.insert(vertices.end(), {
+          {cx, cy, u0, v0, ~0u}, {cx + dim, cy, u1, v0, ~0u}, {cx + dim, cy + dim, u1, v1, ~0u},
+          {cx, cy, u0, v0, ~0u}, {cx + dim, cy + dim, u1, v1, ~0u}, {cx, cy + dim, u0, v1, ~0u}});
+    }
     const VkDeviceSize offset = static_cast<VkDeviceSize>(width) * height * 4;
     std::memcpy(static_cast<unsigned char*>(f.mapped) + offset, vertices.data(), vertices.size() * sizeof(Vertex));
     Require(d.ResetCommandBuffer(f.command, 0)); VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; Require(d.BeginCommandBuffer(f.command, &begin));

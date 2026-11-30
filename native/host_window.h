@@ -33,10 +33,12 @@ class HostWindow {
   void SetGameTarget(HWND target);
   void SetDesktopFixture(bool enabled) { desktop_fixture_ = enabled; }
   bool desktop_fixture() const { return desktop_fixture_; }
+  UINT CompanionDpi() const;
   RECT GameBounds() const { return game_bounds_; }
   RECT PresentationBounds() const;
   void SetMinimizeBounds(CefRect bounds);
   void SetGameBounds(RECT bounds, bool save);
+  void ResetDefaultPlacement();
   bool HandleOverlayInput(const overlay::Input& input);
   void RepairBounds();
   const CompanionSettings& settings() const { return settings_; }
@@ -89,6 +91,7 @@ class HostWindow {
   void ReportWindowError(const char* event);
   void SavePlacementSafely();
   int CompanionHitTest(POINT point) const;
+  POINT EffectiveEntryOffset() const;
   bool HandleEntryMouse(UINT message, WPARAM wparam, LPARAM lparam);
   void TrayCommand(UINT command);
   HWND hwnd_ = nullptr;
@@ -110,8 +113,14 @@ class HostWindow {
   LONG_PTR expanded_style_ = 0, expanded_ex_style_ = 0;
   HWND game_target_ = nullptr, return_focus_ = nullptr;
   RECT game_bounds_{24, 24, 24 + kDefaultCompanionWidthDip, 24 + kDefaultCompanionHeightDip}, drag_bounds_{};
+  RECT last_game_area_{};
+  UINT last_game_dpi_ = 0;
   POINT drag_start_{};
   POINT entry_offset_{};
+  bool minimize_bounds_known_ = false;
+  ULONGLONG last_caption_click_tick_ = 0;
+  POINT last_caption_click_pos_{};
+  bool caption_drag_moved_ = false;
   int drag_hit_ = 0;
   bool entry_pressed_ = false, entry_dragged_ = false;
   bool interactive_ = true;

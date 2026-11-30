@@ -151,7 +151,9 @@ try {
   let webTarget;
   await waitFor(async () => { webTarget = (await pages()).find(page => page.type === 'page' && !page.url.startsWith('https://app.xin-gamemate.invalid/')); return !!webTarget; }, 'external browser missing');
   web = await connect(webTarget); await web.send('Page.enable');
-  check('search still automatically includes the current game name without a checkbox', new URL(webTarget.url).searchParams.get('wd') === (await companion.call('library.get', { id: probeId })).name);
+  const searchUrl = new URL(webTarget.url);
+  const expectedName = (await companion.call('library.get', { id: probeId })).name;
+  check('search still automatically includes the current game name without a checkbox', (searchUrl.searchParams.get('wd') ?? searchUrl.searchParams.get('word')) === expectedName);
   await web.send('Page.navigate', { url: local });
   await waitFor(() => web.evaluate(`document.title === '网页链路验证'`), 'local webpage not loaded');
   check('external page has no host bridge', await web.evaluate(`typeof gamemateQuery === 'undefined' && typeof gamemateQueryCancel === 'undefined'`));
@@ -180,7 +182,16 @@ try {
   await companion.evaluate(`document.querySelector('.association-modal .primary-button').click()`);
   await waitFor(() => companion.evaluate(`!document.querySelector('.association-modal')`), 'confirmed correction did not close');
   check('confirming the existing installation retains the overlay, webpage and draft without leaving the game', (await companion.call('overlay.status')).targetForeground && (await companion.call('overlay.status')).phase === 'attached' && (await pages()).some(page => page.id === webTarget.id) && await companion.evaluate(`document.querySelector('.companion-search input').value==='保留搜索草稿'`));
-  check('external webpage uses 90 percent zoom independently of companion controls', Math.abs((await web.evaluate('devicePixelRatio')) / (await companion.evaluate('devicePixelRatio')) - 0.9) < 0.02);
+  check('external webpage uses 100 percent default zoom independently of companion controls', Math.abs((await web.evaluate('devicePixelRatio')) / (await companion.evaluate('devicePixelRatio')) - 1.0) < 0.02);
+  check('external webpage defaults to mobile view UA for portrait reading', (await companion.call('browser.status')).desktopMode === false && (await web.evaluate('navigator.userAgent')).includes('Mobile'));
+  await companion.evaluate(`document.querySelector('.companion-view-mode').click()`);
+  await waitFor(async () => (await companion.call('browser.status')).desktopMode === true, 'view mode button did not switch tab to desktop mode');
+  await waitFor(async () => !(await web.evaluate('navigator.userAgent')).includes('Mobile'), 'desktop view mode did not clear mobile UA');
+  check('per-tab view mode toggle switches cleanly to desktop UA', true);
+  await companion.evaluate(`document.querySelector('.companion-view-mode').click()`);
+  await waitFor(async () => (await companion.call('browser.status')).desktopMode === false, 'view mode button did not switch tab back to mobile mode');
+  await waitFor(async () => (await web.evaluate('navigator.userAgent')).includes('Mobile'), 'mobile view mode did not restore mobile UA');
+  check('per-tab view mode toggle switches cleanly back to mobile UA', true);
   await web.evaluate(`document.querySelector('#text').focus()`);
   await web.send('Input.imeSetComposition', { text: '中文组合', selectionStart: 4, selectionEnd: 4 });
   check('real CEF supports Chinese composition in the offscreen webpage', await web.evaluate(`document.querySelector('#text').value === '中文组合'`));
@@ -398,8 +409,8 @@ try {
     }, 'web fullscreen did not paint over the former navigation rail', 20);
     check('the real game buffer contains the fullscreen webpage over the old chrome', true);
     await run(helperExe, ['--game-capture', String(graphics.pid), targetExe, path.join(output, 'companion-video-fullscreen.bmp')], { windowsHide: true });
-    const x = fullscreenState.left + fullscreenState.geometryWidth - 2, y = fullscreenState.top + fullscreenState.geometryHeight - 2;
-    await run(helperExe, ['--drag', String(graphics.pid), String(x), String(y), String(x + 24), String(y + 16)], { windowsHide: true });
+    const x = fullscreenState.left + 2, y = fullscreenState.top + fullscreenState.geometryHeight - 2;
+    await run(helperExe, ['--drag', String(graphics.pid), String(x), String(y), String(x - 24), String(y + 16)], { windowsHide: true });
     await waitFor(async () => {
       const size = await companion.call('overlay.status');
       return size.geometryWidth === fullscreenState.geometryWidth + 24 && size.geometryHeight === fullscreenState.geometryHeight + 16 &&
@@ -454,23 +465,23 @@ try {
   check('the four navigation actions sit horizontally in the top pill bar above the webpage',
     layout.nav.length === 4 && layout.nav.every((button, i) => button.bottom <= layout.web.y && (!i || button.x >= layout.nav[i - 1].right - 1)));
   check('the top pill navigation highlights the active action cleanly', layout.pillNav);
-  check('mode and minimize are immediately to the right of the search action on its row',
-    layout.search.right <= layout.mode.x && layout.mode.right <= layout.minimize.x &&
-    Math.abs(layout.search.y - layout.mode.y) <= 1 && Math.abs(layout.search.y - layout.minimize.y) <= 1 && layout.minimize.right <= layout.width);
-  check('the browser uses at least 73 percent of the window height with two tabs open',
-    layout.web.height / layout.height >= .73 && layout.web.width * layout.web.height / (layout.width * layout.height) >= .64);
+  check('mode and minimize align cleanly on row 1 with navigation so anchor stays fixed',
+    layout.nav.at(-1).right <= layout.mode.x && layout.mode.right <= layout.minimize.x &&
+    Math.abs(layout.nav[0].y - layout.mode.y) <= 4 && Math.abs(layout.mode.y - layout.minimize.y) <= 1 && layout.minimize.right <= layout.width);
+  check('the browser gets generous vertical reading space with two tabs open',
+    layout.web.height / layout.height >= .68 && layout.search.bottom <= layout.tabs.y + 4 && layout.tabs.bottom <= layout.web.y);
   if (nativeFocus) {
     if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
     await run(helperExe, ['--game-capture', String(graphics.pid), targetExe, path.join(output, 'guide-tabs.bmp')], { windowsHide: true });
-    const width = Math.round(400 * layout.scale), height = Math.round(330 * layout.scale);
+    const width = Math.round(360 * layout.scale), height = Math.round(480 * layout.scale);
     let resized = false;
     for (let attempt = 0; attempt < 2 && !resized; attempt++) {
       if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
       const before = await companion.call('overlay.status');
       if (before.geometryWidth !== width || before.geometryHeight !== height) {
-        const right = before.left + before.geometryWidth - 2, bottom = before.top + before.geometryHeight - 2;
-        await run(helperExe, ['--drag', String(graphics.pid), String(right), String(bottom),
-          String(right + width - before.geometryWidth), String(bottom + height - before.geometryHeight)], { windowsHide: true });
+        const left = before.left + 2, bottom = before.top + before.geometryHeight - 2;
+        await run(helperExe, ['--drag', String(graphics.pid), String(left), String(bottom),
+          String(left + before.geometryWidth - width), String(bottom + height - before.geometryHeight)], { windowsHide: true });
       }
       await waitFor(async () => {
         const state = await companion.call('overlay.status');
@@ -483,10 +494,10 @@ try {
     }
     assert.ok(resized, 'foreground interruptions prevented narrow guide verification');
     const narrow = guideLayouts.narrow = await guideLayout();
-    check('the narrow search field and both window actions fit without wrapping or covering the webpage',
-      narrow.input.width >= 64 && narrow.search.right <= narrow.mode.x && narrow.mode.right <= narrow.minimize.x &&
-      narrow.minimize.right <= narrow.width && Math.abs(narrow.search.y - narrow.minimize.y) <= 1 &&
-      narrow.tabs.bottom <= narrow.web.y && narrow.web.height >= 180 && narrow.web.bottom < narrow.height && !narrow.notice);
+    check('the narrow portrait search row and window controls fit cleanly without wrapping or covering the webpage',
+      narrow.input.width >= 56 && narrow.nav.at(-1).right <= narrow.mode.x && narrow.mode.right <= narrow.minimize.x &&
+      narrow.minimize.right <= narrow.width && narrow.search.right <= narrow.width &&
+      narrow.tabs.bottom <= narrow.web.y && narrow.web.height >= 260 && narrow.web.bottom < narrow.height && !narrow.notice);
     if (!(await companion.call('overlay.status')).targetForeground) await focusGraphics();
     await run(helperExe, ['--game-capture', String(graphics.pid), targetExe, path.join(output, 'guide-tabs-narrow.bmp')], { windowsHide: true });
   }
@@ -574,10 +585,10 @@ try {
     const before = await companion.call('overlay.status');
     const grip = await center('.companion-drag');
     const x = before.left + Math.round(grip.x * grip.scale), y = before.top + Math.round(grip.y * grip.scale);
-    await run(helperExe, ['--drag', String(graphics.pid), String(x), String(y), String(x + 34), String(y + 22)], { windowsHide: true });
-    await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === before.left + 34 && state.top === before.top + 22; }, 'native header drag did not move the overlay');
+    await run(helperExe, ['--drag', String(graphics.pid), String(x), String(y), String(x - 64), String(y + 22)], { windowsHide: true });
+    await waitFor(async () => { const state = await companion.call('overlay.status'); return state.left === before.left - 64 && state.top === before.top + 22; }, 'native header drag did not move the overlay');
     check('game header dragging updates the presented position through normal input', true);
-    const previousPixel = await run(helperExe, ['--pixel', String(graphics.pid), String(before.left + 2), String(before.top + 2)], { windowsHide: true });
+    const previousPixel = await run(helperExe, ['--pixel', String(graphics.pid), String(before.left + before.frameWidth - 2), String(before.top + 2)], { windowsHide: true });
     check('moving the companion clears its old pixels from the real verification back buffer', Number(previousPixel.stdout.trim()) === 0);
     const moved = await companion.call('overlay.status');
     const right = moved.left + moved.frameWidth - 2, bottom = moved.top + moved.frameHeight - 2;

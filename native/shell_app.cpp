@@ -512,11 +512,13 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
       }
       return count == 1 && (action == "back" || action == "forward" || action == "reload" ||
           action == "close" || action == "show" || action == "hide" || action == "retry" ||
-          action == "zoomIn" || action == "zoomOut" || action == "zoomReset");
+          action == "zoomIn" || action == "zoomOut" || action == "zoomReset" ||
+          action == "toggleViewMode");
     }
     if (method == "overlay.mode") return count == 1 && params->GetType("interactive") == VTYPE_BOOL;
     if (count != 4) return false;
-    for (const auto* key : {"x", "y", "width", "height"}) if (params->GetType(key) != VTYPE_INT || params->GetInt(key) < 0 || params->GetInt(key) > 2048) return false;
+    const int max_coord = std::max(overlay::kMaxWidth, overlay::kMaxHeight);
+    for (const auto* key : {"x", "y", "width", "height"}) if (params->GetType(key) != VTYPE_INT || params->GetInt(key) < 0 || params->GetInt(key) > max_coord) return false;
     return true;
   }
   if (method == "window.opacity") {

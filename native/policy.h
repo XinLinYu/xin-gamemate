@@ -7,7 +7,7 @@
 namespace gamemate {
 inline constexpr char kUiOrigin[] = "https://app.xin-gamemate.invalid";
 inline constexpr char kUiUrl[] = "https://app.xin-gamemate.invalid/index.html";
-inline constexpr char kVersion[] = "1.1.0";
+inline constexpr char kVersion[] = "1.2.0";
 
 inline bool IsTrustedDocument(std::string_view url) {
   url = url.substr(0, url.find('#'));

@@ -6,7 +6,7 @@
 ; explicit user confirmation and cancel option).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.0"
 #endif
 #ifndef CleanUninstallBelowVersion
   #define CleanUninstallBelowVersion "1.0.0"
@@ -46,11 +46,11 @@ CloseApplications=no
 RestartApplications=no
 DirExistsWarning=no
 UsePreviousAppDir=yes
-VersionInfoVersion=1.1.0.0
+VersionInfoVersion=1.2.0.0
 VersionInfoTextVersion={#MyAppVersion}
 VersionInfoCompany=Xinlindeyu
 VersionInfoProductName=Xin GameMate
-VersionInfoProductVersion=1.1.0.0
+VersionInfoProductVersion=1.2.0.0
 VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoDescription=Xin GameMate 安装程序
 

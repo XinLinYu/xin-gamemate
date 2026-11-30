@@ -8,12 +8,21 @@
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 8;
-constexpr int kMaxWidth = 2048;
-constexpr int kMaxHeight = 1536;
+constexpr uint32_t kProtocol = 9;
+constexpr int kMaxWidth = 2560;
+constexpr int kMaxHeight = 2160;
 constexpr int kCaptureMaxEdge = 1920;
 constexpr size_t kCaptureBufferBytes = static_cast<size_t>(kCaptureMaxEdge) * kCaptureMaxEdge * 4;
 constexpr unsigned kInputCapacity = 128;
+constexpr int kCursorSize = 24;
+constexpr int kCursorCount = 5;
+enum CursorKind : LONG {
+  kCursorArrow = 0,
+  kCursorSizeWE = 1,
+  kCursorSizeNS = 2,
+  kCursorSizeNWSE = 3,
+  kCursorSizeNESW = 4,
+};
 constexpr UINT kImeUpdate = WM_APP + 41;
 constexpr UINT kImeCommit = WM_APP + 42;
 constexpr UINT kImeCancel = WM_APP + 43;
@@ -57,6 +66,7 @@ struct Shared {
   volatile LONG collapsed = 0;
   volatile LONG entry_size = 44;
   volatile LONG opacity = 100;
+  volatile LONG cursor_kind = kCursorArrow;
   volatile LONG frame_lock = 0;
   volatile LONG input_lock = 0;
   volatile LONG input_read = 0;
@@ -252,6 +262,98 @@ inline RECT CandidateBounds(const Shared& shared, const Candidates& candidates, 
 }
 inline bool ValidSize(int width, int height) {
   return width > 0 && height > 0 && width <= kMaxWidth && height <= kMaxHeight;
+}
+inline int EdgeHitTest(int x, int y, int width, int height, UINT dpi) {
+  if (x < 0 || y < 0 || x >= width || y >= height || width <= 0 || height <= 0) return 0;
+  const int safe_dpi = dpi >= 48 ? static_cast<int>(dpi) : 96;
+  const int edge = std::max(4, MulDiv(8, safe_dpi, 96));
+  const int corner = std::max(edge, MulDiv(12, safe_dpi, 96));
+  const bool left = x < edge;
+  const bool right = x >= width - edge;
+  const bool top = y < edge;
+  const bool bottom = y >= height - edge;
+  const bool near_left = x < corner;
+  const bool near_right = x >= width - corner;
+  const bool near_top = y < corner;
+  const bool near_bottom = y >= height - corner;
+  if ((left && near_top) || (top && near_left)) return HTTOPLEFT;
+  if ((right && near_top) || (top && near_right)) return HTTOPRIGHT;
+  if ((left && near_bottom) || (bottom && near_left)) return HTBOTTOMLEFT;
+  if ((right && near_bottom) || (bottom && near_right)) return HTBOTTOMRIGHT;
+  if (left) return HTLEFT;
+  if (right) return HTRIGHT;
+  if (top) return HTTOP;
+  if (bottom) return HTBOTTOM;
+  return 0;
+}
+inline LONG HitTestToCursorKind(int hit) {
+  switch (hit) {
+    case HTLEFT:
+    case HTRIGHT:
+      return kCursorSizeWE;
+    case HTTOP:
+    case HTBOTTOM:
+      return kCursorSizeNS;
+    case HTTOPLEFT:
+    case HTBOTTOMRIGHT:
+      return kCursorSizeNWSE;
+    case HTTOPRIGHT:
+    case HTBOTTOMLEFT:
+      return kCursorSizeNESW;
+    default:
+      return kCursorArrow;
+  }
+}
+inline LPCWSTR CursorResource(LONG kind) {
+  switch (kind) {
+    case kCursorSizeWE: return IDC_SIZEWE;
+    case kCursorSizeNS: return IDC_SIZENS;
+    case kCursorSizeNWSE: return IDC_SIZENWSE;
+    case kCursorSizeNESW: return IDC_SIZENESW;
+    default: return IDC_ARROW;
+  }
+}
+inline POINT CursorHotspot(LONG kind) {
+  return kind == kCursorArrow ? POINT{1, 1} : POINT{kCursorSize / 2, kCursorSize / 2};
+}
+inline void PaintCursorGlyph(LONG kind, unsigned char* dst_bgra, int stride_bytes) {
+  const auto double_arrow_sdf = [](float u, float v) {
+    const float au = std::fabs(u);
+    const float av = std::fabs(v);
+    // Horizontal shaft centered on v=0, plus two opposing arrowheads along +/-u.
+    const float shaft = std::min(5.2f - au, 1.35f - av);
+    const float head = std::min(std::min(au - 4.2f, 9.6f - au), (9.6f - au) - av);
+    return std::max(shaft, head);
+  };
+  for (int y = 0; y < kCursorSize; ++y) {
+    auto* row = dst_bgra + static_cast<size_t>(y) * static_cast<size_t>(stride_bytes);
+    for (int x = 0; x < kCursorSize; ++x) {
+      float edge = -10.0f;
+      if (kind == kCursorArrow) {
+        const float px = static_cast<float>(x) - 1.0f;
+        const float py = static_cast<float>(y) - 1.0f;
+        edge = std::min(px, std::min(py * 0.75f - px, 20.0f - px * 0.4f - py));
+      } else {
+        const float dx = static_cast<float>(x) - 11.5f;
+        const float dy = static_cast<float>(y) - 11.5f;
+        constexpr float kInvSqrt2 = 0.70710678f;
+        if (kind == kCursorSizeWE) edge = double_arrow_sdf(dx, dy);
+        else if (kind == kCursorSizeNS) edge = double_arrow_sdf(dy, dx);
+        else if (kind == kCursorSizeNWSE) edge = double_arrow_sdf((dx + dy) * kInvSqrt2, (-dx + dy) * kInvSqrt2);
+        else if (kind == kCursorSizeNESW) edge = double_arrow_sdf((dx - dy) * kInvSqrt2, (dx + dy) * kInvSqrt2);
+      }
+      // Crisp 1px dark outline + solid white interior (premultiplied BGRA).
+      const float alpha_f = std::clamp(edge + 1.15f, 0.0f, 1.0f);
+      const float fill_f = std::clamp(edge - 0.15f, 0.0f, 1.0f);
+      const auto alpha = static_cast<unsigned char>(alpha_f * 255.0f + 0.5f);
+      const auto color = static_cast<unsigned char>(fill_f * alpha_f * 255.0f + 0.5f);
+      auto* pixel = row + static_cast<size_t>(x) * 4;
+      pixel[0] = color;
+      pixel[1] = color;
+      pixel[2] = color;
+      pixel[3] = alpha;
+    }
+  }
 }
 inline bool Valid(const Shared& shared) {
   return shared.magic == kMagic && shared.protocol == kProtocol && shared.size == sizeof(Shared);

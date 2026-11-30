@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, ChevronDown, Globe, LoaderCircle, Minus, Plus, RotateCw, Search, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ChevronDown, Globe, LoaderCircle, Minus, Monitor, Plus, RotateCw, Search, Smartphone, X } from 'lucide-react';
 import { callHost, HostError } from './host';
 
 interface BrowserState {
-  tabs: { id: number; title: string }[];
+  tabs: { id: number; title: string; desktop?: boolean }[];
   selected: number;
+  desktopMode?: boolean;
   sessionReady: boolean;
   ready: boolean;
   loading: boolean;
@@ -139,13 +140,15 @@ export function CompanionBrowser({
 
   const action = (name: string) => { void command('browser.action', { action: name }); };
   const problem = error || state?.error;
-  const zoomPercent = state?.zoomPercent ?? 90;
-  const defaultZoomPercent = state?.defaultZoomPercent ?? 90;
+  const zoomPercent = state?.zoomPercent ?? 100;
+  const defaultZoomPercent = state?.defaultZoomPercent ?? 100;
   const isCustomZoom = zoomPercent !== defaultZoomPercent;
+  const desktopMode = Boolean(state?.desktopMode);
 
   return <section className="companion-browser" aria-label="攻略搜索" hidden={!active}>
     <header className="companion-header">
       {navBar}
+      <div className="companion-drag-spacer companion-browser-drag-spacer" aria-hidden="true" />
       <form className="companion-search" onSubmit={event => { event.preventDefault(); void search(); }}>
         <div className="companion-browser-tools">
           <button type="button" className="icon-button" aria-label="网页后退" disabled={!state?.canBack} onClick={() => action('back')}><ArrowLeft size={15} /></button>
@@ -165,6 +168,17 @@ export function CompanionBrowser({
         </div>
         <input ref={searchInput} aria-label="搜索攻略" placeholder="搜索攻略关键词…" value={query} maxLength={300} onChange={event => setQuery(event.target.value)} />
         <button className="icon-button companion-search-submit" type="submit" title="在新标签搜索" aria-label="搜索" disabled={!state?.sessionReady || (!query.trim() && !gameName)}><Search size={15} /></button>
+        <button
+          type="button"
+          className={'icon-button companion-view-mode' + (desktopMode ? ' is-desktop' : '')}
+          aria-label={desktopMode ? '当前为桌面版网页，点击切换移动版' : '当前为移动版网页，点击切换桌面版'}
+          aria-pressed={desktopMode}
+          title={desktopMode ? '当前：桌面版网页（点击切回移动版）' : '当前：移动版网页（点击切换为桌面版）'}
+          disabled={!state?.selected}
+          onClick={() => action('toggleViewMode')}
+        >
+          {desktopMode ? <Monitor size={14} /> : <Smartphone size={14} />}
+        </button>
         <div className={'companion-zoom-control' + (isCustomZoom ? ' is-custom' : '')} role="group" aria-label="网页缩放">
           <button type="button" className="icon-button companion-zoom-step" aria-label="缩小网页" title="缩小网页（Ctrl+-）" disabled={zoomPercent <= 60} onClick={() => action('zoomOut')}><Minus size={12} /></button>
           <button type="button" className="companion-zoom-value" aria-label={`网页缩放 ${zoomPercent}%，点击还原默认 ${defaultZoomPercent}%`} title={isCustomZoom ? `点击还原默认缩放 ${defaultZoomPercent}%（Ctrl+0）` : `当前默认缩放 ${defaultZoomPercent}%（支持 Ctrl+滚轮调整）`} onClick={() => action('zoomReset')}>{zoomPercent}%</button>

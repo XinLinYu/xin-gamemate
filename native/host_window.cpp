@@ -58,7 +58,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   small_icon_ = LoadAppIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi));
   if (!icon_ || !small_icon_) return false;
   WNDCLASSEXW window_class{sizeof(window_class)};
-  if (!companion_) window_class.style = CS_DBLCLKS;
+  window_class.style = CS_DBLCLKS;
   window_class.lpfnWndProc = WindowProc;
   window_class.hInstance = instance;
   window_class.hIcon = icon_;
@@ -75,12 +75,19 @@ bool HostWindow::Create(HINSTANCE instance) {
   GetCursorPos(&cursor);
   MONITORINFO monitor{sizeof(monitor)};
   GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
-  const int width = std::min(MulDiv(companion_ ? kDefaultCompanionWidthDip : 1280, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
-  const int height = std::min(MulDiv(companion_ ? kDefaultCompanionHeightDip : 1000, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
+  RECT initial{};
+  if (companion_) {
+    initial = DefaultCompanionBounds(monitor.rcWork, static_cast<int>(dpi), false);
+  } else {
+    const int width = std::min(MulDiv(1280, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
+    const int height = std::min(MulDiv(1000, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
+    const int left = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2;
+    const int top = monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2;
+    initial = {left, top, left + width, top + height};
+  }
   hwnd_ = CreateWindowExW(companion_ ? WS_EX_TOPMOST | WS_EX_LAYERED : 0, window_class.lpszClassName, L"Xin GameMate", (WS_OVERLAPPEDWINDOW & ~WS_CAPTION) | WS_POPUP | WS_CLIPCHILDREN,
-                         monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2,
-                         monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
-                         width, height, nullptr, nullptr, instance, this);
+                         initial.left, initial.top, initial.right - initial.left, initial.bottom - initial.top,
+                         nullptr, nullptr, instance, this);
   if (!hwnd_) { Log("window.create_failed", static_cast<int>(GetLastError())); return false; }
   placement_dpi_ = GetDpiForWindow(hwnd_);
   if (companion_) { surface_ = new OffscreenView(hwnd_); ApplyOpacity(); }
@@ -200,8 +207,9 @@ void HostWindow::SetCollapsed(bool collapsed) {
   };
   collapsed_ = collapsed;
   if (surface_) surface_->SetCollapsed(collapsed);
-  const int size = MulDiv(44, GetDpiForWindow(hwnd_), 96);
-  const RECT bounds = collapsed ? RECT{previous.left + entry_offset_.x, previous.top + entry_offset_.y, previous.left + entry_offset_.x + size, previous.top + entry_offset_.y + size} : expanded_bounds_;
+  const int size = MulDiv(44, static_cast<int>(CompanionDpi()), 96);
+  const POINT offset = EffectiveEntryOffset();
+  const RECT bounds = collapsed ? RECT{previous.left + offset.x, previous.top + offset.y, previous.left + offset.x + size, previous.top + offset.y + size} : expanded_bounds_;
   const auto next_ex_style = collapsed ? (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW : expanded_ex_style_;
   if (!set_style(GWL_STYLE, collapsed ? (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP : expanded_style_) ||
       !set_style(GWL_EXSTYLE, next_ex_style) ||
@@ -291,11 +299,34 @@ void HostWindow::SelectEntry(const std::string& id) {
   RestorePlacement(); ApplyOpacity();
 }
 void HostWindow::ForgetEntry(const std::string& id) { if (entry_id_ == id) { entry_id_.clear(); settings_ = {}; settings_error_.clear(); } }
+UINT HostWindow::CompanionDpi() const {
+  if (companion_ && game_target_ && IsWindow(game_target_)) {
+    const UINT target_dpi = GetDpiForWindow(game_target_);
+    if (target_dpi >= 48) return target_dpi;
+  }
+  const UINT self_dpi = hwnd_ ? GetDpiForWindow(hwnd_) : GetDpiForSystem();
+  return self_dpi >= 48 ? self_dpi : 96;
+}
+POINT HostWindow::EffectiveEntryOffset() const {
+  if (minimize_bounds_known_) return entry_offset_;
+  const int dpi = static_cast<int>(CompanionDpi());
+  const LONG width = game_target_
+      ? (game_bounds_.right - game_bounds_.left)
+      : (expanded_bounds_.right - expanded_bounds_.left);
+  if (width <= 0) return {0, 0};
+  const LONG x = std::max(0L, width - MulDiv(54, dpi, 96));
+  const LONG y = MulDiv(10, dpi, 96);
+  return {x, y};
+}
 void HostWindow::SavePlacement() {
   if (!companion_ || entry_id_.empty()) return;
-  const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
-  if (game_target_) settings_.game = {game_bounds_.left, game_bounds_.top, game_bounds_.right - game_bounds_.left, game_bounds_.bottom - game_bounds_.top, dpi, true};
-  else {
+  const int dpi = static_cast<int>(CompanionDpi());
+  if (game_target_) {
+    RECT area{};
+    if (GetClientRect(game_target_, &area) && area.right > 0 && area.bottom > 0) {
+      settings_.game = CaptureGamePlacement(game_bounds_, area);
+    }
+  } else {
     RECT bounds = expanded_bounds_;
     if (!collapsed_) GetWindowRect(hwnd_, &bounds);
     settings_.desktop = {bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, dpi, true};
@@ -342,69 +373,127 @@ void HostWindow::SetInteractive(bool interactive, bool activate) {
 void HostWindow::RestorePlacement() {
   if (!companion_ || !hwnd_) return;
   if (game_target_) {
-    const auto& p = settings_.game;
-    const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
-    if (p.saved) {
-      SetGameBounds({p.left, p.top, p.left + MulDiv(p.width, dpi, p.dpi), p.top + MulDiv(p.height, dpi, p.dpi)}, false);
+    const int dpi = static_cast<int>(CompanionDpi());
+    last_game_dpi_ = static_cast<UINT>(dpi);
+    if (surface_) surface_->SetTargetWindow(game_target_);
+    RECT area{};
+    if (GetClientRect(game_target_, &area) && area.right > 0 && area.bottom > 0) {
+      last_game_area_ = area;
+      SetGameBounds(RestoreGameBounds(settings_.game, area, dpi), settings_.migrated_legacy_default);
     } else {
-      RECT area{};
-      if (GetClientRect(game_target_, &area) && area.right > 0 && area.bottom > 0) {
-        SetGameBounds(DefaultCompanionBounds(area, dpi, true), settings_.migrated_legacy_default);
-      } else {
-        SetGameBounds({p.left, p.top, p.left + MulDiv(kDefaultCompanionWidthDip, dpi, 96), p.top + MulDiv(kDefaultCompanionHeightDip, dpi, 96)}, false);
-      }
+      SetGameBounds({24, 24, 24 + MulDiv(kDefaultCompanionWidthDip, dpi, 96), 24 + MulDiv(kDefaultCompanionHeightDip, dpi, 96)}, false);
     }
     return;
   }
+  if (surface_) surface_->SetTargetWindow(nullptr);
   RECT current{}; GetWindowRect(hwnd_, &current);
   const auto& p = settings_.desktop;
   RECT bounds = p.saved ? RECT{p.left, p.top, p.left + p.width, p.top + p.height} : current;
   MONITORINFO monitor{sizeof(monitor)};
   if (!GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor)) throw std::runtime_error("无法读取显示区域，请重试。");
-  const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+  const int dpi = static_cast<int>(CompanionDpi());
   if (p.saved) {
     bounds.right = bounds.left + MulDiv(p.width, dpi, p.dpi);
     bounds.bottom = bounds.top + MulDiv(p.height, dpi, p.dpi);
-    bounds = FitCompanionBounds(bounds, monitor.rcWork, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
+    bounds = FitCompanionBounds(bounds, monitor.rcWork, MulDiv(kMinCompanionWidthDip, dpi, 96), MulDiv(kMinCompanionHeightDip, dpi, 96));
   } else {
     bounds = DefaultCompanionBounds(monitor.rcWork, dpi, false);
   }
   expanded_bounds_ = bounds;
-  if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); bounds.left += entry_offset_.x; bounds.top += entry_offset_.y; bounds.right = bounds.left + size; bounds.bottom = bounds.top + size; }
+  if (collapsed_) {
+    const LONG size = MulDiv(44, dpi, 96);
+    const POINT offset = EffectiveEntryOffset();
+    bounds.left += offset.x; bounds.top += offset.y; bounds.right = bounds.left + size; bounds.bottom = bounds.top + size;
+  }
   if (!SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE))
     throw std::runtime_error("无法恢复伴侣窗口位置，请重试。");
+  if (settings_.migrated_legacy_default) SavePlacementSafely();
+}
+void HostWindow::ResetDefaultPlacement() {
+  if (!companion_ || !hwnd_ || collapsed_) return;
+  if (game_target_) {
+    RECT area{};
+    if (!GetClientRect(game_target_, &area) || area.right <= 0 || area.bottom <= 0) return;
+    last_game_area_ = area;
+    const int dpi = static_cast<int>(CompanionDpi());
+    last_game_dpi_ = static_cast<UINT>(dpi);
+    SetGameBounds(DefaultCompanionBounds(area, dpi, true), true);
+    ResizeBrowser();
+    return;
+  }
+  RECT current{}; GetWindowRect(hwnd_, &current);
+  MONITORINFO monitor{sizeof(monitor)};
+  if (!GetMonitorInfoW(MonitorFromRect(&current, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+  const int dpi = static_cast<int>(CompanionDpi());
+  const RECT bounds = DefaultCompanionBounds(monitor.rcWork, dpi, false);
+  expanded_bounds_ = bounds;
+  SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE);
+  ResizeBrowser();
+  SavePlacementSafely();
 }
 void HostWindow::RepairBounds() {
   if (!companion_ || !hwnd_) return;
-  if (game_target_) { SetGameBounds(game_bounds_, false); return; }
+  if (game_target_) {
+    RECT area{};
+    if (GetClientRect(game_target_, &area) && area.right > 0 && area.bottom > 0) {
+      const UINT dpi = CompanionDpi();
+      const bool area_changed = area.right != last_game_area_.right || area.bottom != last_game_area_.bottom;
+      const bool dpi_changed = dpi != last_game_dpi_;
+      if (area_changed && !drag_hit_) {
+        last_game_area_ = area;
+        last_game_dpi_ = dpi;
+        if (surface_) surface_->SetTargetWindow(game_target_);
+        SetGameBounds(RestoreGameBounds(settings_.game, area, static_cast<int>(dpi)), false);
+        ResizeBrowser();
+        return;
+      }
+      if (dpi_changed) {
+        last_game_dpi_ = dpi;
+        if (surface_) surface_->SetTargetWindow(game_target_);
+        SetGameBounds(game_bounds_, false);
+        ResizeBrowser();
+        return;
+      }
+    }
+    SetGameBounds(game_bounds_, false);
+    return;
+  }
   RECT bounds{}; GetWindowRect(hwnd_, &bounds);
   MONITORINFO monitor{sizeof(monitor)};
   if (!GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-  const UINT dpi = GetDpiForWindow(hwnd_);
+  const UINT dpi = CompanionDpi();
   const int size = MulDiv(44, dpi, 96);
-  bounds = FitCompanionBounds(bounds, monitor.rcWork, collapsed_ ? size : MulDiv(400, dpi, 96), collapsed_ ? size : MulDiv(300, dpi, 96));
+  bounds = FitCompanionBounds(bounds, monitor.rcWork,
+                              collapsed_ ? size : MulDiv(kMinCompanionWidthDip, dpi, 96),
+                              collapsed_ ? size : MulDiv(kMinCompanionHeightDip, dpi, 96));
   SetWindowPos(hwnd_, HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE);
   if (collapsed_) {
     const LONG width = expanded_bounds_.right - expanded_bounds_.left, height = expanded_bounds_.bottom - expanded_bounds_.top;
-    expanded_bounds_ = {bounds.left - entry_offset_.x, bounds.top - entry_offset_.y, bounds.left - entry_offset_.x + width, bounds.top - entry_offset_.y + height};
+    const POINT offset = EffectiveEntryOffset();
+    expanded_bounds_ = {bounds.left - offset.x, bounds.top - offset.y, bounds.left - offset.x + width, bounds.top - offset.y + height};
   }
 }
 void HostWindow::SetGameTarget(HWND target) {
   if (game_target_ == target) return;
   SavePlacementSafely();
   game_target_ = target; drag_hit_ = 0;
+  last_game_area_ = {}; last_game_dpi_ = 0;
+  last_caption_click_tick_ = 0; caption_drag_moved_ = false;
+  if (surface_) surface_->SetTargetWindow(target);
   RestorePlacement();
 }
 void HostWindow::SetGameBounds(RECT bounds, bool save) {
   if (!game_target_) return;
   RECT area{};
   if (!GetClientRect(game_target_, &area) || area.right <= 0 || area.bottom <= 0) return;
-  const UINT dpi = GetDpiForWindow(hwnd_);
-  game_bounds_ = FitCompanionBounds(bounds, area, MulDiv(400, dpi, 96), MulDiv(300, dpi, 96));
+  const UINT dpi = CompanionDpi();
+  if (surface_) surface_->SetTargetWindow(game_target_);
+  game_bounds_ = FitCompanionBounds(bounds, area, MulDiv(kMinCompanionWidthDip, dpi, 96), MulDiv(kMinCompanionHeightDip, dpi, 96));
   if (collapsed_) {
     const LONG width = game_bounds_.right - game_bounds_.left, height = game_bounds_.bottom - game_bounds_.top, size = MulDiv(44, dpi, 96);
-    game_bounds_.left = std::clamp(bounds.left + entry_offset_.x, 0L, std::max(0L, area.right - size)) - entry_offset_.x;
-    game_bounds_.top = std::clamp(bounds.top + entry_offset_.y, 0L, std::max(0L, area.bottom - size)) - entry_offset_.y;
+    const POINT offset = EffectiveEntryOffset();
+    game_bounds_.left = std::clamp(bounds.left + offset.x, 0L, std::max(0L, area.right - size)) - offset.x;
+    game_bounds_.top = std::clamp(bounds.top + offset.y, 0L, std::max(0L, area.bottom - size)) - offset.y;
     game_bounds_.right = game_bounds_.left + width; game_bounds_.bottom = game_bounds_.top + height;
   }
   RECT outer{0, 0, game_bounds_.right - game_bounds_.left, game_bounds_.bottom - game_bounds_.top};
@@ -417,52 +506,91 @@ void HostWindow::SetGameBounds(RECT bounds, bool save) {
 RECT HostWindow::PresentationBounds() const {
   RECT bounds = game_bounds_;
   if (collapsed_) {
-    OffsetRect(&bounds, entry_offset_.x, entry_offset_.y);
-    const LONG size = MulDiv(44, GetDpiForWindow(hwnd_), 96);
+    const POINT offset = EffectiveEntryOffset();
+    OffsetRect(&bounds, offset.x, offset.y);
+    const LONG size = MulDiv(44, static_cast<int>(CompanionDpi()), 96);
     bounds.right = bounds.left + size; bounds.bottom = bounds.top + size;
   }
   return bounds;
 }
 void HostWindow::SetMinimizeBounds(CefRect bounds) {
   if (collapsed_) return;
-  const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+  const int dpi = static_cast<int>(CompanionDpi());
   entry_offset_ = {MulDiv(bounds.x * 2 + bounds.width - 44, dpi, 192), MulDiv(bounds.y * 2 + bounds.height - 44, dpi, 192)};
+  minimize_bounds_known_ = true;
 }
 int HostWindow::CompanionHitTest(POINT point) const {
-  const int scale = static_cast<int>(GetDpiForWindow(hwnd_)), edge = MulDiv(7, scale, 96);
+  const UINT dpi = CompanionDpi();
   const int width = game_bounds_.right - game_bounds_.left, height = game_bounds_.bottom - game_bounds_.top;
-  const bool left = point.x >= 0 && point.x < edge, right = point.x >= width - edge && point.x < width;
-  const bool top = point.y >= 0 && point.y < edge, bottom = point.y >= height - edge && point.y < height;
-  if (left && top) return HTTOPLEFT;
-  if (right && top) return HTTOPRIGHT;
-  if (left && bottom) return HTBOTTOMLEFT;
-  if (right && bottom) return HTBOTTOMRIGHT;
-  if (left) return HTLEFT;
-  if (right) return HTRIGHT;
-  if (top) return HTTOP;
-  if (bottom) return HTBOTTOM;
+  if (const int edge_hit = overlay::EdgeHitTest(point.x, point.y, width, height, dpi)) return edge_hit;
   if (surface_ && surface_->web_fullscreen()) return 0;
-  return draggable_region_ && PtInRegion(draggable_region_, MulDiv(point.x, 96, scale), MulDiv(point.y, 96, scale)) ? HTCAPTION : 0;
+  return draggable_region_ && PtInRegion(draggable_region_, MulDiv(point.x, 96, static_cast<int>(dpi)), MulDiv(point.y, 96, static_cast<int>(dpi))) ? HTCAPTION : 0;
 }
 bool HostWindow::HandleOverlayInput(const overlay::Input& input) {
   if (input.message == overlay::kMoveEntry) {
     RECT bounds = game_bounds_; const auto shown = PresentationBounds(); OffsetRect(&bounds, input.x - shown.left, input.y - shown.top); SetGameBounds(bounds, input.wparam != 0); return true;
   }
   if (input.message == overlay::kCaptureLost) { if (drag_hit_) { drag_hit_ = 0; ResizeBrowser(); SavePlacementSafely(); } return false; }
-  if (input.message == WM_LBUTTONDOWN && interactive_ && !collapsed_) {
-    drag_hit_ = CompanionHitTest({input.x, input.y});
+  if ((input.message == WM_LBUTTONDOWN || input.message == WM_LBUTTONDBLCLK) && interactive_ && !collapsed_) {
+    const int hit = CompanionHitTest({input.x, input.y});
+    if (hit == HTCAPTION) {
+      const ULONGLONG now = GetTickCount64();
+      const POINT client_pt{GET_X_LPARAM(input.lparam), GET_Y_LPARAM(input.lparam)};
+      const bool within_time = last_caption_click_tick_ != 0 && (now - last_caption_click_tick_) <= GetDoubleClickTime();
+      const bool within_dist = std::abs(client_pt.x - last_caption_click_pos_.x) <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+                               std::abs(client_pt.y - last_caption_click_pos_.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+      if (input.message == WM_LBUTTONDBLCLK || (within_time && within_dist)) {
+        drag_hit_ = 0;
+        last_caption_click_tick_ = 0;
+        caption_drag_moved_ = false;
+        ResetDefaultPlacement();
+        return true;
+      }
+      last_caption_click_tick_ = now;
+      last_caption_click_pos_ = client_pt;
+      caption_drag_moved_ = false;
+    } else if (hit != 0) {
+      last_caption_click_tick_ = 0;
+    }
+    drag_hit_ = hit;
     if (drag_hit_) { drag_start_ = {GET_X_LPARAM(input.lparam), GET_Y_LPARAM(input.lparam)}; drag_bounds_ = game_bounds_; return true; }
   }
   if (!drag_hit_) return false;
   if (input.message == WM_MOUSEMOVE || input.message == WM_LBUTTONUP) {
     const LONG dx = GET_X_LPARAM(input.lparam) - drag_start_.x, dy = GET_Y_LPARAM(input.lparam) - drag_start_.y;
+    if (drag_hit_ == HTCAPTION && (std::abs(dx) > 3 || std::abs(dy) > 3)) {
+      caption_drag_moved_ = true;
+      last_caption_click_tick_ = 0;
+    }
     RECT bounds = drag_bounds_;
-    if (drag_hit_ == HTCAPTION) OffsetRect(&bounds, dx, dy);
-    else {
-      if (drag_hit_ == HTLEFT || drag_hit_ == HTTOPLEFT || drag_hit_ == HTBOTTOMLEFT) bounds.left += dx;
-      if (drag_hit_ == HTRIGHT || drag_hit_ == HTTOPRIGHT || drag_hit_ == HTBOTTOMRIGHT) bounds.right += dx;
-      if (drag_hit_ == HTTOP || drag_hit_ == HTTOPLEFT || drag_hit_ == HTTOPRIGHT) bounds.top += dy;
-      if (drag_hit_ == HTBOTTOM || drag_hit_ == HTBOTTOMLEFT || drag_hit_ == HTBOTTOMRIGHT) bounds.bottom += dy;
+    if (drag_hit_ == HTCAPTION) {
+      OffsetRect(&bounds, dx, dy);
+    } else {
+      RECT area{};
+      if (game_target_ && GetClientRect(game_target_, &area) && area.right > 0 && area.bottom > 0) {
+        const UINT dpi = CompanionDpi();
+        const LONG max_w = std::min<LONG>(overlay::kMaxWidth, std::max(1L, area.right - area.left));
+        const LONG max_h = std::min<LONG>(overlay::kMaxHeight, std::max(1L, area.bottom - area.top));
+        const LONG min_w = std::min<LONG>(MulDiv(kMinCompanionWidthDip, dpi, 96), max_w);
+        const LONG min_h = std::min<LONG>(MulDiv(kMinCompanionHeightDip, dpi, 96), max_h);
+        if (drag_hit_ == HTLEFT || drag_hit_ == HTTOPLEFT || drag_hit_ == HTBOTTOMLEFT) {
+          bounds.left = std::clamp(drag_bounds_.left + dx, std::max(area.left, drag_bounds_.right - max_w), drag_bounds_.right - min_w);
+        }
+        if (drag_hit_ == HTRIGHT || drag_hit_ == HTTOPRIGHT || drag_hit_ == HTBOTTOMRIGHT) {
+          bounds.right = std::clamp(drag_bounds_.right + dx, drag_bounds_.left + min_w, std::min(area.right, drag_bounds_.left + max_w));
+        }
+        if (drag_hit_ == HTTOP || drag_hit_ == HTTOPLEFT || drag_hit_ == HTTOPRIGHT) {
+          bounds.top = std::clamp(drag_bounds_.top + dy, std::max(area.top, drag_bounds_.bottom - max_h), drag_bounds_.bottom - min_h);
+        }
+        if (drag_hit_ == HTBOTTOM || drag_hit_ == HTBOTTOMLEFT || drag_hit_ == HTBOTTOMRIGHT) {
+          bounds.bottom = std::clamp(drag_bounds_.bottom + dy, drag_bounds_.top + min_h, std::min(area.bottom, drag_bounds_.top + max_h));
+        }
+      } else {
+        if (drag_hit_ == HTLEFT || drag_hit_ == HTTOPLEFT || drag_hit_ == HTBOTTOMLEFT) bounds.left += dx;
+        if (drag_hit_ == HTRIGHT || drag_hit_ == HTTOPRIGHT || drag_hit_ == HTBOTTOMRIGHT) bounds.right += dx;
+        if (drag_hit_ == HTTOP || drag_hit_ == HTTOPLEFT || drag_hit_ == HTTOPRIGHT) bounds.top += dy;
+        if (drag_hit_ == HTBOTTOM || drag_hit_ == HTBOTTOMLEFT || drag_hit_ == HTBOTTOMRIGHT) bounds.bottom += dy;
+      }
     }
     SetGameBounds(bounds, false);
   }
@@ -649,21 +777,29 @@ LRESULT HostWindow::HitTest(POINT screen_point) const {
   GetWindowRect(hwnd_, &bounds);
   if (!PtInRect(&bounds, screen_point)) return HTNOWHERE;
   if (!maximized()) {
-    const UINT dpi = GetDpiForWindow(hwnd_);
-    const int border_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-    const int border_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-    const bool left = screen_point.x < bounds.left + border_x;
-    const bool right = screen_point.x >= bounds.right - border_x;
-    const bool top = screen_point.y < bounds.top + border_y;
-    const bool bottom = screen_point.y >= bounds.bottom - border_y;
-    if (top) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
-    if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
-    if (left) return HTLEFT;
-    if (right) return HTRIGHT;
+    const UINT dpi = CompanionDpi();
+    if (companion_) {
+      if (const int edge_hit = overlay::EdgeHitTest(
+              screen_point.x - bounds.left, screen_point.y - bounds.top,
+              bounds.right - bounds.left, bounds.bottom - bounds.top, dpi)) {
+        return edge_hit;
+      }
+    } else {
+      const int border_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+      const int border_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+      const bool left = screen_point.x < bounds.left + border_x;
+      const bool right = screen_point.x >= bounds.right - border_x;
+      const bool top = screen_point.y < bounds.top + border_y;
+      const bool bottom = screen_point.y >= bounds.bottom - border_y;
+      if (top) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+      if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+      if (left) return HTLEFT;
+      if (right) return HTRIGHT;
+    }
   }
   if (surface_ && surface_->web_fullscreen()) return HTCLIENT;
   ScreenToClient(hwnd_, &screen_point);
-  if (companion_) { const int dpi = static_cast<int>(GetDpiForWindow(hwnd_)); screen_point.x = MulDiv(screen_point.x, 96, dpi); screen_point.y = MulDiv(screen_point.y, 96, dpi); }
+  if (companion_) { const int dpi = static_cast<int>(CompanionDpi()); screen_point.x = MulDiv(screen_point.x, 96, dpi); screen_point.y = MulDiv(screen_point.y, 96, dpi); }
   return draggable_region_ && PtInRegion(draggable_region_, screen_point.x, screen_point.y) ? HTCAPTION : HTCLIENT;
 }
 
@@ -781,6 +917,12 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_NCHITTEST:
       if (collapsed_) return HTCLIENT;
       return HitTest({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+    case WM_NCLBUTTONDBLCLK:
+      if (companion_ && wparam == HTCAPTION) {
+        ResetDefaultPlacement();
+        return 0;
+      }
+      return DefWindowProcW(hwnd_, message, wparam, lparam);
     case WM_SYSCOMMAND:
       if ((wparam & 0xfff0) == SC_MOVE || (wparam & 0xfff0) == SC_SIZE) {
         CefScopedSetNestableTasksAllowed allowed;
@@ -794,9 +936,9 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_SETFOCUS: if (browser_) browser_->GetHost()->SetFocus(true); return 0;
     case WM_GETMINMAXINFO: {
       auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
-      const UINT dpi = GetDpiForWindow(hwnd_);
+      const UINT dpi = CompanionDpi();
       if (collapsed_) { const LONG size = MulDiv(44, dpi, 96); limits->ptMinTrackSize = limits->ptMaxTrackSize = {size, size}; return 0; }
-      limits->ptMinTrackSize = {MulDiv(companion_ ? 400 : 640, dpi, 96), MulDiv(companion_ ? 300 : 460, dpi, 96)};
+      limits->ptMinTrackSize = {MulDiv(companion_ ? kMinCompanionWidthDip : 640, dpi, 96), MulDiv(companion_ ? kMinCompanionHeightDip : 460, dpi, 96)};
       if (companion_) limits->ptMaxTrackSize = {overlay::kMaxWidth, overlay::kMaxHeight};
       if (companion_ && !game_target_) {
         MONITORINFO monitor{sizeof(monitor)};
@@ -824,13 +966,11 @@ LRESULT HostWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         const LONG height = MulDiv(expanded_bounds_.bottom - expanded_bounds_.top, placement_dpi_, previous_dpi);
         expanded_bounds_ = {suggested->left, suggested->top, suggested->left + width, suggested->top + height};
       }
-      SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
-                   suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
-      if (companion_ && game_target_) {
-        RECT bounds = game_bounds_;
-        bounds.right = bounds.left + MulDiv(bounds.right - bounds.left, placement_dpi_, previous_dpi);
-        bounds.bottom = bounds.top + MulDiv(bounds.bottom - bounds.top, placement_dpi_, previous_dpi);
-        SetGameBounds(bounds, false);
+      if (!(companion_ && game_target_)) {
+        SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      } else if (surface_) {
+        surface_->SetTargetWindow(game_target_);
       }
       if (companion_) { RepairBounds(); ResizeBrowser(); }
       return 0;

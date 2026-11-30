@@ -26,7 +26,22 @@ uint32_t Modifiers() {
 }
 }
 OffscreenView::OffscreenView(HWND window) : window_(window) {}
-float OffscreenView::Scale() const { return collapsed_ ? expanded_scale_ : static_cast<float>(std::max(96u, GetDpiForWindow(window_))) / 96.0f; }
+UINT OffscreenView::ActiveDpi() const {
+  if (target_window_ && IsWindow(target_window_)) {
+    const UINT target_dpi = GetDpiForWindow(target_window_);
+    if (target_dpi >= 48) return target_dpi;
+  }
+  const UINT self_dpi = window_ ? GetDpiForWindow(window_) : 96u;
+  return self_dpi >= 48 ? self_dpi : 96u;
+}
+void OffscreenView::SetTargetWindow(HWND target) {
+  const UINT next_dpi = target && IsWindow(target) ? GetDpiForWindow(target) : (window_ ? GetDpiForWindow(window_) : 96u);
+  const bool changed = target_window_ != target || last_target_dpi_ != next_dpi;
+  target_window_ = target;
+  last_target_dpi_ = next_dpi;
+  if (changed && !collapsed_) Resize();
+}
+float OffscreenView::Scale() const { return collapsed_ ? expanded_scale_ : static_cast<float>(std::max(96u, ActiveDpi())) / 96.0f; }
 void OffscreenView::Image::Set(const void* data, int w, int h) {
   if (!data || !overlay::ValidSize(w, h)) return;
   width = w; height = h; pixels.resize(static_cast<size_t>(w) * h * 4);
@@ -87,7 +102,8 @@ void OffscreenView::GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) { rect = V
 bool OffscreenView::GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) {
   info.device_scale_factor = Scale(); info.depth = 32; info.depth_per_component = 8;
   MONITORINFO monitor{sizeof(monitor)};
-  if (!GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+  HWND monitor_window = (target_window_ && IsWindow(target_window_)) ? target_window_ : window_;
+  if (!GetMonitorInfoW(MonitorFromWindow(monitor_window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
   info.rect = {monitor.rcMonitor.left, monitor.rcMonitor.top, monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top};
   info.available_rect = {monitor.rcWork.left, monitor.rcWork.top, monitor.rcWork.right - monitor.rcWork.left, monitor.rcWork.bottom - monitor.rcWork.top};
   return true;

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 1.1.0 LANGUAGES C CXX)
+project(XinGameMate VERSION 1.2.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
 endif()
@@ -104,7 +104,7 @@ add_custom_target(gamemate_runtime ALL
   COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -NonInteractive -File "${CMAKE_SOURCE_DIR}/scripts/set-app-icon.ps1"
           -ExecutablePath "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.exe" -IconPath "${CMAKE_SOURCE_DIR}/native/resources/xingamemate.ico"
           -ProductName "Xin GameMate" -CompanyName "Xinlindeyu" -FileDescription "Xin GameMate"
-          -FileVersion "1.1.0.0" -ProductVersion "1.1.0" -OriginalFilename "XinGameMate.exe"
+          -FileVersion "1.2.0.0" -ProductVersion "1.2.0" -OriginalFilename "XinGameMate.exe"
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/ui/dist" "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CEF_RESOURCE_DIR}" "$<TARGET_FILE_DIR:XinGameMate>"

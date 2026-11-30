@@ -155,26 +155,83 @@ int main(int argc, char** argv) {
   check(bounds.left == 0 && bounds.top == 0 && bounds.right == 320 && bounds.bottom == 200, "small work area overrides minimum size");
   bounds = FitCompanionBounds({0, 0, 9000, 9000}, {0, 0, 12000, 12000}, 3200, 2400);
   check(bounds.right == overlay::kMaxWidth && bounds.bottom == overlay::kMaxHeight, "high DPI cannot exceed frame channel capacity");
-  bounds = DefaultCompanionBounds({0, 0, 1920, 1080}, 96, true);
-  check(bounds.right - bounds.left == 960 && bounds.bottom - bounds.top == 640 && bounds.left == 480 && bounds.top == 220, "1080p game default centers 960x640");
-  bounds = DefaultCompanionBounds({0, 0, 2560, 1440}, 120, true);
-  check(bounds.right - bounds.left == 1200 && bounds.bottom - bounds.top == 800, "1440p 125% DPI game default scales 960x640 DIP");
-  bounds = DefaultCompanionBounds({0, 0, 1280, 720}, 96, true);
-  check(bounds.right - bounds.left == 921 && bounds.bottom - bounds.top == 561, "720p game default caps proportionally to game area");
-  CompanionSettings settings; settings.desktop = {-800, 50, 700, 500, 144, true}; settings.game = {120, 90, 600, 400, 96, true}; settings.opacity = 35;
+
+  // Portrait proportional default sizing across 4K, 2K, 1080p, 720p, and 21:9 ultrawide.
+  const auto b4k = DefaultCompanionBounds({0, 0, 3840, 2160}, 144, true);
+  const auto b2k = DefaultCompanionBounds({0, 0, 2560, 1440}, 120, true);
+  const auto b1080 = DefaultCompanionBounds({0, 0, 1920, 1080}, 96, true);
+  const auto b219 = DefaultCompanionBounds({0, 0, 3440, 1440}, 96, true);
+  const auto b720 = DefaultCompanionBounds({0, 0, 1280, 720}, 96, true);
+  check((b4k.right - b4k.left) < (b4k.bottom - b4k.top) && (b4k.bottom - b4k.top) == 1577 && (b4k.right - b4k.left) == 887 &&
+        b4k.right == 3840 - MulDiv(kDefaultCompanionRightMarginDip, 144, 96), "4K game default is portrait and right-docked");
+  check((b2k.bottom - b2k.top) == 1051 && (b2k.right - b2k.left) == 591 &&
+        b2k.right == 2560 - MulDiv(kDefaultCompanionRightMarginDip, 120, 96), "2K 125% DPI game default matches 4K screen proportion");
+  check((b1080.bottom - b1080.top) == 788 && (b1080.right - b1080.left) == 443 &&
+        b1080.right == 1920 - kDefaultCompanionRightMarginDip, "1080p game default matches 4K/2K screen proportion");
+  check((b219.right - b219.left) == 591 && (b219.bottom - b219.top) == 1051 &&
+        b219.right == 3440 - kDefaultCompanionRightMarginDip, "21:9 ultrawide keeps portrait aspect without stretching");
+  check((b720.right - b720.left) == kDefaultPortraitMinWidthDip && (b720.bottom - b720.top) == 526, "720p game default enforces minimum portrait width");
+
+  // Proportional game placement capture and cross-resolution restore.
+  const RECT area_4k{0, 0, 3840, 2160}, area_2k{0, 0, 2560, 1440}, area_uw{0, 0, 3440, 1440};
+  const RECT custom_4k{2860, 220, 2860 + 920, 220 + 1620};
+  const auto captured_4k = CaptureGamePlacement(custom_4k, area_4k);
+  const auto restored_4k = RestoreGameBounds(captured_4k, area_4k, 144);
+  check(std::abs((restored_4k.right - restored_4k.left) - 920) <= 1 && std::abs((restored_4k.bottom - restored_4k.top) - 1620) <= 1 &&
+        std::abs(restored_4k.left - 2860) <= 1 && std::abs(restored_4k.top - 220) <= 1, "proportional placement round-trips accurately at same resolution");
+  const auto restored_2k = RestoreGameBounds(captured_4k, area_2k, 120);
+  check(std::abs((restored_2k.bottom - restored_2k.top) - 1080) <= 1 && std::abs((restored_2k.right - restored_2k.left) - 613) <= 2 &&
+        restored_2k.right >= 2560 - 60 && restored_2k.right <= 2560, "4K resized placement scales cleanly to 2K while staying right-aligned");
+  const auto restored_uw = RestoreGameBounds(captured_4k, area_uw, 96);
+  check(std::abs((restored_uw.right - restored_uw.left) - (restored_2k.right - restored_2k.left)) <= 2 &&
+        restored_uw.right >= 3440 - 90, "16:9 placement keeps aspect ratio and right alignment on 21:9 ultrawide");
+
+  // Edge hit-testing & 5-state cursor bitmap checks.
+  check(overlay::EdgeHitTest(2, 2, 440, 780, 96) == HTTOPLEFT &&
+        overlay::HitTestToCursorKind(HTTOPLEFT) == overlay::kCursorSizeNWSE, "top-left corner maps to NWSE resize cursor");
+  check(overlay::EdgeHitTest(438, 2, 440, 780, 96) == HTTOPRIGHT &&
+        overlay::HitTestToCursorKind(HTTOPRIGHT) == overlay::kCursorSizeNESW, "top-right corner maps to NESW resize cursor");
+  check(overlay::EdgeHitTest(2, 300, 440, 780, 96) == HTLEFT &&
+        overlay::HitTestToCursorKind(HTLEFT) == overlay::kCursorSizeWE, "left edge maps to WE resize cursor");
+  check(overlay::EdgeHitTest(200, 778, 440, 780, 96) == HTBOTTOM &&
+        overlay::HitTestToCursorKind(HTBOTTOM) == overlay::kCursorSizeNS, "bottom edge maps to NS resize cursor");
+  check(overlay::EdgeHitTest(200, 300, 440, 780, 96) == 0 &&
+        overlay::HitTestToCursorKind(0) == overlay::kCursorArrow, "interior maps to normal arrow cursor");
+  for (int kind = 0; kind < overlay::kCursorCount; ++kind) {
+    unsigned char glyph[overlay::kCursorSize * overlay::kCursorSize * 4]{};
+    overlay::PaintCursorGlyph(kind, glyph, overlay::kCursorSize * 4);
+    int opaque = 0, transparent = 0;
+    for (int i = 0; i < overlay::kCursorSize * overlay::kCursorSize; ++i) {
+      if (glyph[i * 4 + 3] > 200) ++opaque;
+      else if (glyph[i * 4 + 3] == 0) ++transparent;
+    }
+    check(opaque > 20 && transparent > 200, "software cursor glyph has both visible stroke and transparent background");
+  }
+
+  // v3 settings round-trip and one-time v1/v2 migration (resetting landscape bounds while preserving opacity).
+  CompanionSettings settings;
+  settings.desktop = {-800, 50, 700, 500, 144, true};
+  settings.game = {7500, 6250, 9500, 4800, true};
+  settings.opacity = 35;
   const auto encoded = EncodeCompanionSettings(settings);
   const auto restored = DecodeCompanionSettings(encoded);
-  check(restored && EncodeCompanionSettings(*restored) == encoded, "desktop and game settings round trip independently");
-  const auto migrated = DecodeCompanionSettings("1 85 1 24 24 640 480 96 1 24 24 800 600 120");
-  check(migrated && migrated->opacity == 85 && migrated->migrated_legacy_default && !migrated->desktop.saved && !migrated->game.saved &&
-        migrated->desktop.width == 960 && migrated->game.width == 960, "v1 legacy 640x480 defaults upgrade once to new default");
-  const auto kept_v1_custom = DecodeCompanionSettings("1 90 1 100 100 720 520 96 1 50 60 800 500 96");
-  check(kept_v1_custom && !kept_v1_custom->migrated_legacy_default && kept_v1_custom->desktop.saved && kept_v1_custom->desktop.width == 720 &&
-        kept_v1_custom->game.saved && kept_v1_custom->game.width == 800, "v1 custom resized placements remain untouched");
-  CompanionSettings v2_small; v2_small.game = {40, 40, 640, 480, 96, true}; v2_small.desktop = {40, 40, 640, 480, 96, true};
-  const auto kept_v2_small = DecodeCompanionSettings(EncodeCompanionSettings(v2_small));
-  check(kept_v2_small && !kept_v2_small->migrated_legacy_default && kept_v2_small->game.saved && kept_v2_small->game.width == 640, "v2 intentional 640x480 is never re-upgraded");
-  for (const char* invalid : {"", "1 0", "1 101", "3 100 0 24 24 640 480 96 0 24 24 640 480 96", "1 100 0 0 0 640 480 0 0 0 0 640 480 96"}) check(!DecodeCompanionSettings(invalid), "malformed window settings are rejected");
+  check(restored && EncodeCompanionSettings(*restored) == encoded, "v3 desktop and proportional game settings round trip independently");
+  const auto migrated_v1 = DecodeCompanionSettings("1 85 1 24 24 640 480 96 1 24 24 800 600 120");
+  check(migrated_v1 && migrated_v1->opacity == 85 && migrated_v1->migrated_legacy_default &&
+        !migrated_v1->desktop.saved && !migrated_v1->game.saved, "v1 legacy landscape settings reset to portrait defaults while preserving opacity");
+  const auto migrated_v2 = DecodeCompanionSettings("2 70 1 100 100 960 640 96 1 50 60 1200 800 120");
+  check(migrated_v2 && migrated_v2->opacity == 70 && migrated_v2->migrated_legacy_default &&
+        !migrated_v2->desktop.saved && !migrated_v2->game.saved, "v2 legacy landscape settings reset once to portrait defaults while preserving opacity");
+  for (const char* invalid : {
+      "",
+      "1 0",
+      "1 101",
+      "4 100 0 24 24 440 780 96 0 7300 5625 10000 5000",
+      "3 100 0 24 24 440 780 96 1 0 5625 10000 5000",
+      "3 100 0 24 24 440 780 96 1 7300 5625 10001 5000",
+      "1 100 0 0 0 640 480 0 0 0 0 640 480 96"}) {
+    check(!DecodeCompanionSettings(invalid), "malformed window settings are rejected");
+  }
   check(!DecodeCompanionSettings(encoded + " trailing"), "extra fields are rejected");
   std::cout << checks << " companion checks, " << failures << " failures\n"; return failures ? 1 : 0;
 }

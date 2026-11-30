@@ -1,12 +1,15 @@
 #include "web_client.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <utility>
 
 #include "include/base/cef_callback.h"
 #include "include/cef_parser.h"
 #include "include/cef_permission_handler.h"
+#include "include/cef_version.h"
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
 #include "local_data.h"
@@ -30,6 +33,60 @@ std::string SearchUrl(const std::string& source, const std::string& query) {
   if (source == "xiaoheihe") return "https://www.xiaoheihe.cn/app/search/list?q=" + encoded;
   return {};
 }
+std::string MobileWebUserAgent() {
+  return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" +
+      std::to_string(CHROME_VERSION_MAJOR) + ".0.0.0 Mobile Safari/537.36";
+}
+std::string NormalizeUrlForDesktopMode(const std::string& url) {
+  CefURLParts parts;
+  if (!CefParseURL(url, parts)) return url;
+  std::string host = CefString(&parts.host).ToString();
+  std::string lower_host = host;
+  std::transform(lower_host.begin(), lower_host.end(), lower_host.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  std::string path = CefString(&parts.path).ToString();
+  std::string query = CefString(&parts.query).ToString();
+  bool changed = false;
+
+  if (lower_host == "m.bilibili.com") {
+    if (path == "/search" || path == "/search/") {
+      host = "search.bilibili.com";
+      path = "/all";
+    } else {
+      host = "www.bilibili.com";
+    }
+    changed = true;
+  } else if (lower_host == "m.youtube.com") {
+    host = "www.youtube.com";
+    changed = true;
+  } else if (lower_host == "m.baidu.com") {
+    host = "www.baidu.com";
+    if (path == "/s" || path.ends_with("/s")) {
+      path = "/s";
+      if (query.starts_with("word=")) query.replace(0, 5, "wd=");
+      else if (const size_t pos = query.find("&word="); pos != std::string::npos) query.replace(pos, 6, "&wd=");
+    }
+    changed = true;
+  } else if (lower_host == "m.zhihu.com") {
+    host = "www.zhihu.com";
+    changed = true;
+  } else if (lower_host == "m.gamersky.com") {
+    host = "www.gamersky.com";
+    changed = true;
+  } else if (lower_host == "m.3dmgame.com") {
+    host = "www.3dmgame.com";
+    changed = true;
+  }
+  if (!changed) return url;
+
+  CefURLParts next = parts;
+  CefString(&next.spec).clear();
+  CefString(&next.host) = host;
+  CefString(&next.path) = path;
+  CefString(&next.query) = query;
+  CefString rebuilt;
+  return CefCreateURL(next, rebuilt) ? rebuilt.ToString() : url;
+}
 int ClampGuideZoomPercent(int percent) {
   return std::clamp(percent, kMinGuideZoomPercent, kMaxGuideZoomPercent);
 }
@@ -43,6 +100,7 @@ struct WebState {
   bool presented = false;
   bool suspended = true;
   bool restoring = false;
+  std::atomic<bool> desktop_mode{false};
 };
 
 namespace {
@@ -124,7 +182,13 @@ class WebClient final : public CefClient, public CefRenderHandler, public CefLif
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>, bool, bool, const CefString&, bool&) override { return this; }
   ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request, CefRefPtr<CefCallback>) override {
     const auto url = request->GetURL().ToString();
-    return IsWebUrl(url) || url.starts_with("blob:") || url.starts_with("data:") ? RV_CONTINUE : RV_CANCEL;
+    if (!(IsWebUrl(url) || url.starts_with("blob:") || url.starts_with("data:"))) return RV_CANCEL;
+    if (!state_->desktop_mode.load() && IsWebUrl(url)) {
+      request->SetHeaderByName("User-Agent", MobileWebUserAgent(), true);
+      request->SetHeaderByName("Sec-CH-UA-Mobile", "?1", true);
+      request->SetHeaderByName("Sec-CH-UA-Platform", "\"Android\"", true);
+    }
+    return RV_CONTINUE;
   }
   void OnProtocolExecution(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>, bool& allow) override { allow = false; }
   bool CanDownload(CefRefPtr<CefBrowser>, const CefString&, const CefString&) override { state_->error = "首发暂不提供文件下载"; return false; }
@@ -210,14 +274,89 @@ GuideBrowser::GuideBrowser(LocalData& data, CefRefPtr<CefRequestContext> context
     : data_(data), context_(context), window_(window), surface_(surface),
       opened_(std::move(opened)), closed_(std::move(closed)), zoom_changed_(std::move(zoom_changed)) {
   try {
-    const auto saved = data_.ReadPreference(kGuideWebZoomKey, std::to_string(kDefaultGuideZoomPercent));
-    zoom_percent_ = ClampGuideZoomPercent(std::stoi(saved));
+    const auto version = data_.ReadPreference(kGuideWebZoomVersionKey, "1");
+    const auto saved = data_.ReadPreference(kGuideWebZoomKey, "");
+    if (saved.empty()) {
+      zoom_percent_ = kDefaultGuideZoomPercent;
+      if (version != "2") data_.WritePreference(kGuideWebZoomVersionKey, "2");
+    } else {
+      int parsed = ClampGuideZoomPercent(std::stoi(saved));
+      if (version != "2" && parsed == kLegacyDefaultGuideZoomPercent) {
+        parsed = kDefaultGuideZoomPercent;
+        data_.WritePreference(kGuideWebZoomKey, std::to_string(parsed));
+      }
+      if (version != "2") data_.WritePreference(kGuideWebZoomVersionKey, "2");
+      zoom_percent_ = parsed;
+    }
   } catch (const std::exception&) {
     zoom_percent_ = kDefaultGuideZoomPercent;
   }
   if (surface_) {
     surface_->SetWebZoomHandler([this](int delta) { AdjustZoom(delta); });
   }
+}
+
+void GuideBrowser::ApplyViewMode(CefRefPtr<CefBrowser> browser, bool desktop_mode) {
+  if (!browser) return;
+  auto host = browser->GetHost();
+  if (!host) return;
+  if (desktop_mode) {
+    auto ua = CefDictionaryValue::Create();
+    ua->SetString("userAgent", "");
+    host->ExecuteDevToolsMethod(0, "Emulation.setUserAgentOverride", ua);
+    host->ExecuteDevToolsMethod(0, "Emulation.clearDeviceMetricsOverride", nullptr);
+  } else {
+    auto ua = CefDictionaryValue::Create();
+    ua->SetString("userAgent", MobileWebUserAgent());
+    ua->SetString("platform", "Linux armv8l");
+    auto meta = CefDictionaryValue::Create();
+    meta->SetString("platform", "Android");
+    meta->SetString("platformVersion", "14.0.0");
+    meta->SetString("architecture", "");
+    meta->SetString("model", "Pixel 8");
+    meta->SetBool("mobile", true);
+    ua->SetDictionary("userAgentMetadata", meta);
+    host->ExecuteDevToolsMethod(0, "Emulation.setUserAgentOverride", ua);
+
+    auto metrics = CefDictionaryValue::Create();
+    metrics->SetInt("width", 0);
+    metrics->SetInt("height", 0);
+    metrics->SetDouble("deviceScaleFactor", 0.0);
+    metrics->SetBool("mobile", true);
+    host->ExecuteDevToolsMethod(0, "Emulation.setDeviceMetricsOverride", metrics);
+  }
+}
+
+void GuideBrowser::ToggleActiveTabViewMode() {
+  auto* session = Current();
+  auto* tab = session ? Find(session->selected) : nullptr;
+  if (!tab) throw std::runtime_error("网页尚未打开。");
+  tab->desktop_mode = !tab->desktop_mode;
+  if (tab->state) tab->state->desktop_mode.store(tab->desktop_mode);
+  session->dirty = true;
+  Save(entry_, *session);
+  if (!tab->browser) {
+    CreateTab(*tab);
+    return;
+  }
+  ApplyViewMode(tab->browser, tab->desktop_mode);
+  if (tab->desktop_mode) {
+    std::string current_url = tab->url;
+    if (const auto frame = tab->browser->GetMainFrame()) {
+      const auto live = frame->GetURL().ToString();
+      if (IsWebUrl(live)) current_url = live;
+    }
+    const std::string normalized = NormalizeUrlForDesktopMode(current_url);
+    if (normalized != current_url && IsWebUrl(normalized)) {
+      tab->url = normalized;
+      if (tab->state) tab->state->url = normalized;
+      session->dirty = true;
+      Save(entry_, *session);
+      tab->browser->GetMainFrame()->LoadURL(normalized);
+      return;
+    }
+  }
+  tab->browser->ReloadIgnoreCache();
 }
 
 void GuideBrowser::ApplyZoomToAllTabs() {
@@ -278,7 +417,8 @@ void GuideBrowser::Load(Session& session) {
         if (!tab || !IsWebUrl(tab->GetString("url").ToString())) throw std::runtime_error("攻略标签资料包含无法打开的网页。");
         const auto url = tab->GetString("url").ToString();
         const auto title = tab->GetString("title").ToString();
-        restored.push_back({++next_id_, url, title.empty() ? SiteName(url) : title, nullptr, nullptr, true});
+        const bool desktop = tab->HasKey("desktop") && tab->GetType("desktop") == VTYPE_BOOL && tab->GetBool("desktop");
+        restored.push_back({++next_id_, url, title.empty() ? SiteName(url) : title, nullptr, nullptr, true, desktop});
       }
       session.selected = selected < 0 ? 0 : restored[selected].id;
       session.tabs = std::move(restored);
@@ -299,6 +439,7 @@ void GuideBrowser::Save(const std::string& id, Session& session) {
     const auto& tab = session.tabs[i];
     auto item = CefDictionaryValue::Create();
     item->SetString("url", tab.url); item->SetString("title", tab.title);
+    item->SetBool("desktop", tab.desktop_mode);
     tabs->SetDictionary(i, item);
     if (session.selected == tab.id) selected = static_cast<int>(i);
   }
@@ -387,10 +528,10 @@ void GuideBrowser::ClosePages() {
   }
 }
 
-void GuideBrowser::OpenTab(const std::string& url) {
+void GuideBrowser::OpenTab(const std::string& url, bool desktop_mode) {
   auto* session = Current();
   if (!session || !session->loaded) throw std::runtime_error("请先恢复当前游戏的攻略标签，再打开新网页。");
-  session->tabs.push_back({++next_id_, url, SiteName(url)});
+  session->tabs.push_back({++next_id_, url, SiteName(url), nullptr, nullptr, false, desktop_mode});
   session->selected = next_id_;
   session->dirty = true;
   Present();
@@ -428,6 +569,7 @@ void GuideBrowser::CreateTab(Tab& tab) {
   const auto id = tab.id;
   const auto state = std::make_shared<WebState>();
   state->url = tab.url; state->title = tab.title; state->restoring = tab.restoring;
+  state->desktop_mode.store(tab.desktop_mode);
   const auto current = [this, id, state]() -> Tab* {
     auto* found = Find(id);
     return found && found->state == state ? found : nullptr;
@@ -438,6 +580,7 @@ void GuideBrowser::CreateTab(Tab& tab) {
         found->browser = browser;
         browser->GetHost()->SetAudioMuted(true);
         browser->GetHost()->WasHidden(true);
+        ApplyViewMode(browser, found->desktop_mode);
         browser->GetHost()->SetZoomLevel(GuideZoomLevel(zoom_percent_));
         Present();
       } else ClosePage(browser);
@@ -461,7 +604,7 @@ void GuideBrowser::CreateTab(Tab& tab) {
       }
     }, [this, current, state](const std::string& url) {
       if (!current() || quitting_) return;
-      try { OpenTab(url); }
+      try { OpenTab(url, state->desktop_mode.load()); }
       catch (const std::exception& reason) { state->error = reason.what(); }
     }, [this]() { return zoom_percent_; },
     [this](int delta) { AdjustZoom(delta); },
@@ -485,10 +628,12 @@ std::string GuideBrowser::Status() {
   if (session) for (size_t i = 0; i < session->tabs.size(); ++i) {
     auto item = CefDictionaryValue::Create();
     item->SetInt("id", session->tabs[i].id); item->SetString("title", session->tabs[i].title);
+    item->SetBool("desktop", session->tabs[i].desktop_mode);
     tabs->SetDictionary(i, item);
   }
   result->SetList("tabs", tabs);
   result->SetInt("selected", tab ? tab->id : 0);
+  result->SetBool("desktopMode", tab ? tab->desktop_mode : false);
   result->SetBool("sessionReady", session && session->loaded);
   result->SetString("storageError", session ? session->error : "");
   result->SetBool("ready", tab && tab->browser);
@@ -538,6 +683,8 @@ std::string GuideBrowser::Operation(const std::string& method, CefRefPtr<CefDict
       SetZoomPercent(kDefaultGuideZoomPercent);
     } else if (action == "zoomSet") {
       SetZoomPercent(params->GetInt("percent"));
+    } else if (action == "toggleViewMode") {
+      ToggleActiveTabViewMode();
     } else if (!tab) {
       throw std::runtime_error("网页尚未打开。");
     } else if (action == "reload") {

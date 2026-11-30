@@ -12,6 +12,7 @@ inline constexpr char kTextInputStateMessage[] = "XinGameMate.TextInput.v1";
 class OffscreenView final : public CefRenderHandler {
  public:
   explicit OffscreenView(HWND window);
+  void SetTargetWindow(HWND target);
   void SetBrowser(CefRefPtr<CefBrowser> browser);
   void SetWebBrowser(CefRefPtr<CefBrowser> browser);
   void SetWebBounds(CefRect rect);
@@ -52,8 +53,11 @@ class OffscreenView final : public CefRenderHandler {
   bool FrameMatchesView();
   void ScheduleResizeCheck();
   CefRect ViewBounds() const;
+  UINT ActiveDpi() const;
   float Scale() const;
   HWND window_;
+  HWND target_window_ = nullptr;
+  UINT last_target_dpi_ = 0;
   bool interactive_ = true;
   bool collapsed_ = false;
   CefRect expanded_view_;

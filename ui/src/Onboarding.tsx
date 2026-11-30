@@ -293,9 +293,9 @@ export function Onboarding({
           </div>
         </div>
 
-        <div className="playground-stage ob-stagger-2">
+        <div className={'playground-stage ob-stagger-2' + (sandboxOpen ? ' is-open' : '')}>
           <div className="playground-guide">
-            {!sandboxOpen ? '第 1 步：点击中央 44 DIP 悬浮入口展开伴侣' : !sandboxPassive ? '第 2 步：拖动底栏透明度，或点右上角图标切换「陪伴模式」' : '陪伴模式下鼠标点击会直接穿透到游戏，再按快捷键即可恢复操作'}
+            {!sandboxOpen ? '第 1 步：点击右侧 44 DIP 悬浮入口展开竖屏伴侣' : !sandboxPassive ? '第 2 步：拖动底栏透明度，或点右上角图标切换「陪伴模式」' : '陪伴模式下鼠标点击会直接穿透到游戏，再按快捷键即可恢复操作'}
           </div>
           {!sandboxOpen ? <button type="button" className="floating-entry playground-orb" aria-label="试着展开模拟伴侣" onClick={() => setSandboxOpen(true)}>
             <img src={appLogo} width={28} height={28} alt="" />
@@ -307,24 +307,27 @@ export function Onboarding({
                 <span>AI</span>
               </div>
               <div style={{ display: 'flex', gap: '4px' }}>
-                <button type="button" className="icon-button" style={{ width: 26, height: 26, color: '#eef3fb' }} title="切换陪伴模式" onClick={() => setSandboxPassive(true)}><MousePointer2 size={14} /></button>
-                <button type="button" className="icon-button" style={{ width: 26, height: 26, color: '#8b99b0' }} title="收起为悬浮入口" onClick={() => { setSandboxOpen(false); setSandboxPassive(false); }}><Minus size={14} /></button>
+                <button type="button" className="icon-button" style={{ width: 24, height: 24, color: '#eef3fb' }} title="切换陪伴模式" onClick={() => setSandboxPassive(true)}><MousePointer2 size={13} /></button>
+                <button type="button" className="icon-button" style={{ width: 24, height: 24, color: '#8b99b0' }} title="收起为悬浮入口" onClick={() => { setSandboxOpen(false); setSandboxPassive(false); }}><Minus size={13} /></button>
               </div>
             </div>}
             <div className="playground-hud-body">
-              {sandboxPassive ? <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
-                <span>陪伴模式已开启：攻略或视频保持可见，操作权完全交回游戏。</span>
+              {sandboxPassive ? <div className="playground-hud-passive">
+                <span>陪伴模式已开启：攻略与视频保持可见，操作权完全交回游戏。</span>
                 <button type="button" className="secondary-button" style={{ minHeight: 28, padding: '3px 12px', fontSize: 11.5, color: '#74c5ff', borderColor: 'rgba(116,197,255,0.35)' }} onClick={() => setSandboxPassive(false)}><MousePointer2Off size={13} />返回操作</button>
-              </div> : <div>待办示例：击败隐藏首领后返回营地整理装备 · 伴侣支持自由拖动与边缘缩放。</div>}
+              </div> : <div className="playground-hud-notes">
+                <p>默认靠右展开的竖屏伴侣，不遮挡游戏正中央视野。</p>
+                <p>支持四边四角自由拖拉调大小，双击顶栏可一键还原默认竖屏。</p>
+                <p>攻略网页默认移动版单栏阅读，也可按标签页一键切回桌面版。</p>
+              </div>}
             </div>
             {!sandboxPassive && <div className="playground-hud-foot">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '0 0 230px' }}>
-                <SlidersHorizontal size={13} style={{ flexShrink: 0 }} />
-                <span style={{ whiteSpace: 'nowrap' }}>透明度</span>
-                <input type="range" min={30} max={100} step={5} value={sandboxOpacity} onChange={event => setSandboxOpacity(Number(event.target.value))} style={{ flex: 1, minWidth: 72 }} />
-                <span style={{ whiteSpace: 'nowrap', width: 34, textAlign: 'right' }}>{sandboxOpacity}%</span>
+              <div className="playground-hud-opacity">
+                <SlidersHorizontal size={12} style={{ flexShrink: 0 }} />
+                <input type="range" min={30} max={100} step={5} value={sandboxOpacity} aria-label="模拟伴侣透明度" onChange={event => setSandboxOpacity(Number(event.target.value))} />
+                <span className="mono">{sandboxOpacity}%</span>
               </div>
-              <span style={{ whiteSpace: 'nowrap' }}>支持 30%–100%</span>
+              <span className="playground-hud-hint">30%–100%</span>
             </div>}
           </div>}
         </div>

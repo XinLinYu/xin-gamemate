@@ -1571,7 +1571,10 @@ function Companion({ gameId }: { gameId: string }) {
       {game && <footer className="companion-shortcuts">
         <CompanionOpacity key={gameId} gameId={gameId} value={overlay?.opacity ?? 100} disabled={companionMode || !overlay} onError={setError} />
         <small>
-          {companionMode ? <span>{modeHint} 返回操作模式</span> : <><span>{toggleHint} 唤出／收起</span><span>{modeHint} 陪伴模式</span></>}
+          {companionMode ? <span>{modeHint} 返回操作模式</span> : <>
+            <span className="companion-shortcut-toggle">{toggleHint} 唤出／收起</span>
+            <span className="companion-shortcut-mode">{modeHint} <span className="companion-shortcut-mode-full">陪伴模式</span><span className="companion-shortcut-mode-short">陪伴</span></span>
+          </>}
         </small>
       </footer>}
     </main>

@@ -40,7 +40,7 @@ const server = createServer(async (request, response) => {
       const { method, params } = await body(request);
       calls.push(method);
       if (['library.pickManual', 'library.scanSteam', 'library.import'].includes(method) || (method === 'library.get' && url.searchParams.has('holdDetails')) || (method === 'library.open' && url.searchParams.has('holdLaunch'))) { pending.push({ method, response }); return; }
-      if (method === 'app.info') reply(response, { version: '1.1.0', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
+      if (method === 'app.info') reply(response, { version: '1.2.0', cefVersion: 'UI fixture', trayAvailable: false, windowVisible: true, maximized: false });
       else if (method === 'library.list') reply(response, url.searchParams.has('empty') ? [] : games.map((game, index) => ({ ...game, compatibility: index === 0 && url.searchParams.has('unsupported') ? 'unsupported' : 'unverified' })));
       else if (method === 'library.get') {
         const game = games.find(item => item.id === params.id);

@@ -43,16 +43,11 @@ Vertex VSMain(uint id : SV_VertexID) {
 Texture2D image : register(t0); SamplerState imageSampler : register(s0);
 cbuffer WindowSettings : register(b0) { float opacity; float3 padding; };
 float4 PSMain(Vertex input) : SV_TARGET { return image.Sample(imageSampler, input.uv) * opacity; }
-float4 CursorMain(Vertex input) : SV_TARGET {
-  float2 p = input.uv * float2(18, 24);
-  float edge = min(p.x, min(p.y * .75 - p.x, 20 - p.x * .4 - p.y));
-  float alpha = saturate(edge + .5); if (alpha == 0) discard;
-  float value = saturate(edge - .8); return float4(value, value, value, 1) * alpha;
-}
 )";
 }
 void Renderer::Reset() {
-  texture_.Reset(); view_.Reset(); vertex_.Reset(); pixel_.Reset(); cursor_.Reset(); blend_.Reset(); opacity_.Reset();
+  texture_.Reset(); view_.Reset(); vertex_.Reset(); pixel_.Reset(); blend_.Reset(); opacity_.Reset();
+  for (int i = 0; i < kCursorCount; ++i) { cursor_views_[i].Reset(); cursor_textures_[i].Reset(); }
   sampler_.Reset(); raster_.Reset(); state_.Reset(); on12_.Reset(); context_.Reset(); device_.Reset();
   width_ = height_ = 0; frame_ = -1;
   candidate_texture_.Reset(); candidate_view_.Reset(); candidates_ = {}; candidate_frame_ = -1;
@@ -83,9 +78,17 @@ HRESULT Renderer::Initialize(IDXGISwapChain* chain) {
       FAILED(hr = D3DCompile(kShader, sizeof(kShader), nullptr, nullptr, nullptr, "PSMain", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &error))) return hr;
   if (FAILED(hr = device_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex_)) ||
       FAILED(hr = device_->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel_))) return hr;
-  ComPtr<ID3DBlob> cursor;
-  if (FAILED(hr = D3DCompile(kShader, sizeof(kShader), nullptr, nullptr, nullptr, "CursorMain", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cursor, &error)) ||
-      FAILED(hr = device_->CreatePixelShader(cursor->GetBufferPointer(), cursor->GetBufferSize(), nullptr, &cursor_))) return hr;
+  unsigned char cursor_pixels[kCursorSize * kCursorSize * 4]{};
+  for (int i = 0; i < kCursorCount; ++i) {
+    PaintCursorGlyph(i, cursor_pixels, kCursorSize * 4);
+    D3D11_TEXTURE2D_DESC cdesc{};
+    cdesc.Width = kCursorSize; cdesc.Height = kCursorSize; cdesc.MipLevels = cdesc.ArraySize = 1;
+    cdesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; cdesc.SampleDesc.Count = 1;
+    cdesc.Usage = D3D11_USAGE_IMMUTABLE; cdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA cdata{cursor_pixels, static_cast<UINT>(kCursorSize * 4), 0};
+    if (FAILED(hr = device_->CreateTexture2D(&cdesc, &cdata, &cursor_textures_[i])) ||
+        FAILED(hr = device_->CreateShaderResourceView(cursor_textures_[i].Get(), nullptr, &cursor_views_[i]))) return hr;
+  }
   D3D11_BLEND_DESC blend{};
   auto& target = blend.RenderTarget[0]; target.BlendEnable = TRUE;
   target.SrcBlend = D3D11_BLEND_ONE; target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA; target.BlendOp = D3D11_BLEND_OP_ADD;
@@ -263,10 +266,27 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   CURSORINFO cursor{sizeof(cursor)};
   if (!Read(shared.collapsed) && Read(shared.interactive) && GetForegroundWindow() == root_window && GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING)) {
     POINT point{}; GetCursorPos(&point); ScreenToClient(target_info.window, &point);
-    const D3D11_VIEWPORT pointer{point.x * scale_x, point.y * scale_y, 18 * scale_x, 24 * scale_y, 0, 1};
-    const D3D11_RECT pointer_clip{static_cast<LONG>(std::floor(point.x * scale_x)), static_cast<LONG>(std::floor(point.y * scale_y)),
-        static_cast<LONG>(std::ceil((point.x + 18) * scale_x)), static_cast<LONG>(std::ceil((point.y + 24) * scale_y))}; context_->RSSetScissorRects(1, &pointer_clip);
-    context_->RSSetViewports(1, &pointer); context_->PSSetShader(cursor_.Get(), nullptr, 0); context_->Draw(3, 0);
+    const LONG kind = std::clamp(Read(shared.cursor_kind), 0L, static_cast<LONG>(kCursorCount - 1));
+    if (cursor_views_[kind]) {
+      const float dim = static_cast<float>(MulDiv(kCursorSize, static_cast<int>(dpi ? dpi : 96), 96));
+      const float ratio = dim / static_cast<float>(kCursorSize);
+      const POINT hot = CursorHotspot(kind);
+      const float draw_x = static_cast<float>(point.x) - static_cast<float>(hot.x) * ratio;
+      const float draw_y = static_cast<float>(point.y) - static_cast<float>(hot.y) * ratio;
+      const D3D11_VIEWPORT pointer{draw_x * scale_x, draw_y * scale_y, dim * scale_x, dim * scale_y, 0, 1};
+      const D3D11_RECT pointer_clip{
+          std::max(0L, static_cast<LONG>(std::floor(draw_x * scale_x))),
+          std::max(0L, static_cast<LONG>(std::floor(draw_y * scale_y))),
+          std::min<LONG>(static_cast<LONG>(target_info.width), static_cast<LONG>(std::ceil((draw_x + dim) * scale_x))),
+          std::min<LONG>(static_cast<LONG>(target_info.height), static_cast<LONG>(std::ceil((draw_y + dim) * scale_y)))};
+      context_->RSSetScissorRects(1, &pointer_clip);
+      context_->RSSetViewports(1, &pointer);
+      auto* cview = cursor_views_[kind].Get();
+      context_->PSSetShaderResources(0, 1, &cview);
+      const float solid[]{1, 0, 0, 0}; context_->UpdateSubresource(opacity_.Get(), 0, nullptr, solid, 0, 0);
+      context_->PSSetShader(pixel_.Get(), nullptr, 0);
+      context_->Draw(3, 0);
+    }
   }
   context_->ClearState();
   if (on12_) { on12_->ReleaseWrappedResources(wrapped, 1); context_->Flush(); }
