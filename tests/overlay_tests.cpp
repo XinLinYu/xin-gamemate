@@ -6,6 +6,8 @@
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
+#include <d3d9.h>
+#include <GL/gl.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
@@ -223,14 +225,23 @@ void ProtocolTests() {
     void* hop2 = StepJumpTarget(hop1);
     Check(hop2 == final_target, "E9 rel32 jump resolves to the pre-overlay handler");
     Check(StepJumpTarget(hop2) == nullptr, "normal x64 function prologue stops jump resolution");
-    // Simulate x64 FF 25 [rip+0] indirect jump to final_target.
     unsigned char* indirect = stub_page + 128;
     indirect[0] = 0xFF; indirect[1] = 0x25;
+#if defined(_M_X64) || defined(__x86_64__)
+    // Simulate x64 FF 25 [rip+0] indirect jump to final_target.
     const int32_t zero_disp = 0;
     std::memcpy(indirect + 2, &zero_disp, sizeof(zero_disp));
     void* target_ptr = final_target;
     std::memcpy(indirect + 6, &target_ptr, sizeof(target_ptr));
     Check(StepJumpTarget(indirect) == final_target, "FF 25 RIP-relative indirect jump resolves cleanly");
+#else
+    // Simulate x86 FF 25 [abs32] indirect jump to final_target.
+    void* target_ptr = final_target;
+    std::memcpy(indirect + 6, &target_ptr, sizeof(target_ptr));
+    const uint32_t slot_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indirect + 6));
+    std::memcpy(indirect + 2, &slot_addr, sizeof(slot_addr));
+    Check(StepJumpTarget(indirect) == final_target, "FF 25 x86 absolute indirect jump resolves cleanly");
+#endif
     Check(StepJumpTarget(nullptr) == nullptr, "null target safely rejected");
   } catch (...) { VirtualFree(stub_page, 0, MEM_RELEASE); throw; }
   VirtualFree(stub_page, 0, MEM_RELEASE);
@@ -265,6 +276,12 @@ void ProtocolTests() {
     Check(WriteCaptureFrame(cap_name.c_str(), hdr, 1, 1, 8, CapturePixelFormat::Rgba16F, ow, oh) &&
           ow == 1 && oh == 1 && cap->pixels[2] == 255 && cap->pixels[1] == 0 && cap->pixels[0] == 0,
           "WriteCaptureFrame tone-maps RGBA16F HDR into BGRA8");
+    // OpenGL bottom-up vertical flip check (row 0 = bottom red, row 1 = top blue)
+    unsigned char gl_rows[2 * 4] = {0xFF, 0x00, 0x00, 0xFF,  0x00, 0x00, 0xFF, 0xFF};
+    Check(WriteCaptureFrame(cap_name.c_str(), gl_rows, 1, 2, 4, CapturePixelFormat::Rgba8, ow, oh, true) &&
+          ow == 1 && oh == 2 && cap->pixels[0] == 0xFF && cap->pixels[2] == 0x00 &&
+          cap->pixels[4] == 0x00 && cap->pixels[6] == 0xFF,
+          "WriteCaptureFrame vertically flips bottom-up OpenGL RGBA8 frames");
     UnmapViewOfFile(cap);
     CloseHandle(cap_map);
   }
@@ -830,6 +847,244 @@ void Dx12HookContractTests(const std::filesystem::path& dll) {
   }
 }
 }
+void D3D9HookContractTests(const wchar_t* dll_path) {
+  const HINSTANCE instance = GetModuleHandleW(nullptr);
+  WNDCLASSW wc{}; wc.lpfnWndProc = TargetProc; wc.hInstance = instance; wc.lpszClassName = L"XinGameMate.D3D9ContractTarget";
+  RegisterClassW(&wc);
+  RECT rect{0, 0, 640, 480};
+  AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+  HWND window = CreateWindowW(wc.lpszClassName, L"D3D9 Contract", WS_OVERLAPPEDWINDOW, 0, 0,
+                              rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
+  Check(window != nullptr, "D3D9 contract window created");
+  ShowWindow(window, SW_SHOWNOACTIVATE);
+  Pump();
+
+  HMODULE d3d9_mod = LoadLibraryW(L"d3d9.dll");
+  Check(d3d9_mod != nullptr, "d3d9.dll loaded");
+  using Create9ExFn = HRESULT (WINAPI*)(UINT, IDirect3D9Ex**);
+  using Create9Fn = IDirect3D9* (WINAPI*)(UINT);
+  const auto create_ex = reinterpret_cast<Create9ExFn>(GetProcAddress(d3d9_mod, "Direct3DCreate9Ex"));
+  const auto create9 = reinterpret_cast<Create9Fn>(GetProcAddress(d3d9_mod, "Direct3DCreate9"));
+  Check(create_ex != nullptr || create9 != nullptr, "Direct3DCreate9(Ex) resolved");
+
+  D3DPRESENT_PARAMETERS pp{};
+  pp.Windowed = TRUE;
+  pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  pp.hDeviceWindow = window;
+  pp.BackBufferFormat = D3DFMT_UNKNOWN;
+  pp.BackBufferWidth = 640;
+  pp.BackBufferHeight = 480;
+  pp.BackBufferCount = 1;
+  ComPtr<IDirect3D9Ex> d3d_ex;
+  ComPtr<IDirect3D9> d3d;
+  ComPtr<IDirect3DDevice9> device;
+  HRESULT hr = E_FAIL;
+  if (create_ex && SUCCEEDED(create_ex(D3D_SDK_VERSION, &d3d_ex)) && d3d_ex) {
+    ComPtr<IDirect3DDevice9Ex> dev_ex;
+    hr = d3d_ex->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, nullptr, &dev_ex);
+    if (FAILED(hr)) {
+      hr = d3d_ex->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                  D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, nullptr, &dev_ex);
+    }
+    if (SUCCEEDED(hr) && dev_ex) device = dev_ex;
+  }
+  if (!device && create9) {
+    d3d.Attach(create9(D3D_SDK_VERSION));
+    if (d3d) {
+      hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                             D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, &device);
+      if (FAILED(hr)) {
+        hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                               D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, &device);
+      }
+    }
+  }
+  Require(hr);
+  Check(device != nullptr, "IDirect3DDevice9 hardware device created");
+
+  // Warm up one frame before late-attaching the overlay DLL.
+  Require(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 255), 1.0f, 0));
+  Require(device->Present(nullptr, nullptr, nullptr, nullptr));
+
+  HMODULE mod = LoadLibraryW(dll_path);
+  Check(mod != nullptr, "overlay DLL loaded for D3D9 contract");
+  const auto start_fn = reinterpret_cast<DWORD(WINAPI*)(void*)>(GetProcAddress(mod, "StartOverlay"));
+  Check(start_fn != nullptr, "StartOverlay export resolved for D3D9");
+
+  Mapping mapping;
+  mapping.data->target_window = PackHwnd(window);
+  mapping.data->left = 24; mapping.data->top = 24;
+  mapping.data->opacity = 100; mapping.data->collapsed = 0; mapping.data->visible = 1; mapping.data->interactive = 0;
+  std::vector<unsigned char> green(160 * 120 * 4, 0);
+  for (size_t i = 0; i < green.size(); i += 4) { green[i] = 0; green[i + 1] = 255; green[i + 2] = 0; green[i + 3] = 255; }
+  Check(Publish(*mapping.data, green.data(), 160, 120), "D3D9 companion frame published");
+
+  std::thread worker([&] { start_fn(const_cast<wchar_t*>(mapping.name.c_str())); });
+  auto render_d3d9 = [&]() {
+    Pump();
+    Require(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 255), 1.0f, 0));
+    Require(device->Present(nullptr, nullptr, nullptr, nullptr));
+  };
+  for (int i = 0; i < 400 && Read(mapping.data->ready) == 0; ++i) { render_d3d9(); Sleep(5); }
+  Check(Read(mapping.data->ready) == 1, "overlay hooks installed on live D3D9 device");
+  for (int i = 0; i < 10 && Read(mapping.data->presents) == 0; ++i) { render_d3d9(); Sleep(10); }
+  Check(Read(mapping.data->api) == kApiD3D9, "D3D9 overlay reports kApiD3D9 (9)");
+  Check(Read(mapping.data->presents) > 0 && Read(mapping.data->render_error) == 0, "D3D9 overlay draws without render errors");
+
+  // Verify actual composited pixels on the D3D9 backbuffer.
+  {
+    ComPtr<IDirect3DSurface9> bb, sys;
+    Require(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb));
+    D3DSURFACE_DESC bbd{};
+    Require(bb->GetDesc(&bbd));
+    Require(device->CreateOffscreenPlainSurface(bbd.Width, bbd.Height, bbd.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr));
+    Require(device->GetRenderTargetData(bb.Get(), sys.Get()));
+    D3DLOCKED_RECT locked{};
+    Require(sys->LockRect(&locked, nullptr, D3DLOCK_READONLY));
+    auto pixel_at = [&](int x, int y) {
+      const auto* p = static_cast<const unsigned char*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch + static_cast<size_t>(x) * 4;
+      return std::tuple<int, int, int>(p[0], p[1], p[2]);  // B, G, R
+    };
+    const auto [ib, ig, ir] = pixel_at(60, 60);
+    const auto [ob, og, or_] = pixel_at(400, 300);
+    sys->UnlockRect();
+    Check(ig > 220 && ib < 30 && ir < 30, "D3D9 composited overlay region renders green companion frame");
+    Check(ob > 220 && og < 30 && or_ < 30, "D3D9 outside region preserves untouched blue game scene");
+  }
+
+  // Verify clean pre-overlay backbuffer capture (must see pure blue under the green overlay!).
+  {
+    const std::wstring cap_name = L"Local\\XinGameMate.D3D9Cap." + std::to_wstring(GetCurrentProcessId());
+    HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+    auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+    Check(cap != nullptr, "D3D9 capture shared mapping created");
+    wcsncpy_s(mapping.data->capture_mapping, cap_name.c_str(), _TRUNCATE);
+    InterlockedExchange(&mapping.data->capture_error, 0);
+    InterlockedExchange(&mapping.data->capture_request, 1);
+    for (int i = 0; i < 20 && Read(mapping.data->capture_done) != 1; ++i) { render_d3d9(); Sleep(10); }
+    const unsigned char* px = cap->pixels + (static_cast<size_t>(60) * cap->width + 60) * 4;
+    Check(Read(mapping.data->capture_done) == 1 && Read(mapping.data->capture_error) == 0 &&
+          cap->width == 640 && cap->height == 480 && px[0] > 220 && px[1] < 30 && px[2] < 30,
+          "D3D9 clean capture reads pure game backbuffer before overlay compositing");
+    UnmapViewOfFile(cap);
+    CloseHandle(cap_map);
+  }
+
+  // Verify IDirect3DDevice9::Reset cleanly releases D3DPOOL_DEFAULT overlay textures and recovers.
+  pp.BackBufferWidth = 480;
+  pp.BackBufferHeight = 360;
+  Require(device->Reset(&pp));
+  const LONG before_reset = Read(mapping.data->presents);
+  for (int i = 0; i < 5; ++i) render_d3d9();
+  Check(Read(mapping.data->presents) > before_reset && Read(mapping.data->render_error) == 0,
+        "D3D9 Reset hook releases overlay resources and resumes rendering cleanly");
+
+  mapping.data->alive = 0;
+  while (Read(mapping.data->ready) != 0) { Pump(); Sleep(5); }
+  worker.join();
+  device.Reset();
+  d3d.Reset();
+  DestroyWindow(window);
+  UnregisterClassW(wc.lpszClassName, instance);
+}
+
+void OpenGLHookContractTests(const wchar_t* dll_path) {
+  const HINSTANCE instance = GetModuleHandleW(nullptr);
+  WNDCLASSW wc{}; wc.style = CS_OWNDC; wc.lpfnWndProc = TargetProc; wc.hInstance = instance; wc.lpszClassName = L"XinGameMate.GLContractTarget";
+  RegisterClassW(&wc);
+  RECT rect{0, 0, 640, 480};
+  AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+  HWND window = CreateWindowW(wc.lpszClassName, L"OpenGL Contract", WS_OVERLAPPEDWINDOW, 0, 0,
+                              rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
+  Check(window != nullptr, "OpenGL contract window created");
+  ShowWindow(window, SW_SHOWNOACTIVATE);
+  Pump();
+
+  HDC dc = GetDC(window);
+  Check(dc != nullptr, "OpenGL window DC acquired");
+  PIXELFORMATDESCRIPTOR pfd{};
+  pfd.nSize = sizeof(pfd);
+  pfd.nVersion = 1;
+  pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+  pfd.iPixelType = PFD_TYPE_RGBA;
+  pfd.cColorBits = 32;
+  pfd.cAlphaBits = 8;
+  pfd.cDepthBits = 24;
+  const int pf = ChoosePixelFormat(dc, &pfd);
+  Check(pf != 0 && SetPixelFormat(dc, pf, &pfd), "OpenGL pixel format configured");
+  HGLRC glrc = wglCreateContext(dc);
+  Check(glrc != nullptr && wglMakeCurrent(dc, glrc), "OpenGL context created and made current");
+
+  auto draw_gl_scene = [&]() {
+    Pump();
+    glViewport(0, 0, 640, 480);
+    glDisable(GL_SCISSOR_TEST);
+    // Bottom half pure red, top half pure blue (OpenGL origin is bottom-left).
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 240, 640, 240);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    SwapBuffers(dc);
+  };
+  draw_gl_scene();
+
+  HMODULE mod = LoadLibraryW(dll_path);
+  Check(mod != nullptr, "overlay DLL loaded for OpenGL contract");
+  const auto start_fn = reinterpret_cast<DWORD(WINAPI*)(void*)>(GetProcAddress(mod, "StartOverlay"));
+  Check(start_fn != nullptr, "StartOverlay export resolved for OpenGL");
+
+  Mapping mapping;
+  mapping.data->target_window = PackHwnd(window);
+  mapping.data->left = 24; mapping.data->top = 24;
+  mapping.data->opacity = 100; mapping.data->collapsed = 0; mapping.data->visible = 1; mapping.data->interactive = 0;
+  std::vector<unsigned char> green(160 * 120 * 4, 0);
+  for (size_t i = 0; i < green.size(); i += 4) { green[i] = 0; green[i + 1] = 255; green[i + 2] = 0; green[i + 3] = 255; }
+  Check(Publish(*mapping.data, green.data(), 160, 120), "OpenGL companion frame published");
+
+  std::thread worker([&] { start_fn(const_cast<wchar_t*>(mapping.name.c_str())); });
+  for (int i = 0; i < 400 && Read(mapping.data->ready) == 0; ++i) { draw_gl_scene(); Sleep(5); }
+  Check(Read(mapping.data->ready) == 1, "overlay hooks installed on live OpenGL context");
+  for (int i = 0; i < 10 && Read(mapping.data->presents) == 0; ++i) { draw_gl_scene(); Sleep(10); }
+  Check(Read(mapping.data->api) == kApiOpenGL, "OpenGL overlay reports kApiOpenGL (20) without DXGI misidentification");
+  Check(Read(mapping.data->presents) > 0 && Read(mapping.data->render_error) == 0, "OpenGL overlay draws cleanly without errors");
+
+  // Verify clean pre-overlay screenshot capture & top-down vertical flip.
+  {
+    const std::wstring cap_name = L"Local\\XinGameMate.GLCap." + std::to_wstring(GetCurrentProcessId());
+    HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+    auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+    Check(cap != nullptr, "OpenGL capture shared mapping created");
+    wcsncpy_s(mapping.data->capture_mapping, cap_name.c_str(), _TRUNCATE);
+    InterlockedExchange(&mapping.data->capture_error, 0);
+    InterlockedExchange(&mapping.data->capture_request, 1);
+    for (int i = 0; i < 20 && Read(mapping.data->capture_done) != 1; ++i) { draw_gl_scene(); Sleep(10); }
+    const unsigned char* top_px = cap->pixels + (static_cast<size_t>(60) * cap->width + 60) * 4;
+    const unsigned char* bot_px = cap->pixels + (static_cast<size_t>(420) * cap->width + 60) * 4;
+    Check(Read(mapping.data->capture_done) == 1 && Read(mapping.data->capture_error) == 0 &&
+          cap->width == 640 && cap->height == 480 &&
+          top_px[0] > 220 && top_px[1] < 30 && top_px[2] < 30 &&
+          bot_px[2] > 220 && bot_px[1] < 30 && bot_px[0] < 30,
+          "OpenGL clean capture reads pure game backbuffer pre-overlay with accurate top-down Y-flip");
+    UnmapViewOfFile(cap);
+    CloseHandle(cap_map);
+  }
+
+  mapping.data->alive = 0;
+  while (Read(mapping.data->ready) != 0) { Pump(); Sleep(5); }
+  worker.join();
+  wglMakeCurrent(nullptr, nullptr);
+  wglDeleteContext(glrc);
+  ReleaseDC(window, dc);
+  DestroyWindow(window);
+  UnregisterClassW(wc.lpszClassName, instance);
+}
+
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc == 2 && std::wstring(argv[1]) == L"--protocol-only") {
@@ -841,6 +1096,174 @@ int wmain(int argc, wchar_t** argv) {
       ProtocolTests();
       Dx12HookContractTests(argv[2]);
       std::cout << "Verified " << checks << " DX12 hook/barrier/composition/child-HWND checks without requiring foreground focus.\n";
+      return 0;
+    }
+    if (argc == 3 && std::wstring(argv[1]) == L"--d3d9-hooks") {
+      D3D9HookContractTests(argv[2]);
+      std::cout << "Verified " << checks << " D3D9 hook/render/capture/Reset checks without requiring foreground focus.\n";
+      return 0;
+    }
+    if (argc == 3 && std::wstring(argv[1]) == L"--opengl-hooks") {
+      OpenGLHookContractTests(argv[2]);
+      std::cout << "Verified " << checks << " OpenGL hook/render/capture/Y-flip checks without requiring foreground focus.\n";
+      return 0;
+    }
+    if (argc == 4 && std::wstring(argv[1]) == L"--serve-legacy") {
+      // Child 32-bit process target for cross-architecture x64->x86 helper E2E testing.
+      const bool use_gl = std::wstring(argv[2]) == L"opengl";
+      const std::wstring ready_event_name = argv[3];
+      const HINSTANCE instance = GetModuleHandleW(nullptr);
+      WNDCLASSW wc{}; wc.style = CS_OWNDC; wc.lpfnWndProc = TargetProc; wc.hInstance = instance;
+      wc.lpszClassName = use_gl ? L"XinGameMate.LegacyGLChild" : L"XinGameMate.LegacyD3D9Child";
+      RegisterClassW(&wc);
+      RECT rect{0, 0, 400, 300};
+      AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+      HWND window = CreateWindowW(wc.lpszClassName, L"Legacy Child", WS_OVERLAPPEDWINDOW, 0, 0,
+                                  rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
+      if (!window) return 2;
+      ShowWindow(window, SW_SHOWNOACTIVATE);
+      Pump();
+      HANDLE ready_ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_event_name.c_str());
+      const ULONGLONG started = GetTickCount64();
+      if (use_gl) {
+        HDC dc = GetDC(window);
+        PIXELFORMATDESCRIPTOR pfd{}; pfd.nSize = sizeof(pfd); pfd.nVersion = 1;
+        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        pfd.iPixelType = PFD_TYPE_RGBA; pfd.cColorBits = 32;
+        const int pf = ChoosePixelFormat(dc, &pfd);
+        if (!pf || !SetPixelFormat(dc, pf, &pfd)) return 3;
+        HGLRC glrc = wglCreateContext(dc);
+        if (!glrc || !wglMakeCurrent(dc, glrc)) return 4;
+        if (ready_ev) { SetEvent(ready_ev); CloseHandle(ready_ev); }
+        while (GetTickCount64() - started < 15000 && IsWindow(window)) {
+          Pump();
+          glViewport(0, 0, 400, 300);
+          glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+          glClear(GL_COLOR_BUFFER_BIT);
+          SwapBuffers(dc);
+          Sleep(10);
+        }
+        wglMakeCurrent(nullptr, nullptr); wglDeleteContext(glrc); ReleaseDC(window, dc);
+      } else {
+        HMODULE d3d9_mod = LoadLibraryW(L"d3d9.dll");
+        using Create9ExFn = HRESULT (WINAPI*)(UINT, IDirect3D9Ex**);
+        const auto create_ex = d3d9_mod ? reinterpret_cast<Create9ExFn>(GetProcAddress(d3d9_mod, "Direct3DCreate9Ex")) : nullptr;
+        ComPtr<IDirect3D9Ex> d3d_ex; ComPtr<IDirect3DDevice9Ex> dev_ex;
+        D3DPRESENT_PARAMETERS pp{}; pp.Windowed = TRUE; pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp.hDeviceWindow = window; pp.BackBufferFormat = D3DFMT_UNKNOWN; pp.BackBufferWidth = 400; pp.BackBufferHeight = 300; pp.BackBufferCount = 1;
+        if (!create_ex || FAILED(create_ex(D3D_SDK_VERSION, &d3d_ex)) ||
+            FAILED(d3d_ex->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, nullptr, &dev_ex))) return 5;
+        if (ready_ev) { SetEvent(ready_ev); CloseHandle(ready_ev); }
+        while (GetTickCount64() - started < 15000 && IsWindow(window)) {
+          Pump();
+          dev_ex->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 255), 1.0f, 0);
+          dev_ex->Present(nullptr, nullptr, nullptr, nullptr);
+          Sleep(10);
+        }
+      }
+      DestroyWindow(window);
+      UnregisterClassW(wc.lpszClassName, instance);
+      return 0;
+    }
+    if (argc == 4 && std::wstring(argv[1]) == L"--helper-x86-e2e") {
+      // Real cross-architecture test: x64 parent spawns 32-bit child (D3D9 & OpenGL),
+      // runs real XinGameMate.OverlayHelper.x86.exe, verifies cross-arch Shared frames & CaptureFrame.
+      const std::filesystem::path helper_exe(argv[2]);
+      const std::filesystem::path target_x86(argv[3]);
+      Check(std::filesystem::is_regular_file(helper_exe), "x86 attach helper binary exists");
+      Check(std::filesystem::is_regular_file(target_x86), "32-bit target test binary exists");
+      for (const wchar_t* mode : {L"d3d9", L"opengl"}) {
+        const bool is_gl = std::wstring(mode) == L"opengl";
+        const std::wstring ev_name = L"Local\\XinGameMate.LegacyReady." + std::to_wstring(GetCurrentProcessId()) + L"." + mode;
+        HANDLE ready_ev = CreateEventW(nullptr, TRUE, FALSE, ev_name.c_str());
+        Check(ready_ev != nullptr, "cross-arch ready event created");
+        std::wstring child_cmd = L"\"" + target_x86.wstring() + L"\" --serve-legacy " + mode + L" " + ev_name;
+        STARTUPINFOW csi{sizeof(csi)}; PROCESS_INFORMATION cpi{};
+        Check(CreateProcessW(target_x86.c_str(), child_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &csi, &cpi) != FALSE,
+              "32-bit graphics target process launched");
+        Check(WaitForSingleObject(ready_ev, 8000) == WAIT_OBJECT_0, "32-bit target initialized graphics context");
+        CloseHandle(ready_ev);
+        HWND child_win = nullptr;
+        const wchar_t* cls = is_gl ? L"XinGameMate.LegacyGLChild" : L"XinGameMate.LegacyD3D9Child";
+        for (int i = 0; i < 100 && !child_win; ++i) {
+          HWND w = FindWindowExW(nullptr, nullptr, cls, nullptr);
+          while (w) {
+            DWORD wp = 0; GetWindowThreadProcessId(w, &wp);
+            if (wp == cpi.dwProcessId) { child_win = w; break; }
+            w = FindWindowExW(nullptr, w, cls, nullptr);
+          }
+          if (!child_win) Sleep(20);
+        }
+        Check(child_win != nullptr, "32-bit target window found by x64 parent");
+        FILETIME st{}, ex{}, kt{}, ut{};
+        Check(GetProcessTimes(cpi.hProcess, &st, &ex, &kt, &ut) != FALSE, "32-bit target creation timestamp read");
+        const uint64_t created = (static_cast<uint64_t>(st.dwHighDateTime) << 32) | st.dwLowDateTime;
+
+        Mapping mapping;
+        mapping.data->target_window = PackHwnd(child_win);
+        mapping.data->left = 16; mapping.data->top = 16;
+        mapping.data->opacity = 100; mapping.data->collapsed = 0; mapping.data->visible = 1; mapping.data->interactive = 0;
+        std::vector<unsigned char> green(120 * 80 * 4, 0);
+        for (size_t i = 0; i < green.size(); i += 4) { green[i] = 0; green[i + 1] = 255; green[i + 2] = 0; green[i + 3] = 255; }
+        Check(Publish(*mapping.data, green.data(), 120, 80), "x64 parent published frame into cross-arch Shared mapping");
+
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE rpipe = nullptr, wpipe = nullptr;
+        Check(CreatePipe(&rpipe, &wpipe, &sa, 0) != FALSE, "helper stdout pipe created");
+        SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
+        std::wstring hcmd = L"\"" + helper_exe.wstring() + L"\" --pid " + std::to_wstring(cpi.dwProcessId) +
+                            L" --created " + std::to_wstring(created) + L" --mapping \"" + mapping.name + L"\"";
+        STARTUPINFOW hsi{sizeof(hsi)}; hsi.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; hsi.wShowWindow = SW_HIDE;
+        hsi.hStdOutput = wpipe; hsi.hStdError = wpipe; hsi.hStdInput = INVALID_HANDLE_VALUE;
+        PROCESS_INFORMATION hpi{};
+        Check(CreateProcessW(helper_exe.c_str(), hcmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &hsi, &hpi) != FALSE,
+              "XinGameMate.OverlayHelper.x86.exe launched silently");
+        CloseHandle(wpipe);
+        Check(WaitForSingleObject(hpi.hProcess, 8000) == WAIT_OBJECT_0, "x86 attach helper exited promptly");
+        DWORD hexit = 1; GetExitCodeProcess(hpi.hProcess, &hexit);
+        CloseHandle(hpi.hThread); CloseHandle(hpi.hProcess);
+        char outbuf[256]{}; DWORD nread = 0;
+        ReadFile(rpipe, outbuf, sizeof(outbuf) - 1, &nread, nullptr);
+        CloseHandle(rpipe);
+        unsigned long tid = 0; unsigned long long param_addr = 0;
+        Check(hexit == 0 && std::sscanf(outbuf, "OK %lu %llx", &tid, &param_addr) == 2 && tid != 0 && param_addr != 0,
+              "x86 helper returned OK with remote thread id and parameter address");
+
+        for (int i = 0; i < 300 && Read(mapping.data->presents) == 0; ++i) Sleep(20);
+        Check(Read(mapping.data->ready) == 1 && Read(mapping.data->presents) > 0 && Read(mapping.data->render_error) == 0,
+              "32-bit child presented cross-arch overlay frames cleanly");
+        Check(Read(mapping.data->api) == (is_gl ? kApiOpenGL : kApiD3D9),
+              is_gl ? "32-bit OpenGL child reported kApiOpenGL (20)" : "32-bit D3D9 child reported kApiD3D9 (9)");
+
+        // Real cross-architecture clean pre-overlay screenshot capture (x64 host <-> x86 DLL)
+        const std::wstring cap_name = L"Local\\XinGameMate.X86Cap." + std::to_wstring(GetCurrentProcessId()) + L"." + mode;
+        HANDLE cap_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            static_cast<DWORD>(sizeof(CaptureFrame)), cap_name.c_str());
+        auto* cap = cap_map ? static_cast<CaptureFrame*>(MapViewOfFile(cap_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CaptureFrame))) : nullptr;
+        Check(cap != nullptr, "cross-arch capture mapping allocated");
+        wcsncpy_s(mapping.data->capture_mapping, cap_name.c_str(), _TRUNCATE);
+        InterlockedExchange(&mapping.data->capture_error, 0);
+        InterlockedExchange(&mapping.data->capture_request, 1);
+        for (int i = 0; i < 150 && Read(mapping.data->capture_done) != 1; ++i) Sleep(20);
+        const unsigned char* px = cap->pixels + (static_cast<size_t>(40) * cap->width + 40) * 4;
+        Check(Read(mapping.data->capture_done) == 1 && Read(mapping.data->capture_error) == 0 &&
+              cap->width == 400 && cap->height == 300 && px[0] > 220 && px[1] < 30 && px[2] < 30,
+              "cross-arch x64<->x86 clean capture read pure blue game backbuffer pre-overlay");
+        UnmapViewOfFile(cap); CloseHandle(cap_map);
+
+        HANDLE remote_thread = OpenThread(SYNCHRONIZE, FALSE, static_cast<DWORD>(tid));
+        mapping.data->alive = 0;
+        if (remote_thread) {
+          Check(WaitForSingleObject(remote_thread, 4000) == WAIT_OBJECT_0, "32-bit overlay worker exited cleanly on alive=0");
+          CloseHandle(remote_thread);
+        }
+        Check(VirtualFreeEx(cpi.hProcess, reinterpret_cast<void*>(static_cast<uintptr_t>(param_addr)), 0, MEM_RELEASE) != FALSE,
+              "x64 parent cleanly freed 32-bit remote parameter memory");
+        TerminateProcess(cpi.hProcess, 0);
+        WaitForSingleObject(cpi.hProcess, 2000);
+        CloseHandle(cpi.hThread); CloseHandle(cpi.hProcess);
+      }
+      std::cout << "Verified " << checks << " real cross-architecture x64->x86 helper E2E checks (D3D9 + OpenGL).\n";
       return 0;
     }
     if (argc >= 4 && std::wstring(argv[1]).starts_with(L"--game-")) {

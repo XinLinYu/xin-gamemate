@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
+import { callHost } from './host';
 
 export type MainThemeMode = 'dark' | 'light' | 'system';
 export type CompanionThemeMode = 'dark' | 'light' | 'follow';
@@ -95,6 +96,8 @@ export function useUiPreferences() {
   return useSyncExternalStore(subscribe, getUiPreferences, () => DEFAULTS);
 }
 
+const syncedNativeThemes: Partial<Record<'main' | 'companion', ResolvedTheme>> = {};
+
 export function useResolvedTheme(isCompanion: boolean): ResolvedTheme {
   const prefs = useUiPreferences();
   const sys = useSyncExternalStore(subscribeSystem, () => systemTheme, () => 'dark' as ResolvedTheme);
@@ -103,6 +106,13 @@ export function useResolvedTheme(isCompanion: boolean): ResolvedTheme {
     document.documentElement.dataset.theme = resolved;
     const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
     if (meta) meta.content = resolved;
-  }, [resolved]);
+    const slot = isCompanion ? 'companion' : 'main';
+    if (!window.gamemateQuery || syncedNativeThemes[slot] === resolved) return;
+    syncedNativeThemes[slot] = resolved;
+    const key = isCompanion ? 'companionThemeResolved' : 'mainThemeResolved';
+    void callHost('settings.set', { key, value: resolved }).catch(() => {
+      delete syncedNativeThemes[slot];
+    });
+  }, [resolved, isCompanion]);
   return resolved;
 }

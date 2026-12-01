@@ -1,12 +1,55 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "CEF minimal distribution configuration" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(XinGameMate VERSION 1.2.0 LANGUAGES C CXX)
-if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-  message(FATAL_ERROR "Xin GameMate currently requires Windows x64 and Visual Studio 2022 / MSVC.")
+project(XinGameMate VERSION 1.3.0 LANGUAGES C CXX)
+if(NOT WIN32 OR NOT MSVC OR NOT (CMAKE_SIZEOF_VOID_P EQUAL 8 OR CMAKE_SIZEOF_VOID_P EQUAL 4))
+  message(FATAL_ERROR "Xin GameMate requires Windows x64 or x86 (overlay-only) with Visual Studio 2022 / MSVC.")
 endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+include(FetchContent)
+FetchContent_Declare(minhook
+  URL "https://codeload.github.com/TsudaKageyu/minhook/tar.gz/refs/tags/v1.3.4"
+  URL_HASH SHA256=1aebeae4ca898330c507860acc2fca2eb335fe446a3a2b8444c3bf8b2660a14e
+  SOURCE_DIR "${CMAKE_SOURCE_DIR}/.deps/minhook"
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(minhook)
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+  add_library(gamemate_overlay_x86 SHARED
+    native/overlay_hook.cpp native/overlay_renderer.cpp native/overlay_d3d9.cpp native/overlay_opengl.cpp native/overlay_ime_candidates.cpp
+    native/overlay_exports_x86.def native/resources/overlay_x86_version.rc)
+  target_compile_definitions(gamemate_overlay_x86 PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+  target_compile_options(gamemate_overlay_x86 PRIVATE /EHsc /permissive- /utf-8)
+  target_link_libraries(gamemate_overlay_x86 PRIVATE minhook d3d11 d3d12 dxgi d3dcompiler opengl32 imm32 oleaut32)
+  set_target_properties(gamemate_overlay_x86 PROPERTIES OUTPUT_NAME "XinGameMate.Overlay.x86"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
+
+  add_executable(gamemate_overlay_helper_x86 WIN32
+    native/overlay_helper_x86.cpp native/resources/overlay_helper_x86_version.rc)
+  target_compile_definitions(gamemate_overlay_helper_x86 PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+  target_compile_options(gamemate_overlay_helper_x86 PRIVATE /EHsc /permissive- /utf-8)
+  target_link_libraries(gamemate_overlay_helper_x86 PRIVATE shell32)
+  set_target_properties(gamemate_overlay_helper_x86 PROPERTIES OUTPUT_NAME "XinGameMate.OverlayHelper.x86"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
+
+  enable_testing()
+  add_executable(overlay_tests_x86 tests/overlay_tests.cpp native/overlay_renderer.cpp)
+  target_include_directories(overlay_tests_x86 PRIVATE native)
+  target_compile_definitions(overlay_tests_x86 PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+  target_compile_options(overlay_tests_x86 PRIVATE /EHsc /utf-8)
+  target_link_libraries(overlay_tests_x86 PRIVATE d3d11 d3d12 dxgi d3dcompiler d3d9 opengl32 imm32 advapi32 ole32 oleaut32)
+  add_dependencies(overlay_tests_x86 gamemate_overlay_x86 gamemate_overlay_helper_x86)
+  add_test(NAME native_overlay_protocol_x86 COMMAND overlay_tests_x86 --protocol-only)
+  set_tests_properties(native_overlay_protocol_x86 PROPERTIES TIMEOUT 15)
+  add_test(NAME native_overlay_d3d9_hooks_x86 COMMAND overlay_tests_x86 --d3d9-hooks "$<TARGET_FILE:gamemate_overlay_x86>")
+  set_tests_properties(native_overlay_d3d9_hooks_x86 PROPERTIES TIMEOUT 60)
+  add_test(NAME native_overlay_opengl_hooks_x86 COMMAND overlay_tests_x86 --opengl-hooks "$<TARGET_FILE:gamemate_overlay_x86>")
+  set_tests_properties(native_overlay_opengl_hooks_x86 PROPERTIES TIMEOUT 60)
+  return()
+endif()
+
 set(CEF_ROOT "${CMAKE_SOURCE_DIR}/.deps/cef-media" CACHE PATH "Pinned CEF binary distribution")
 if(NOT EXISTS "${CEF_ROOT}/.gamemate-version")
   message(FATAL_ERROR "Run scripts/prepare-cef.ps1 first.")
@@ -50,13 +93,6 @@ if(NOT POWERSHELL_PROBE_EXIT EQUAL 0 OR NOT EXISTS "${POWERSHELL_RESOLVED}")
 endif()
 file(TO_CMAKE_PATH "${POWERSHELL_RESOLVED}" POWERSHELL_RESOLVED)
 set(POWERSHELL_EXECUTABLE "${POWERSHELL_RESOLVED}" CACHE FILEPATH "Resolved PowerShell 7 executable" FORCE)
-include(FetchContent)
-FetchContent_Declare(minhook
-  URL "https://codeload.github.com/TsudaKageyu/minhook/tar.gz/refs/tags/v1.3.4"
-  URL_HASH SHA256=1aebeae4ca898330c507860acc2fca2eb335fe446a3a2b8444c3bf8b2660a14e
-  SOURCE_DIR "${CMAKE_SOURCE_DIR}/.deps/minhook"
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-FetchContent_MakeAvailable(minhook)
 FetchContent_Declare(vulkan_headers
   URL "https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.4.357"
   SOURCE_DIR "${CMAKE_SOURCE_DIR}/.deps/vulkan-headers"
@@ -87,14 +123,15 @@ set_target_properties(XinGameMate PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
 add_dependencies(XinGameMate gamemate_ui)
 
-add_library(gamemate_overlay SHARED native/overlay_hook.cpp native/overlay_renderer.cpp native/overlay_ime_candidates.cpp native/overlay_vulkan.cpp native/overlay_exports.def native/resources/overlay_version.rc)
+add_library(gamemate_overlay SHARED native/overlay_hook.cpp native/overlay_renderer.cpp native/overlay_d3d9.cpp native/overlay_opengl.cpp native/overlay_ime_candidates.cpp native/overlay_vulkan.cpp native/overlay_exports.def native/resources/overlay_version.rc)
 target_include_directories(gamemate_overlay PRIVATE "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(gamemate_overlay PRIVATE VK_USE_PLATFORM_WIN32_KHR VK_NO_PROTOTYPES)
+target_compile_definitions(gamemate_overlay PRIVATE GAMEMATE_ENABLE_VULKAN VK_USE_PLATFORM_WIN32_KHR VK_NO_PROTOTYPES)
 target_compile_definitions(gamemate_overlay PRIVATE NOMINMAX UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_compile_options(gamemate_overlay PRIVATE /EHsc /permissive- /utf-8)
-target_link_libraries(gamemate_overlay PRIVATE minhook d3d11 d3d12 dxgi d3dcompiler imm32 oleaut32)
+target_link_libraries(gamemate_overlay PRIVATE minhook d3d11 d3d12 dxgi d3dcompiler opengl32 imm32 oleaut32)
 set_target_properties(gamemate_overlay PROPERTIES OUTPUT_NAME "XinGameMate.Overlay"
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
+set(GAMEMATE_X86_OVERLAY_DIR "${CMAKE_SOURCE_DIR}/out/build/windows-x86/app/Release" CACHE PATH "Prebuilt x86 overlay artifacts directory")
 file(GENERATE OUTPUT "$<TARGET_FILE_DIR:gamemate_overlay>/XinGameMate.Vulkan.json" CONTENT
 "{\"file_format_version\":\"1.2.0\",\"layer\":{\"name\":\"VK_LAYER_XinGameMate_overlay\",\"type\":\"GLOBAL\",\"library_path\":\".\\\\$<TARGET_FILE_NAME:gamemate_overlay>\",\"api_version\":\"1.4.0\",\"implementation_version\":\"1\",\"description\":\"Xin GameMate imported-game companion\"}}\n")
 
@@ -104,7 +141,7 @@ add_custom_target(gamemate_runtime ALL
   COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -NonInteractive -File "${CMAKE_SOURCE_DIR}/scripts/set-app-icon.ps1"
           -ExecutablePath "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.exe" -IconPath "${CMAKE_SOURCE_DIR}/native/resources/xingamemate.ico"
           -ProductName "Xin GameMate" -CompanyName "Xinlindeyu" -FileDescription "Xin GameMate"
-          -FileVersion "1.2.0.0" -ProductVersion "1.2.0" -OriginalFilename "XinGameMate.exe"
+          -FileVersion "1.3.0.0" -ProductVersion "1.3.0" -OriginalFilename "XinGameMate.exe"
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_SOURCE_DIR}/ui/dist" "$<TARGET_FILE_DIR:XinGameMate>/ui"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CEF_RESOURCE_DIR}" "$<TARGET_FILE_DIR:XinGameMate>"
@@ -128,6 +165,8 @@ foreach(package react react-dom scheduler lucide-react)
 endforeach()
 add_custom_command(TARGET gamemate_runtime POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_SOURCE_DIR}/ui/node_modules/vite/LICENSE.md" "$<TARGET_FILE_DIR:XinGameMate>/licenses/vite.txt"
+  COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -NonInteractive -Command
+          "foreach ($f in @('XinGameMate.Overlay.x86.dll','XinGameMate.OverlayHelper.x86.exe')) { $src = Join-Path '${GAMEMATE_X86_OVERLAY_DIR}' $f; if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path '$<TARGET_FILE_DIR:XinGameMate>' $f) -Force } }"
   VERBATIM)
 
 enable_testing()
@@ -168,12 +207,20 @@ add_executable(overlay_tests tests/overlay_tests.cpp native/overlay_renderer.cpp
 target_include_directories(overlay_tests PRIVATE native)
 target_compile_definitions(overlay_tests PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(overlay_tests PRIVATE /EHsc /utf-8)
-target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi d3dcompiler imm32 advapi32 ole32 oleaut32)
+target_link_libraries(overlay_tests PRIVATE d3d11 d3d12 dxgi d3dcompiler opengl32 imm32 advapi32 ole32 oleaut32)
 add_dependencies(overlay_tests gamemate_overlay)
 add_test(NAME native_overlay_protocol COMMAND overlay_tests --protocol-only)
 set_tests_properties(native_overlay_protocol PROPERTIES TIMEOUT 15)
 add_test(NAME native_overlay_dx12_hooks COMMAND overlay_tests --dx12-hooks "$<TARGET_FILE:gamemate_overlay>")
 set_tests_properties(native_overlay_dx12_hooks PROPERTIES TIMEOUT 60)
+add_test(NAME native_overlay_d3d9_hooks COMMAND overlay_tests --d3d9-hooks "$<TARGET_FILE:gamemate_overlay>")
+set_tests_properties(native_overlay_d3d9_hooks PROPERTIES TIMEOUT 60)
+add_test(NAME native_overlay_opengl_hooks COMMAND overlay_tests --opengl-hooks "$<TARGET_FILE:gamemate_overlay>")
+set_tests_properties(native_overlay_opengl_hooks PROPERTIES TIMEOUT 60)
+if(EXISTS "${CMAKE_SOURCE_DIR}/out/build/windows-x86/Release/overlay_tests_x86.exe")
+  add_test(NAME native_overlay_x86_helper_e2e COMMAND overlay_tests --helper-x86-e2e "$<TARGET_FILE_DIR:XinGameMate>/XinGameMate.OverlayHelper.x86.exe" "${CMAKE_SOURCE_DIR}/out/build/windows-x86/Release/overlay_tests_x86.exe")
+  set_tests_properties(native_overlay_x86_helper_e2e PROPERTIES TIMEOUT 60)
+endif()
 add_test(NAME native_overlay COMMAND overlay_tests "$<TARGET_FILE:gamemate_overlay>")
 set_tests_properties(native_overlay PROPERTIES TIMEOUT 180)
 

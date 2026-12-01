@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Compass, Download, Filter, FolderOpen, LayoutGrid, List, Play, Search, Settings, SlidersHorizontal } from 'lucide-react';
 import type { GameEntry, Preferences } from './host';
 import { monogramInitial } from './ambientColor';
 
 type PaletteEntry =
   | { id: string; group: 'games'; label: string; game: GameEntry; running: boolean }
-  | { id: string; group: 'actions'; label: string; meta: string; icon: 'steam' | 'manual' | 'view' | 'models' | 'settings' | 'guide'; run: () => void }
-  | { id: string; group: 'filters'; label: string; meta: string; run: () => void };
+  | { id: string; group: 'actions'; label: string; keywords: string; icon: 'steam' | 'manual' | 'view' | 'models' | 'settings' | 'guide'; run: () => void }
+  | { id: string; group: 'filters'; label: string; keywords: string; run: () => void };
 
 export function CommandPalette({
   games,
@@ -39,13 +39,18 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const opener = useRef<HTMLElement | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog.showModal();
     inputRef.current?.focus();
     return () => {
+      dialog.close();
       if (opener.current?.isConnected) opener.current.focus();
     };
   }, []);
@@ -60,19 +65,19 @@ export function CommandPalette({
       .map(game => ({ id: 'game-' + game.id, group: 'games', label: game.name, game, running: runningIds.has(game.id) }));
 
     const actionItems: PaletteEntry[] = [
-      { id: 'act-steam', group: 'actions' as const, label: '从 Steam 扫描导入游戏', meta: '导入', icon: 'steam' as const, run: onScanSteam },
-      { id: 'act-manual', group: 'actions' as const, label: '手动添加本机游戏', meta: '导入', icon: 'manual' as const, run: onPickManual },
-      { id: 'act-view', group: 'actions' as const, label: view === 'grid' ? '切换为紧凑列表视图' : '切换为封面网格视图', meta: '视图', icon: 'view' as const, run: onToggleView },
-      { id: 'act-models', group: 'actions' as const, label: '打开大模型 API 配置', meta: '模型', icon: 'models' as const, run: onOpenModels },
-      { id: 'act-settings', group: 'actions' as const, label: '打开软件设置', meta: '设置', icon: 'settings' as const, run: onOpenSettings },
-      { id: 'act-guide', group: 'actions' as const, label: '重温首次使用引导', meta: '引导', icon: 'guide' as const, run: onReplayOnboarding },
-    ].filter(item => match(item.label) || match(item.meta));
+      { id: 'act-steam', group: 'actions' as const, label: '从 Steam 扫描导入游戏', keywords: '导入 steam', icon: 'steam' as const, run: onScanSteam },
+      { id: 'act-manual', group: 'actions' as const, label: '手动添加本机游戏', keywords: '导入 手动', icon: 'manual' as const, run: onPickManual },
+      { id: 'act-view', group: 'actions' as const, label: view === 'grid' ? '切换为紧凑列表视图' : '切换为封面网格视图', keywords: '视图 列表 网格', icon: 'view' as const, run: onToggleView },
+      { id: 'act-models', group: 'actions' as const, label: '打开模型配置', keywords: '模型 api ai', icon: 'models' as const, run: onOpenModels },
+      { id: 'act-settings', group: 'actions' as const, label: '打开软件设置', keywords: '设置 主题 快捷键', icon: 'settings' as const, run: onOpenSettings },
+      { id: 'act-guide', group: 'actions' as const, label: '重温首次使用引导', keywords: '引导 教程', icon: 'guide' as const, run: onReplayOnboarding },
+    ].filter(item => match(item.label) || match(item.keywords));
 
     const filterItems: PaletteEntry[] = [
-      { id: 'flt-all', group: 'filters' as const, label: '查看全部游戏', meta: '筛选', run: () => onSetFilter('all') },
-      { id: 'flt-steam', group: 'filters' as const, label: '仅看 Steam 游戏', meta: '筛选', run: () => onSetFilter('steam') },
-      { id: 'flt-manual', group: 'filters' as const, label: '仅看手动添加的游戏', meta: '筛选', run: () => onSetFilter('manual') },
-    ].filter(item => match(item.label) || match(item.meta));
+      { id: 'flt-all', group: 'filters' as const, label: '查看全部游戏', keywords: '筛选 全部', run: () => onSetFilter('all') },
+      { id: 'flt-steam', group: 'filters' as const, label: '仅看 Steam 游戏', keywords: '筛选 steam', run: () => onSetFilter('steam') },
+      { id: 'flt-manual', group: 'filters' as const, label: '仅看手动添加的游戏', keywords: '筛选 手动', run: () => onSetFilter('manual') },
+    ].filter(item => match(item.label) || match(item.keywords));
 
     return [...gameItems, ...actionItems, ...filterItems];
   }, [games, runningIds, query, view, onScanSteam, onPickManual, onToggleView, onOpenModels, onOpenSettings, onReplayOnboarding, onSetFilter]);
@@ -83,12 +88,15 @@ export function CommandPalette({
 
   function execute(item: PaletteEntry, shiftKey = false) {
     onClose();
-    if (item.group === 'games') {
-      if (shiftKey) onOpenGame(item.game);
-      else onSelectGame(item.game);
-    } else {
+    if (item.group !== 'games') {
       item.run();
+      return;
     }
+    if (shiftKey) {
+      onOpenGame(item.game);
+      return;
+    }
+    onSelectGame(item.game);
   }
 
   const groupLabels: Record<PaletteEntry['group'], string> = {
@@ -99,8 +107,10 @@ export function CommandPalette({
 
   const renderedGroups: PaletteEntry['group'][] = ['games', 'actions', 'filters'];
 
-  return <div className="cmd-backdrop" role="dialog" aria-modal="true" aria-label="快捷命令面板" onClick={onClose}>
-    <div className="cmd-panel" onClick={event => event.stopPropagation()}>
+  return <dialog ref={dialogRef} className="cmd-dialog cmd-backdrop" aria-label="快捷命令面板"
+    onCancel={event => { event.preventDefault(); onClose(); }}
+    onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="cmd-panel">
       <div className="cmd-input-row">
         <Search size={16} />
         <input ref={inputRef} value={query} placeholder="搜索游戏或快捷指令…" aria-label="输入游戏名或指令"
@@ -111,24 +121,34 @@ export function CommandPalette({
               event.preventDefault();
               event.stopPropagation();
               onClose();
-            } else if (event.key === 'ArrowDown' && items.length) {
+              return;
+            }
+            if (event.key === 'ArrowDown' && items.length) {
               event.preventDefault();
               setActiveIndex(index => (index + 1) % items.length);
-            } else if (event.key === 'ArrowUp' && items.length) {
+              return;
+            }
+            if (event.key === 'ArrowUp' && items.length) {
               event.preventDefault();
               setActiveIndex(index => (index - 1 + items.length) % items.length);
-            } else if (event.key === 'Home' && items.length) {
+              return;
+            }
+            if (event.key === 'Home' && items.length) {
               event.preventDefault();
               setActiveIndex(0);
-            } else if (event.key === 'End' && items.length) {
+              return;
+            }
+            if (event.key === 'End' && items.length) {
               event.preventDefault();
               setActiveIndex(items.length - 1);
-            } else if (event.key === 'Enter' && items[activeIndex]) {
+              return;
+            }
+            if (event.key === 'Enter' && items[activeIndex]) {
               event.preventDefault();
               execute(items[activeIndex], event.shiftKey);
             }
           }} />
-        <kbd className="keycap" style={{ height: 20, fontSize: 10 }}>Esc</kbd>
+        <kbd className="keycap keycap-sm">Esc</kbd>
       </div>
 
       <div className="cmd-list" role="listbox" aria-label="命令结果">
@@ -156,11 +176,9 @@ export function CommandPalette({
                 </> : item.group === 'actions' ? <>
                   {item.icon === 'steam' ? <Download size={15} /> : item.icon === 'manual' ? <FolderOpen size={15} /> : item.icon === 'view' ? (view === 'grid' ? <List size={15} /> : <LayoutGrid size={15} />) : item.icon === 'models' ? <SlidersHorizontal size={15} /> : item.icon === 'settings' ? <Settings size={15} /> : <Compass size={15} />}
                   <span className="cmd-item-label">{item.label}</span>
-                  <span className="cmd-item-meta">{item.meta}</span>
                 </> : <>
                   <Filter size={15} />
                   <span className="cmd-item-label">{item.label}</span>
-                  <span className="cmd-item-meta">{item.meta}</span>
                 </>}
               </div>;
             })}
@@ -177,5 +195,5 @@ export function CommandPalette({
         <span><kbd>Ctrl+K</kbd> 随时唤出</span>
       </div>
     </div>
-  </div>;
+  </dialog>;
 }

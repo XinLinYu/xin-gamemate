@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, ReactNode, Ref } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { ArrowUpCircle, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Compass, Download, FileText, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, MousePointer2, MousePointer2Off, NotebookPen, Pin, Play, Plus, RefreshCw, Search, Settings, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowRight, ArrowUpCircle, Check, ChevronDown, ChevronRight, CircleAlert, Compass, Copy, Download, Eye, EyeOff, FileText, FolderOpen, Gamepad2, LayoutGrid, Link2, List, LoaderCircle, Minus, NotebookPen, Pin, Play, Plus, RefreshCw, Search, Settings, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Square, Trash2, X } from 'lucide-react';
 import { callHost, HostError } from './host';
 import type { AssociationCandidate, GameDetails, GameEntry, HostInfo, OverlayStatus, Preferences, RelaunchElevatedResponse, SessionAccessStatus, SessionStatus, SteamStatus, UpdateInstallResponse, UpdateStatus } from './host';
 import { CompanionBrowser } from './CompanionBrowser';
@@ -18,7 +18,9 @@ import type { LaunchState } from './TheaterView';
 import { ModelConfigs } from './ModelConfigs';
 import { getUiPreferences, updateUiPreferences, useResolvedTheme, useUiPreferences } from './theme';
 import type { CompanionThemeMode, MainThemeMode } from './theme';
-import { monogramInitial, monogramTone, useAmbientRgb } from './ambientColor';
+import { monogramInitial, useAmbientPalette } from './ambientColor';
+import { CompatibilityBadge, GameArtwork, Modal } from './UiPrimitives';
+import type { ModalHandle } from './UiPrimitives';
 import appLogo from './assets/xingamemate-icon.png';
 import { Toast, useFeedback } from './Toast';
 
@@ -54,41 +56,17 @@ function transitionLibrary(update: () => void) {
   return document.startViewTransition(() => flushSync(update));
 }
 
-interface ModalHandle { close: () => void }
-
-function Modal({ ref: handle, title, children, busy, className = '', onClose }: { ref?: Ref<ModalHandle>; title: string; children: ReactNode; busy?: boolean; className?: string; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-  const [closing, setClosing] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
-  const opener = useRef<HTMLElement | null>(null);
-  const close = () => {
-    if (timer.current !== undefined) return;
-    setClosing(true);
-    timer.current = window.setTimeout(() => {
-      ref.current?.close();
-      if (!opener.current?.isConnected) document.querySelector<HTMLButtonElement>('button[title="游戏库"]')?.focus();
-      onClose();
-    }, 150);
-  };
-  useImperativeHandle(handle, () => ({ close }));
-  useLayoutEffect(() => {
-    const dialog = ref.current!;
-    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialog.showModal();
-    return () => { window.clearTimeout(timer.current); dialog.close(); };
-  }, []);
-  return <dialog ref={ref} className={'modal ' + className} data-closing={closing} aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); if (!busy) close(); }}
-    onClick={event => { if (event.target === event.currentTarget && !busy) close(); }}>
-    <section className="modal-content" inert={closing}>
-      <header className="modal-header">
-        <h2 id={titleId}>{title}</h2>
-        <button type="button" className="icon-button" aria-label="关闭对话框" disabled={busy || closing} onClick={close}><X size={18} /></button>
-      </header>
-      {children}
-    </section>
-  </dialog>;
+function transitionTheater(update: () => void) {
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (reduced || typeof document.startViewTransition !== 'function') {
+    update();
+    return;
+  }
+  document.documentElement.dataset.theaterTransition = 'true';
+  const transition = document.startViewTransition(() => flushSync(update));
+  void transition.finished.finally(() => {
+    delete document.documentElement.dataset.theaterTransition;
+  });
 }
 
 function PreferenceSelect({ id, value, disabled, onChange, children }: { id: string; value: string; disabled: boolean; onChange: (value: string) => void; children: ReactNode }) {
@@ -96,25 +74,6 @@ function PreferenceSelect({ id, value, disabled, onChange, children }: { id: str
     <select id={id} value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>{children}</select>
     <ChevronDown size={14} aria-hidden="true" />
   </div>;
-}
-
-function CompatibilityBadge({ status }: { status: GameEntry['compatibility'] }) {
-  const Icon = status === 'unsupported' ? CircleAlert : status === 'verified' ? CircleCheck : CircleHelp;
-  return <span className={'compatibility-badge ' + status}>
-    <Icon size={11} aria-hidden="true" />
-    {status === 'unsupported' ? '不支持' : status === 'verified' ? '已验证可用' : '待验证'}
-  </span>;
-}
-
-function GameArtwork({ game }: { game: GameEntry }) {
-  const [failedCover, setFailedCover] = useState(false);
-  useEffect(() => setFailedCover(false), [game.cover]);
-  const tone = monogramTone(game.name);
-  return game.cover && !failedCover ? <img src={game.cover} alt="" loading="lazy" decoding="async" onError={() => setFailedCover(true)} /> :
-    <span className={'cover-fallback tone-' + tone}>
-      <span className="cover-monogram" aria-hidden="true">{monogramInitial(game.name)}</span>
-      <span className="cover-fallback-name">{game.name}</span>
-    </span>;
 }
 
 function GameViewSwitch({ view, disabled, onChange }: { view: Preferences['view']; disabled: boolean; onChange: (view: Preferences['view']) => void }) {
@@ -125,6 +84,25 @@ function GameViewSwitch({ view, disabled, onChange }: { view: Preferences['view'
   </div>;
 }
 
+function handlePosterPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  const frame = event.currentTarget;
+  const rect = frame.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const x = (event.clientX - rect.left) / rect.width;
+  const y = (event.clientY - rect.top) / rect.height;
+  frame.style.setProperty('--mx', `${(x * 100).toFixed(1)}%`);
+  frame.style.setProperty('--my', `${(y * 100).toFixed(1)}%`);
+  frame.style.setProperty('--rx', `${((0.5 - y) * 5.5).toFixed(2)}deg`);
+  frame.style.setProperty('--ry', `${((x - 0.5) * 5.5).toFixed(2)}deg`);
+}
+
+function handlePosterPointerLeave(event: ReactPointerEvent<HTMLDivElement>) {
+  const frame = event.currentTarget;
+  frame.style.removeProperty('--rx');
+  frame.style.removeProperty('--ry');
+}
+
 function GameCard({
   game,
   view,
@@ -132,6 +110,7 @@ function GameCard({
   accessStatus = 'ok',
   opening,
   disabled,
+  transitionActive,
   onFocusGame,
   onOpen,
   onDetails,
@@ -143,6 +122,7 @@ function GameCard({
   accessStatus?: SessionAccessStatus;
   opening: boolean;
   disabled: boolean;
+  transitionActive: boolean;
   onFocusGame: () => void;
   onOpen: () => void;
   onDetails: () => void;
@@ -150,6 +130,7 @@ function GameCard({
 }) {
   const restricted = !running && accessStatus === 'privilege_mismatch';
   const protectedProc = !running && accessStatus === 'protected_process';
+  const unsupported = game.compatibility === 'unsupported';
   if (view === 'list') {
     return <article className="game-card" aria-label={game.name} onMouseEnter={onFocusGame}>
       <div className="poster-frame">
@@ -164,7 +145,7 @@ function GameCard({
         </h2>
         <div className="game-metadata">
           <span className="game-source">{sourceName(game.source)}</span>
-          <CompatibilityBadge status={game.compatibility} />
+          {game.compatibility !== 'unverified' && <CompatibilityBadge status={game.compatibility} />}
           {running && <span className="running-badge"><span className="live-dot" />运行中</span>}
           {restricted && <span className="access-badge mismatch"><ShieldAlert size={11} aria-hidden="true" />权限受限</span>}
           {protectedProc && <span className="access-badge protected"><ShieldAlert size={11} aria-hidden="true" />访问受保护</span>}
@@ -180,17 +161,17 @@ function GameCard({
     </article>;
   }
 
-  return <article className="game-card" aria-label={game.name} onMouseEnter={onFocusGame} onFocus={onFocusGame}>
-    <div className="poster-frame">
+  return <article className={'game-card' + (transitionActive ? ' is-transition-source' : '')} aria-label={game.name} onMouseEnter={onFocusGame} onFocus={onFocusGame}>
+    <div className="poster-frame" onPointerMove={handlePosterPointerMove} onPointerLeave={handlePosterPointerLeave}>
       <button type="button" className="poster-hit" aria-label={'进入详情与记录：' + game.name} disabled={disabled} onClick={onDetails}>
         <GameArtwork game={game} />
         <span className="poster-sheen" aria-hidden="true" />
       </button>
-      {(game.pinned || running || restricted || protectedProc) && <div className="poster-badges" aria-hidden="true">
+      {(running || restricted || protectedProc || unsupported) && <div className="poster-badges" aria-hidden="true">
         {running && <span className="poster-tag running"><span className="live-dot" />运行中</span>}
         {restricted && <span className="poster-tag restricted"><ShieldAlert size={10} aria-hidden="true" />权限受限</span>}
         {protectedProc && <span className="poster-tag protected"><ShieldAlert size={10} aria-hidden="true" />访问受保护</span>}
-        {game.pinned && <span className="poster-tag">置顶</span>}
+        {!running && !restricted && !protectedProc && unsupported && <span className="poster-tag unsupported"><CircleAlert size={10} aria-hidden="true" />不支持</span>}
       </div>}
       <GameMenu game={game} disabled={disabled} onAction={onAction} />
       <button type="button" className="open-game" aria-label={'打开游戏：' + game.name} disabled={disabled} aria-busy={opening}
@@ -206,10 +187,7 @@ function GameCard({
       </h2>
       <div className="game-metadata">
         <span className="game-source">{sourceName(game.source)}</span>
-        <CompatibilityBadge status={game.compatibility} />
-        {running && <span className="running-badge"><span className="live-dot" />运行中</span>}
-        {restricted && <span className="access-badge mismatch"><ShieldAlert size={11} aria-hidden="true" />权限受限</span>}
-        {protectedProc && <span className="access-badge protected"><ShieldAlert size={11} aria-hidden="true" />访问受保护</span>}
+        {game.compatibility === 'verified' && <CompatibilityBadge status="verified" />}
       </div>
     </div>
   </article>;
@@ -237,6 +215,7 @@ function LibraryApp() {
   const [saving, setSaving] = useState(false);
   const [openingIds, setOpeningIds] = useState<string[]>([]);
   const [activeGame, setActiveGame] = useState<GameEntry | null>(null);
+  const [transitionGameId, setTransitionGameId] = useState('');
   const [hoveredGameId, setHoveredGameId] = useState('');
   const [launches, setLaunches] = useState<Record<string, LaunchState>>({});
   const [sessions, setSessions] = useState<SessionStatus>({ entries: [], currentId: '', error: '', canCorrect: false });
@@ -632,16 +611,37 @@ function LibraryApp() {
   const available = candidates.filter(game => !game.imported);
   const ready = !!info && !loading;
 
+  const runningSpotlight = useMemo(
+    () => visible.find(game => runningIds.has(game.id)) ?? null,
+    [visible, runningIds],
+  );
   const ambientTarget = activeGame
     ?? games.find(game => game.id === hoveredGameId)
-    ?? games.find(game => runningIds.has(game.id))
+    ?? runningSpotlight
     ?? visible[0]
     ?? null;
-  const ambientRgb = useAmbientRgb(ambientTarget);
+  const ambientPalette = useAmbientPalette(ambientTarget);
 
   useEffect(() => {
-    shellRef.current?.style.setProperty('--ambient-rgb', ambientRgb);
-  }, [ambientRgb]);
+    shellRef.current?.style.setProperty('--ambient-rgb', ambientPalette.primary);
+    shellRef.current?.style.setProperty('--ambient-rgb-2', ambientPalette.secondary);
+  }, [ambientPalette.primary, ambientPalette.secondary]);
+
+  function openTheater(game: GameEntry) {
+    flushSync(() => setTransitionGameId(game.id));
+    transitionTheater(() => {
+      setPage('library');
+      setActiveGame(game);
+    });
+  }
+
+  function closeTheater(game: GameEntry) {
+    restoreFocusGame.current = game.name;
+    transitionTheater(() => {
+      setTransitionGameId(game.id);
+      setActiveGame(null);
+    });
+  }
 
   function chooseSuggestion(game: GameEntry) {
     setSearch(game.name);
@@ -709,6 +709,7 @@ function LibraryApp() {
 
   return <div ref={shellRef} className={'app-shell' + (showOnboarding ? ' is-onboarding' : '')} data-host-state={loading ? 'loading' : info ? 'ready' : 'error'}>
     <div className="ambient-backdrop" aria-hidden="true" />
+    <div className="ambient-grain" aria-hidden="true" />
 
     <header className="topbar">
       <div className="topbar-brand">
@@ -770,22 +771,13 @@ function LibraryApp() {
 
         <div className="window-controls" role="group" aria-label="窗口操作">
           <button type="button" aria-label="最小化" title="最小化" onClick={() => { void callHost('window.minimize').catch(reason => setError(errorText(reason))); }}>
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M1.5 6.5h9" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" />
-            </svg>
+            <Minus size={14} strokeWidth={1.65} aria-hidden="true" />
           </button>
           <button type="button" aria-label={maximized ? '还原窗口' : '最大化'} title={maximized ? '还原窗口' : '最大化'} onClick={() => { void callHost('window.toggleMaximize').catch(reason => setError(errorText(reason))); }}>
-            {maximized ? <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <rect x="1.75" y="3.75" width="6.5" height="6.5" rx="1.25" stroke="currentColor" strokeWidth="1.15" />
-              <path d="M3.75 3.75V2.75a1 1 0 0 1 1-1h4.5a1 1 0 0 1 1 1v4.5a1 1 0 0 1-1 1h-1" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" />
-            </svg> : <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <rect x="2" y="2" width="8" height="8" rx="1.5" stroke="currentColor" strokeWidth="1.15" />
-            </svg>}
+            {maximized ? <Copy size={12} strokeWidth={1.65} aria-hidden="true" /> : <Square size={12} strokeWidth={1.65} aria-hidden="true" />}
           </button>
           <button type="button" className="window-close" aria-label="关闭窗口" title="关闭窗口" onClick={() => { void callHost('window.close').catch(reason => setError(errorText(reason))); }}>
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2.25 2.25l7.5 7.5M9.75 2.25l-7.5 7.5" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" />
-            </svg>
+            <X size={14} strokeWidth={1.65} aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -812,7 +804,7 @@ function LibraryApp() {
         steamElevated={!!sessions.steamElevated}
         relaunchingElevated={relaunchingElevated}
         onRelaunchElevated={() => { void relaunchElevated(); }}
-        onBack={() => { restoreFocusGame.current = activeGame.name; setActiveGame(null); }}
+        onBack={() => closeTheater(activeGame)}
         onOpen={() => { void openGame(activeGame); }}
         onAction={action => { void manageGame(activeGame, action); }}
       /> : <>
@@ -826,10 +818,10 @@ function LibraryApp() {
         <header className="library-header">
           <div className="library-heading">
             <h1>游戏库</h1>
-            {ready && games.length > 0 && <span className="library-summary">{visible.length} 款游戏</span>}
-            {runningIds.size > 0 && <span className="library-running-pill"><span className="live-dot" />{runningIds.size} 款运行中</span>}
-            {refreshing ? <span className="metadata-progress" role="status"><LoaderCircle size={13} className="spin" />正在同步封面与名称</span> :
-              metadataFailed && <button type="button" className="metadata-progress metadata-retry" title="部分游戏封面暂未同步，点击重试" onClick={() => { setMetadataFailed(false); setRefreshing(true); void callHost('library.refreshSteam').catch(() => { setRefreshing(false); setMetadataFailed(true); }); }}><CircleAlert size={13} />部分资料未同步，点击重试</button>}
+            {ready && games.length > 0 && <span className="library-summary">{visible.length} 款</span>}
+            {runningIds.size > 0 && <span className="library-running-pill"><span className="live-dot" />{runningIds.size} 运行中</span>}
+            {refreshing ? <span className="metadata-progress" role="status"><LoaderCircle size={13} className="spin" />同步资料中</span> :
+              metadataFailed && <button type="button" className="metadata-progress metadata-retry" title="部分游戏封面暂未同步，点击重试" onClick={() => { setMetadataFailed(false); setRefreshing(true); void callHost('library.refreshSteam').catch(() => { setRefreshing(false); setMetadataFailed(true); }); }}><CircleAlert size={13} />重试同步</button>}
           </div>
         </header>
 
@@ -838,17 +830,34 @@ function LibraryApp() {
           <div className="privilege-banner-body">
             <strong>
               {mismatchGames.length > 0
-                ? `检测到「${mismatchGames[0].name}」${mismatchGames.length > 1 ? `等 ${mismatchGames.length} 款游戏` : ''}正以管理员权限运行，悬浮入口暂无法显示`
-                : '检测到当前 Steam 正以管理员权限运行，由其启动的游戏将无法显示悬浮入口'}
+                ? `「${mismatchGames[0].name}」${mismatchGames.length > 1 ? `等 ${mismatchGames.length} 款游戏` : ''}正以管理员运行，悬浮入口暂无法显示`
+                : 'Steam 正以管理员运行，由其启动的游戏将无法显示悬浮入口'}
             </strong>
-            <p>
-              优先建议以普通权限重启 Steam／游戏（DX11／DX12／Vulkan 全部可用）；如因加速器或游戏本身必须管理员运行，也可临时以管理员身份重启 Xin GameMate（支持 DX11／DX12，提权运行的 Vulkan 游戏受系统限制仍需普通权限）。
-            </p>
+            <p>建议以普通权限重启游戏；若必须提权运行，可临时以管理员身份重启本软件（支持 DX11／DX12）。</p>
           </div>
           <div className="privilege-banner-actions">
             <button type="button" className="primary-button" disabled={relaunchingElevated} onClick={() => { void relaunchElevated(); }}>
               {relaunchingElevated ? <LoaderCircle size={14} className="spin" /> : <ShieldAlert size={14} />}
               <span>{relaunchingElevated ? '等待授权…' : '以管理员身份重启'}</span>
+            </button>
+          </div>
+        </section>}
+
+        {ready && runningSpotlight && preferences.view === 'grid' && !normalizedSearch && <section className="running-stage" aria-label="正在游玩">
+          <div className="running-stage-art" onClick={() => openTheater(runningSpotlight)}>
+            <GameArtwork game={runningSpotlight} showFallbackName={false} />
+          </div>
+          <div className="running-stage-info">
+            <div className="running-stage-meta">
+              <span className="running-badge"><span className="live-dot" />正在运行</span>
+              <span className="game-source">{sourceName(runningSpotlight.source)}</span>
+            </div>
+            <button type="button" className="running-stage-title" onClick={() => openTheater(runningSpotlight)}>{runningSpotlight.name}</button>
+          </div>
+          <div className="running-stage-actions">
+            <button type="button" className="secondary-button" onClick={() => openTheater(runningSpotlight)}>
+              <span>剧场与记录</span>
+              <ArrowRight size={14} />
             </button>
           </div>
         </section>}
@@ -886,9 +895,10 @@ function LibraryApp() {
                 accessStatus={accessByGame.get(game.id) ?? 'ok'}
                 opening={opening}
                 disabled={opening}
+                transitionActive={transitionGameId === game.id}
                 onFocusGame={() => setHoveredGameId(game.id)}
                 onOpen={() => { void openGame(game); }}
-                onDetails={() => setActiveGame(game)}
+                onDetails={() => openTheater(game)}
                 onAction={action => { void manageGame(game, action); }} />;
             })}
           </section>}
@@ -901,7 +911,7 @@ function LibraryApp() {
             <div className="setting-row">
               <div><label htmlFor="main-theme">主界面主题</label></div>
               <PreferenceSelect id="main-theme" value={uiPrefs.mainTheme} disabled={false} onChange={value => updateUiPreferences({ mainTheme: value as MainThemeMode })}>
-                <option value="dark">深色（默认）</option>
+                <option value="dark">深色</option>
                 <option value="light">浅色</option>
                 <option value="system">跟随系统</option>
               </PreferenceSelect>
@@ -909,7 +919,7 @@ function LibraryApp() {
             <div className="setting-row">
               <div><label htmlFor="companion-theme">伴侣窗口主题</label></div>
               <PreferenceSelect id="companion-theme" value={uiPrefs.companionTheme} disabled={false} onChange={value => updateUiPreferences({ companionTheme: value as CompanionThemeMode })}>
-                <option value="dark">深色（默认）</option>
+                <option value="dark">深色</option>
                 <option value="light">浅色</option>
                 <option value="follow">跟随主界面</option>
               </PreferenceSelect>
@@ -945,11 +955,11 @@ function LibraryApp() {
           <div className="settings-list">
             <div className="setting-row">
               <div>
-                <label>{hostElevated ? '当前运行在管理员模式（仅限本次会话）' : '当前运行在普通用户权限（默认推荐）'}</label>
+                <label>{hostElevated ? '管理员模式（仅限本次会话）' : '普通用户权限'}</label>
                 <p>
                   {hostElevated
-                    ? '当前支持已提权及普通权限的 DX11／DX12 游戏；提权运行的 Vulkan 游戏受系统安全机制限制仍需以普通权限运行。彻底退出软件后，下次正常启动会自动恢复普通权限。'
-                    : '优先建议以普通权限运行 Steam 与游戏（DX11／DX12／Vulkan 全部可用）。如使用加速器以管理员拉起 Steam 或游戏必须提权运行，可临时以管理员身份重启本软件（支持 DX11／DX12，不修改快捷方式）。'}
+                    ? '支持已提权及普通权限的 DX11／DX12 游戏；彻底退出后下次启动恢复普通权限。'
+                    : '普通权限支持全部图形接口；仅当游戏必须以管理员运行时临时提权。'}
                 </p>
               </div>
               {hostElevated ? (
@@ -968,10 +978,7 @@ function LibraryApp() {
           <h2>使用引导</h2>
           <div className="settings-list">
             <div className="setting-row">
-              <div>
-                <label>首次使用引导</label>
-                <p>再次体验导入游戏与游戏内伴侣交互演示</p>
-              </div>
+              <div><label>首次使用引导</label></div>
               <button type="button" className="secondary-button" disabled={!ready} onClick={() => setShowOnboarding(true)}>重温引导</button>
             </div>
           </div>
@@ -1016,6 +1023,7 @@ function LibraryApp() {
       </div>}
     </main>}
 
+    {!showOnboarding && <div className="bottom-dock-scrim" aria-hidden="true" />}
     {!showOnboarding && <nav className="bottom-dock" aria-label="主导航">
       <button type="button" className="dock-item dock-primary" title="添加游戏" disabled={!ready || busy} onClick={startAdding}>
         <Plus size={16} /><span>添加游戏</span>
@@ -1064,7 +1072,7 @@ function LibraryApp() {
       runningIds={runningIds}
       view={preferences.view}
       onClose={() => setPaletteOpen(false)}
-      onSelectGame={game => { setPage('library'); setActiveGame(game); }}
+      onSelectGame={game => openTheater(game)}
       onOpenGame={game => { void openGame(game); }}
       onScanSteam={() => { void scanSteam(); }}
       onPickManual={() => { void pickManual(); }}
@@ -1156,7 +1164,7 @@ function LibraryApp() {
       </form>
     </Modal>}
 
-    {removeGame && <Modal ref={removeModal} title="移除游戏" busy={adding} onClose={() => setRemoveGame(null)}>
+    {removeGame && <Modal ref={removeModal} title="移除游戏" busy={adding} fallbackFocusSelector='button[title="游戏库"]' onClose={() => setRemoveGame(null)}>
       <p className="remove-description">确定从游戏库移除「{removeGame.name}」吗？游戏安装文件会完整保留。</p>
       <p className="remove-source">游戏来源：{sourceName(removeGame.source)}</p>
       <div className="remove-boundaries">
@@ -1240,11 +1248,7 @@ function LibraryApp() {
 
         <div className="update-policy-note">
           <ShieldCheck size={14} aria-hidden="true" />
-          <p>
-            本机已安装时将默认执行覆盖升级，完整保留游戏库、待办备忘、AI 对话与模型配置（绝不影响游戏本体或存档）；
-            如跨大版本或变更安装路径需先卸载旧版，安装程序会在执行前提醒，您可随时取消。
-            {!update.installedBuild && ' 当前为便携版环境，安装后仍会自动沿用现有用户资料。'}
-          </p>
+          <p>覆盖升级将保留游戏库、记录与模型配置{!update.installedBuild ? '（便携版同样沿用现有资料）' : ''}。</p>
         </div>
 
         {updateDialogError && <Toast key={updateDialogError.id} tone="error" message={updateDialogError.message} onDismiss={() => setUpdateDialogError('')} />}
@@ -1520,22 +1524,22 @@ function Companion({ gameId }: { gameId: string }) {
     <button type="button" title="游戏记录" aria-current={page === 'records' ? 'page' : undefined} onClick={() => changePage('records')}><NotebookPen size={14} /><span>记录</span></button>
     <button type="button" title="攻略搜索" aria-current={page === 'search' ? 'page' : undefined} onClick={() => changePage('search')}><Compass size={14} /><span>搜索</span></button>
     <button type="button" title="AI 问答" aria-current={page === 'ai' ? 'page' : undefined} onClick={() => changePage('ai')}><Sparkles size={14} /><span>AI</span></button>
-    <button type="button" className="association-entry-button" aria-label="纠正游戏识别"
+  </nav> : null;
+
+  const windowActions = <div className="companion-window-actions">
+    {game && <button type="button" className="icon-button association-entry-button" aria-label="纠正游戏识别"
       title={session?.canCorrect ? '纠正游戏识别' : '切回游戏按 ' + toggleShortcut + ' 唤出后可纠正识别'}
       disabled={!session?.canCorrect}
       onClick={() => {
         void callHost<{ token: string }>('session.correct')
           .then(value => setSession(previous => previous ? { ...previous, associationToken: value.token } : previous))
           .catch(reason => setError(errorText(reason)));
-      }}><Link2 size={14} /></button>
-  </nav> : null;
-
-  const windowActions = <div className="companion-window-actions">
+      }}><Link2 size={14} /></button>}
     {game && <button type="button" className="icon-button companion-mode" aria-label="伴侣模式" aria-pressed={companionMode}
-      title={!overlay?.modeAvailable ? '模式快捷键不可用，请在设置中修改' : companionMode ? '返回操作模式（' + modeShortcut + '）' : '进入陪伴模式（' + modeShortcut + '）'}
+      title={!overlay?.modeAvailable ? '模式快捷键不可用，请在设置中修改' : companionMode ? '返回操作模式（' + modeShortcut + '）' : '进入陪伴模式 · 鼠标穿透游戏（' + modeShortcut + '）'}
       disabled={!overlay?.modeAvailable}
       onClick={() => { void callHost('overlay.mode', { interactive: companionMode }).catch(reason => setError(errorText(reason))); }}>
-      {companionMode ? <MousePointer2Off size={15} /> : <MousePointer2 size={15} />}
+      {companionMode ? <EyeOff size={15} /> : <Eye size={15} />}
     </button>}
     <button type="button" ref={minimize} className="icon-button" aria-label="最小化为悬浮图标" title="收起为悬浮入口"
       onClick={() => { void callHost('window.minimize').catch(reason => setError(errorText(reason))); }}>

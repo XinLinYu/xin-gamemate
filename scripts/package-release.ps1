@@ -27,6 +27,8 @@ $requiredFiles = @(
     'XinGameMate.exe',
     'XinGameMate.dll',
     'XinGameMate.Overlay.dll',
+    'XinGameMate.Overlay.x86.dll',
+    'XinGameMate.OverlayHelper.x86.exe',
     'XinGameMate.Vulkan.json',
     'libcef.dll',
     'chrome_elf.dll',
@@ -52,10 +54,14 @@ foreach ($rel in $requiredFiles) {
 $exeVer = (Get-Item -LiteralPath (Join-Path $releaseDir 'XinGameMate.exe')).VersionInfo
 $dllVer = (Get-Item -LiteralPath (Join-Path $releaseDir 'XinGameMate.dll')).VersionInfo
 $ovlVer = (Get-Item -LiteralPath (Join-Path $releaseDir 'XinGameMate.Overlay.dll')).VersionInfo
+$ovl86Ver = (Get-Item -LiteralPath (Join-Path $releaseDir 'XinGameMate.Overlay.x86.dll')).VersionInfo
+$hlp86Ver = (Get-Item -LiteralPath (Join-Path $releaseDir 'XinGameMate.OverlayHelper.x86.exe')).VersionInfo
 foreach ($pair in @(
     @{ Name = 'XinGameMate.exe'; Info = $exeVer },
     @{ Name = 'XinGameMate.dll'; Info = $dllVer },
-    @{ Name = 'XinGameMate.Overlay.dll'; Info = $ovlVer }
+    @{ Name = 'XinGameMate.Overlay.dll'; Info = $ovlVer },
+    @{ Name = 'XinGameMate.Overlay.x86.dll'; Info = $ovl86Ver },
+    @{ Name = 'XinGameMate.OverlayHelper.x86.exe'; Info = $hlp86Ver }
 )) {
     if ($pair.Info.ProductName -ne 'Xin GameMate' -or $pair.Info.ProductVersion -ne $version -or $pair.Info.CompanyName -ne 'Xinlindeyu') {
         throw "$($pair.Name) version metadata mismatch: Product='$($pair.Info.ProductName)', Version='$($pair.Info.ProductVersion)', Company='$($pair.Info.CompanyName)'"

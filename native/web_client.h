@@ -14,6 +14,7 @@ struct WebState;
 inline constexpr char kGuideSessionKey[] = "browser.guide-session";
 inline constexpr char kGuideWebZoomKey[] = "guideWebZoomPercent";
 inline constexpr char kGuideWebZoomVersionKey[] = "guideWebZoomVersion";
+inline constexpr char kGuideWebViewModeKey[] = "guideWebViewMode";
 inline constexpr int kLegacyDefaultGuideZoomPercent = 90;
 inline constexpr int kDefaultGuideZoomPercent = 100;
 inline constexpr int kMinGuideZoomPercent = 60;
@@ -50,7 +51,7 @@ class GuideBrowser {
     CefRefPtr<CefBrowser> browser;
     std::shared_ptr<WebState> state;
     bool restoring = false;
-    bool desktop_mode = false;
+    bool applied_desktop_mode = true;
   };
   struct Session {
     std::vector<Tab> tabs;
@@ -65,9 +66,10 @@ class GuideBrowser {
   void Save(const std::string& id, Session& session);
   void ApplyZoomToAllTabs();
   void ApplyViewMode(CefRefPtr<CefBrowser> browser, bool desktop_mode);
-  void ToggleActiveTabViewMode();
+  void SyncTabViewMode(Tab& tab, bool force_reload);
+  void ToggleViewMode();
   std::string Status();
-  void OpenTab(const std::string& url, bool desktop_mode = false);
+  void OpenTab(const std::string& url);
   void CloseTab(int id);
   void CreateTab(Tab& tab);
   void Present();
@@ -85,6 +87,7 @@ class GuideBrowser {
   int next_id_ = 0;
   int presented_ = 0;
   int zoom_percent_ = kDefaultGuideZoomPercent;
+  bool desktop_mode_ = true;
   bool companion_visible_ = false, page_visible_ = false, input_blocked_ = false;
   bool quitting_ = false;
 };

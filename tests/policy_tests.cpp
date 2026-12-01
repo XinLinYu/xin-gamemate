@@ -1,4 +1,5 @@
 #include <iostream>
+#include "compatibility.h"
 #include "policy.h"
 
 int main() {
@@ -81,6 +82,62 @@ int main() {
   for (const char* method : {"", "shell.exec", "file.read", "app.openPath", "app.relaunch", "app.runAs", "window.hide ", "window.close ", "Window.Minimize", "window.setBounds", "App.Info", "__proto__"}) check(!IsAllowedMethod(method), method);
   for (const char* action : {"cancel", "hide", "quit"}) check(IsCloseResponseAction(action), action);
   for (const char* action : {"", "ask", "exit", "QUIT", "quit "}) check(!IsCloseResponseAction(action), action);
+
+  // Automatic Companion Compatibility judgment & upgrade re-evaluation rules
+  {
+    const auto initial = ResolveCompatibility(std::nullopt, "1.3.0");
+    check(initial.status == "unverified", "missing compatibility record resolves to unverified");
+
+    const auto verified_raw = MergeCompatibilityObservation(
+        std::nullopt, {CompatibilityObservationKind::Presented, 12, "x64", false, "", "2026-12-01"}, "1.3.0");
+    check(verified_raw.has_value(), "successful presentation persists verified compatibility");
+    const auto resolved_v = ResolveCompatibility(verified_raw, "1.3.0");
+    check(resolved_v.status == "verified" &&
+          resolved_v.conditions.find("DirectX 12") != std::string::npos &&
+          resolved_v.conditions.find("x64") != std::string::npos &&
+          resolved_v.conditions.find("2026-12-01") != std::string::npos,
+          "verified compatibility exposes real API, arch and date");
+
+    // Idempotent duplicate observation produces no redundant write
+    check(!MergeCompatibilityObservation(
+        verified_raw, {CompatibilityObservationKind::Presented, 12, "x64", false, "", "2026-12-01"}, "1.3.0").has_value(),
+        "identical verified observation is idempotent");
+
+    // Verified stays verified across app upgrades
+    check(ResolveCompatibility(verified_raw, "1.4.0").status == "verified",
+          "verified compatibility remains verified after companion upgrade");
+
+    // Non-deterministic transient errors never mark unsupported
+    for (const char* transient : {"privilege_mismatch", "vulkan_restart", "install_hooks", "render", ""}) {
+      check(!MergeCompatibilityObservation(
+          verified_raw, {CompatibilityObservationKind::DeterministicUnsupported, 0, "x64", false, transient, "2026-12-01"}, "1.3.0").has_value(),
+          "transient/recoverable failure cannot overwrite compatibility as unsupported");
+    }
+
+    // Deterministic unsupported persists and resolves accurately on same version
+    const auto unsup_raw = MergeCompatibilityObservation(
+        std::nullopt, {CompatibilityObservationKind::DeterministicUnsupported, 0, "x86", false, "unsupported_vulkan_x86", "2026-12-01"}, "1.3.0");
+    check(unsup_raw.has_value(), "deterministic 32-bit Vulkan incompatibility persists");
+    const auto resolved_u = ResolveCompatibility(unsup_raw, "1.3.0");
+    check(resolved_u.status == "unsupported" && resolved_u.reason.find("32 位 Vulkan") != std::string::npos,
+          "deterministic unsupported shows specific reason on same version");
+
+    // App upgrade automatically resets old unsupported back to unverified
+    const auto upgraded_u = ResolveCompatibility(unsup_raw, "1.4.0");
+    check(upgraded_u.status == "unverified" && upgraded_u.reason.find("新版本") != std::string::npos,
+          "old unsupported verdict automatically resets to unverified on newer app version");
+
+    // Subsequent successful presentation overrides unsupported back to verified (never locks out)
+    const auto recovered = MergeCompatibilityObservation(
+        unsup_raw, {CompatibilityObservationKind::Presented, 9, "x86", true, "", "2026-12-02"}, "1.3.0");
+    check(recovered.has_value(), "successful presentation overrides prior unsupported");
+    const auto resolved_rec = ResolveCompatibility(recovered, "1.3.0");
+    check(resolved_rec.status == "verified" &&
+          resolved_rec.conditions.find("DirectX 9") != std::string::npos &&
+          resolved_rec.conditions.find("管理员模式") != std::string::npos,
+          "recovered compatibility records D3D9 x86 and elevated mode accurately");
+  }
+
   std::cout << checked << " policy checks, " << failed << " failures\n";
   return failed ? 1 : 0;
 }

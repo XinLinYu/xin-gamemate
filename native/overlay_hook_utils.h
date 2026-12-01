@@ -49,6 +49,13 @@ inline void* StepJumpTarget(void* target) {
     const auto* slot = reinterpret_cast<const void* const*>(addr + 6 + static_cast<intptr_t>(disp));
     if (IsReadableMemory(slot, sizeof(void*))) return const_cast<void*>(*slot);
   }
+#elif defined(_M_IX86) || defined(__i386__)
+  if (bytes[0] == 0xFF && bytes[1] == 0x25 && IsExecutableCode(target, 6)) {
+    uint32_t abs_addr = 0;
+    std::memcpy(&abs_addr, bytes + 2, sizeof(abs_addr));
+    const auto* slot = reinterpret_cast<const void* const*>(static_cast<uintptr_t>(abs_addr));
+    if (IsReadableMemory(slot, sizeof(void*))) return const_cast<void*>(*slot);
+  }
 #endif
   return nullptr;
 }

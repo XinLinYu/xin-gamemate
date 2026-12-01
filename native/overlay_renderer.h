@@ -83,5 +83,6 @@ class Renderer {
   LONG candidate_frame_ = -1;
   UINT candidate_dpi_ = 0;
   int candidate_width_ = 0, candidate_height_ = 0;
+  bool candidate_light_ = false;
 };
 }

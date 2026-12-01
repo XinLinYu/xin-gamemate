@@ -29,20 +29,25 @@ function ShortcutRow({ label, value, loaded, available, error, disabled, save }:
   const display = draft ?? value;
   const dirty = draft !== null && draft !== value;
   const invalid = loaded && !available;
+  const helpText = listening
+    ? '按下新组合键，Esc 取消'
+    : dirty
+      ? '当前：' + value
+      : invalid
+        ? (error || '快捷键可能被占用，请更换或重试')
+        : '';
+
   return <div className="setting-row shortcut-row">
     <div>
       <label htmlFor={id}>
         {label}
-        {loaded && available && !dirty && <span className="setting-status-ok">已生效</span>}
         {invalid && <span className="setting-status-err">未生效</span>}
       </label>
-      <p id={id + '-help'}>
-        {listening ? '按下新组合键，按 Esc 取消' : dirty ? '当前生效：' + value : invalid ? (error || '快捷键可能被其他软件占用，请更换或重试') : '点击右侧键帽录入新组合'}
-      </p>
+      {helpText && <p id={id + '-help'}>{helpText}</p>}
     </div>
     <div className="shortcut-editor">
-      <div className={'keycap-field' + (listening ? ' is-listening' : '') + (invalid ? ' is-invalid' : '')}>
-        <input id={id} aria-describedby={id + '-help'} aria-invalid={invalid || undefined} readOnly value={display} disabled={disabled || saving}
+      <div className={'keycap-field' + (listening ? ' is-listening' : '') + (invalid ? ' is-invalid' : '')} title="点击录入新组合键">
+        <input id={id} aria-describedby={helpText ? id + '-help' : undefined} aria-invalid={invalid || undefined} readOnly value={display} disabled={disabled || saving}
           onFocus={() => setListening(true)} onBlur={() => setListening(false)}
           onKeyDown={event => {
             if (event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey) return;

@@ -4,6 +4,7 @@
 #include <memory>
 #include <map>
 #include <set>
+#include "compatibility.h"
 #include "game_sessions.h"
 #include "include/cef_app.h"
 #include "include/cef_thread.h"
@@ -119,7 +120,10 @@ class ShellApp final : public CefApp,
   void CollapseCompanion(bool collapsed);
   void TrayCompanion(const std::string& action);
   void NotifyPrivilegeMismatch(const std::string& entry_id, DWORD pid);
+  void NotifyVulkanRestart(const std::string& entry_id, DWORD pid);
+  void RecordGameCompatibility(const std::string& entry_id, const CompatibilityObservation& obs);
   std::set<std::pair<std::string, DWORD>> privilege_notified_;
+  std::set<std::pair<std::string, DWORD>> vulkan_restart_notified_;
   CefRefPtr<CefMessageRouterRendererSide> renderer_router_;
   std::set<int> trusted_browsers_;
   IMPLEMENT_REFCOUNTING(ShellApp);

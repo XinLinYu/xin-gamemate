@@ -73,6 +73,7 @@ struct Frame {
   Texture texture;
   VkDescriptorSet descriptor = VK_NULL_HANDLE;
   int width = 0, height = 0; LONG generation = -1, recorded_generation = -1, candidate_generation = -2, recorded_candidate_generation = -2;
+  bool candidate_light = false;
 };
 struct Vertex { float x, y, u, v; uint32_t color; };
 struct Swap {
@@ -198,6 +199,8 @@ struct Swap {
     if (!ValidSize(browser_width, browser_height)) { InterlockedExchange(&shared.frame_lock, 0); return false; }
     const int width = std::max({browser_width, candidate_width, kCursorSize * kCursorCount}), height = browser_height + candidate_height + kCursorSize;
     const LONG generation = Read(shared.frame_number);
+    const bool candidate_light = Read(shared.ime_light_theme) != 0;
+    const bool candidate_theme_changed = candidate_width > 0 && candidate_height > 0 && f.candidate_light != candidate_light;
     const bool resized = f.width != width || f.height != height;
     try {
       if (resized) {
@@ -220,11 +223,12 @@ struct Swap {
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; write.dstSet = f.descriptor; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.pImageInfo = &texture; d.UpdateDescriptorSets(d.handle, 1, &write, 0, nullptr);
         f.width = width; f.height = height; f.generation = -1; f.candidate_generation = -2;
       }
-      if (f.generation != generation || f.candidate_generation != candidate_generation) {
+      if (f.generation != generation || f.candidate_generation != candidate_generation || candidate_theme_changed) {
         for (int row = 0; row < browser_height; ++row) std::memcpy(static_cast<unsigned char*>(f.mapped) + static_cast<size_t>(row) * width * 4, shared.pixels + static_cast<size_t>(row) * browser_width * 4, static_cast<size_t>(browser_width) * 4);
         if (candidate_width > 0 && candidate_height > 0) {
-          const auto bitmap = CandidateBitmap(candidates, dpi, candidate_width, candidate_height); if (bitmap.empty()) throw VK_ERROR_OUT_OF_HOST_MEMORY;
+          const auto bitmap = CandidateBitmap(candidates, dpi, candidate_width, candidate_height, candidate_light); if (bitmap.empty()) throw VK_ERROR_OUT_OF_HOST_MEMORY;
           for (int row = 0; row < candidate_height; ++row) std::memcpy(static_cast<unsigned char*>(f.mapped) + static_cast<size_t>(browser_height + row) * width * 4, bitmap.data() + static_cast<size_t>(row) * candidate_width * 4, static_cast<size_t>(candidate_width) * 4);
+          f.candidate_light = candidate_light;
         }
         for (int kind = 0; kind < kCursorCount; ++kind) {
           auto* dst = static_cast<unsigned char*>(f.mapped) +
@@ -234,7 +238,7 @@ struct Swap {
       }
     } catch (...) { InterlockedExchange(&shared.frame_lock, 0); throw; }
     InterlockedExchange(&shared.frame_lock, 0);
-    const bool upload = f.generation != generation || f.candidate_generation != candidate_generation;
+    const bool upload = f.generation != generation || f.candidate_generation != candidate_generation || candidate_theme_changed;
     f.recorded_generation = generation;
     f.recorded_candidate_generation = candidate_generation;
     const float left = static_cast<float>(shared.left), top = static_cast<float>(shared.top);

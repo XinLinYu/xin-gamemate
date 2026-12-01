@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, ChevronDown, Globe, LoaderCircle, Minus, Monitor, Plus, RotateCw, Search, Smartphone, X } from 'lucide-react';
 import { callHost, HostError } from './host';
@@ -37,11 +37,33 @@ export function CompanionBrowser({
   const [source, setSource] = useState('baidu');
   const [state, setState] = useState<BrowserState | null>(null);
   const [error, setError] = useState('');
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const zoomPopoverId = useId();
+  const zoomTrigger = useRef<HTMLButtonElement>(null);
+  const zoomPopover = useRef<HTMLDivElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const tabStrip = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const focusAfterClose = useRef(false);
   const ready = state?.ready ?? false;
+
+  useLayoutEffect(() => {
+    if (!zoomMenuOpen || !zoomPopover.current || !zoomTrigger.current) return;
+    const pop = zoomPopover.current;
+    const positionPopover = () => {
+      const rect = zoomTrigger.current?.getBoundingClientRect();
+      if (!rect) return;
+      pop.style.left = Math.max(8, Math.min(rect.right - pop.offsetWidth, innerWidth - pop.offsetWidth - 8)) + 'px';
+      pop.style.top = Math.max(8, Math.min(rect.bottom + 6, innerHeight - pop.offsetHeight - 8)) + 'px';
+    };
+    positionPopover();
+    window.addEventListener('resize', positionPopover);
+    return () => window.removeEventListener('resize', positionPopover);
+  }, [zoomMenuOpen]);
+
+  useEffect(() => {
+    if (!active && zoomMenuOpen) zoomPopover.current?.hidePopover();
+  }, [active, zoomMenuOpen]);
 
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -143,7 +165,7 @@ export function CompanionBrowser({
   const zoomPercent = state?.zoomPercent ?? 100;
   const defaultZoomPercent = state?.defaultZoomPercent ?? 100;
   const isCustomZoom = zoomPercent !== defaultZoomPercent;
-  const desktopMode = Boolean(state?.desktopMode);
+  const desktopMode = state?.desktopMode ?? true;
 
   return <section className="companion-browser" aria-label="攻略搜索" hidden={!active}>
     <header className="companion-header">
@@ -173,16 +195,26 @@ export function CompanionBrowser({
           className={'icon-button companion-view-mode' + (desktopMode ? ' is-desktop' : '')}
           aria-label={desktopMode ? '当前为桌面版网页，点击切换移动版' : '当前为移动版网页，点击切换桌面版'}
           aria-pressed={desktopMode}
-          title={desktopMode ? '当前：桌面版网页（点击切回移动版）' : '当前：移动版网页（点击切换为桌面版）'}
-          disabled={!state?.selected}
+          title={desktopMode ? '当前：桌面版网页（点击切换为移动版）' : '当前：移动版网页（点击切回桌面版）'}
+          disabled={!state}
           onClick={() => action('toggleViewMode')}
         >
           {desktopMode ? <Monitor size={14} /> : <Smartphone size={14} />}
         </button>
         <div className={'companion-zoom-control' + (isCustomZoom ? ' is-custom' : '')} role="group" aria-label="网页缩放">
           <button type="button" className="icon-button companion-zoom-step" aria-label="缩小网页" title="缩小网页（Ctrl+-）" disabled={zoomPercent <= 60} onClick={() => action('zoomOut')}><Minus size={12} /></button>
-          <button type="button" className="companion-zoom-value" aria-label={`网页缩放 ${zoomPercent}%，点击还原默认 ${defaultZoomPercent}%`} title={isCustomZoom ? `点击还原默认缩放 ${defaultZoomPercent}%（Ctrl+0）` : `当前默认缩放 ${defaultZoomPercent}%（支持 Ctrl+滚轮调整）`} onClick={() => action('zoomReset')}>{zoomPercent}%</button>
+          <button ref={zoomTrigger} type="button" className="companion-zoom-value" popoverTarget={zoomPopoverId} aria-haspopup="dialog" aria-expanded={zoomMenuOpen}
+            aria-label={`网页缩放 ${zoomPercent}%`} title="调整网页缩放（Ctrl+滚轮 / Ctrl+± / Ctrl+0）">
+            <span>{zoomPercent}%</span>
+            <ChevronDown size={10} className="companion-zoom-caret" aria-hidden="true" />
+          </button>
           <button type="button" className="icon-button companion-zoom-step" aria-label="放大网页" title="放大网页（Ctrl++）" disabled={zoomPercent >= 150} onClick={() => action('zoomIn')}><Plus size={12} /></button>
+        </div>
+        <div id={zoomPopoverId} ref={zoomPopover} popover="auto" role="dialog" aria-label="网页缩放调节" className="companion-zoom-popover"
+          onToggle={event => setZoomMenuOpen(event.newState === 'open')}>
+          <button type="button" className="icon-button" aria-label="缩小网页" disabled={zoomPercent <= 60} onClick={() => action('zoomOut')}><Minus size={13} /></button>
+          <button type="button" className="companion-zoom-reset-btn" disabled={!isCustomZoom} title="还原默认缩放（Ctrl+0）" onClick={() => action('zoomReset')}>{zoomPercent}%</button>
+          <button type="button" className="icon-button" aria-label="放大网页" disabled={zoomPercent >= 150} onClick={() => action('zoomIn')}><Plus size={13} /></button>
         </div>
       </form>
       {windowActions}

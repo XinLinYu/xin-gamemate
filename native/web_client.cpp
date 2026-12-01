@@ -100,7 +100,7 @@ struct WebState {
   bool presented = false;
   bool suspended = true;
   bool restoring = false;
-  std::atomic<bool> desktop_mode{false};
+  std::atomic<bool> desktop_mode{true};
 };
 
 namespace {
@@ -291,6 +291,12 @@ GuideBrowser::GuideBrowser(LocalData& data, CefRefPtr<CefRequestContext> context
   } catch (const std::exception&) {
     zoom_percent_ = kDefaultGuideZoomPercent;
   }
+  try {
+    const auto saved_mode = data_.ReadPreference(kGuideWebViewModeKey, "desktop");
+    desktop_mode_ = saved_mode != "mobile";
+  } catch (const std::exception&) {
+    desktop_mode_ = true;
+  }
   if (surface_) {
     surface_->SetWebZoomHandler([this](int delta) { AdjustZoom(delta); });
   }
@@ -327,36 +333,49 @@ void GuideBrowser::ApplyViewMode(CefRefPtr<CefBrowser> browser, bool desktop_mod
   }
 }
 
-void GuideBrowser::ToggleActiveTabViewMode() {
-  auto* session = Current();
-  auto* tab = session ? Find(session->selected) : nullptr;
-  if (!tab) throw std::runtime_error("网页尚未打开。");
-  tab->desktop_mode = !tab->desktop_mode;
-  if (tab->state) tab->state->desktop_mode.store(tab->desktop_mode);
-  session->dirty = true;
-  Save(entry_, *session);
-  if (!tab->browser) {
-    CreateTab(*tab);
-    return;
-  }
-  ApplyViewMode(tab->browser, tab->desktop_mode);
-  if (tab->desktop_mode) {
-    std::string current_url = tab->url;
-    if (const auto frame = tab->browser->GetMainFrame()) {
+void GuideBrowser::SyncTabViewMode(Tab& tab, bool force_reload) {
+  if (tab.state) tab.state->desktop_mode.store(desktop_mode_);
+  if (!tab.browser) return;
+  const bool changed = tab.applied_desktop_mode != desktop_mode_;
+  if (!changed && !force_reload) return;
+  tab.applied_desktop_mode = desktop_mode_;
+  ApplyViewMode(tab.browser, desktop_mode_);
+  if (desktop_mode_) {
+    std::string current_url = tab.url;
+    if (const auto frame = tab.browser->GetMainFrame()) {
       const auto live = frame->GetURL().ToString();
       if (IsWebUrl(live)) current_url = live;
     }
     const std::string normalized = NormalizeUrlForDesktopMode(current_url);
     if (normalized != current_url && IsWebUrl(normalized)) {
-      tab->url = normalized;
-      if (tab->state) tab->state->url = normalized;
-      session->dirty = true;
-      Save(entry_, *session);
-      tab->browser->GetMainFrame()->LoadURL(normalized);
+      tab.url = normalized;
+      if (tab.state) tab.state->url = normalized;
+      if (auto* session = Current()) {
+        session->dirty = true;
+        Save(entry_, *session);
+      }
+      tab.browser->GetMainFrame()->LoadURL(normalized);
       return;
     }
   }
-  tab->browser->ReloadIgnoreCache();
+  tab.browser->ReloadIgnoreCache();
+}
+
+void GuideBrowser::ToggleViewMode() {
+  desktop_mode_ = !desktop_mode_;
+  try {
+    data_.WritePreference(kGuideWebViewModeKey, desktop_mode_ ? "desktop" : "mobile");
+  } catch (const std::exception&) {
+    Log("web.view_mode_save_failed");
+  }
+  auto* session = Current();
+  auto* tab = session ? Find(session->selected) : nullptr;
+  if (!tab) return;
+  if (!tab->browser) {
+    if (page_visible_) CreateTab(*tab);
+    return;
+  }
+  SyncTabViewMode(*tab, true);
 }
 
 void GuideBrowser::ApplyZoomToAllTabs() {
@@ -417,8 +436,7 @@ void GuideBrowser::Load(Session& session) {
         if (!tab || !IsWebUrl(tab->GetString("url").ToString())) throw std::runtime_error("攻略标签资料包含无法打开的网页。");
         const auto url = tab->GetString("url").ToString();
         const auto title = tab->GetString("title").ToString();
-        const bool desktop = tab->HasKey("desktop") && tab->GetType("desktop") == VTYPE_BOOL && tab->GetBool("desktop");
-        restored.push_back({++next_id_, url, title.empty() ? SiteName(url) : title, nullptr, nullptr, true, desktop});
+        restored.push_back({++next_id_, url, title.empty() ? SiteName(url) : title, nullptr, nullptr, true, desktop_mode_});
       }
       session.selected = selected < 0 ? 0 : restored[selected].id;
       session.tabs = std::move(restored);
@@ -439,7 +457,6 @@ void GuideBrowser::Save(const std::string& id, Session& session) {
     const auto& tab = session.tabs[i];
     auto item = CefDictionaryValue::Create();
     item->SetString("url", tab.url); item->SetString("title", tab.title);
-    item->SetBool("desktop", tab.desktop_mode);
     tabs->SetDictionary(i, item);
     if (session.selected == tab.id) selected = static_cast<int>(i);
   }
@@ -528,10 +545,15 @@ void GuideBrowser::ClosePages() {
   }
 }
 
-void GuideBrowser::OpenTab(const std::string& url, bool desktop_mode) {
+void GuideBrowser::OpenTab(const std::string& url) {
   auto* session = Current();
   if (!session || !session->loaded) throw std::runtime_error("请先恢复当前游戏的攻略标签，再打开新网页。");
-  session->tabs.push_back({++next_id_, url, SiteName(url), nullptr, nullptr, false, desktop_mode});
+  std::string target_url = url;
+  if (desktop_mode_) {
+    const std::string normalized = NormalizeUrlForDesktopMode(target_url);
+    if (IsWebUrl(normalized)) target_url = normalized;
+  }
+  session->tabs.push_back({++next_id_, target_url, SiteName(target_url), nullptr, nullptr, false, desktop_mode_});
   session->selected = next_id_;
   session->dirty = true;
   Present();
@@ -560,16 +582,24 @@ void GuideBrowser::CloseTab(int id) {
   ClosePage(browser);
   session->dirty = true;
   Save(entry_, *session);
-  if (auto* selected = Find(session->selected); page_visible_ && selected) CreateTab(*selected);
+  if (auto* selected = Find(session->selected); page_visible_ && selected) {
+    if (selected->browser) SyncTabViewMode(*selected, false);
+    else CreateTab(*selected);
+  }
 }
 
 void GuideBrowser::CreateTab(Tab& tab) {
   if (quitting_ || tab.state) return;
   if (!context_) throw std::runtime_error("内置浏览器初始化失败，请重新打开软件。");
+  if (desktop_mode_) {
+    const std::string normalized = NormalizeUrlForDesktopMode(tab.url);
+    if (normalized != tab.url && IsWebUrl(normalized)) tab.url = normalized;
+  }
+  tab.applied_desktop_mode = desktop_mode_;
   const auto id = tab.id;
   const auto state = std::make_shared<WebState>();
   state->url = tab.url; state->title = tab.title; state->restoring = tab.restoring;
-  state->desktop_mode.store(tab.desktop_mode);
+  state->desktop_mode.store(desktop_mode_);
   const auto current = [this, id, state]() -> Tab* {
     auto* found = Find(id);
     return found && found->state == state ? found : nullptr;
@@ -580,7 +610,9 @@ void GuideBrowser::CreateTab(Tab& tab) {
         found->browser = browser;
         browser->GetHost()->SetAudioMuted(true);
         browser->GetHost()->WasHidden(true);
-        ApplyViewMode(browser, found->desktop_mode);
+        found->applied_desktop_mode = desktop_mode_;
+        if (found->state) found->state->desktop_mode.store(desktop_mode_);
+        ApplyViewMode(browser, desktop_mode_);
         browser->GetHost()->SetZoomLevel(GuideZoomLevel(zoom_percent_));
         Present();
       } else ClosePage(browser);
@@ -602,10 +634,12 @@ void GuideBrowser::CreateTab(Tab& tab) {
         }
         if (persist && session->error.empty()) Save(entry_, *session);
       }
-    }, [this, current, state](const std::string& url) {
+    }, [this, current](const std::string& url) {
       if (!current() || quitting_) return;
-      try { OpenTab(url, state->desktop_mode.load()); }
-      catch (const std::exception& reason) { state->error = reason.what(); }
+      try { OpenTab(url); }
+      catch (const std::exception& reason) {
+        if (auto* found = current(); found && found->state) found->state->error = reason.what();
+      }
     }, [this]() { return zoom_percent_; },
     [this](int delta) { AdjustZoom(delta); },
     [this]() { SetZoomPercent(kDefaultGuideZoomPercent); }));
@@ -628,12 +662,12 @@ std::string GuideBrowser::Status() {
   if (session) for (size_t i = 0; i < session->tabs.size(); ++i) {
     auto item = CefDictionaryValue::Create();
     item->SetInt("id", session->tabs[i].id); item->SetString("title", session->tabs[i].title);
-    item->SetBool("desktop", session->tabs[i].desktop_mode);
+    item->SetBool("desktop", desktop_mode_);
     tabs->SetDictionary(i, item);
   }
   result->SetList("tabs", tabs);
   result->SetInt("selected", tab ? tab->id : 0);
-  result->SetBool("desktopMode", tab ? tab->desktop_mode : false);
+  result->SetBool("desktopMode", desktop_mode_);
   result->SetBool("sessionReady", session && session->loaded);
   result->SetString("storageError", session ? session->error : "");
   result->SetBool("ready", tab && tab->browser);
@@ -657,12 +691,18 @@ std::string GuideBrowser::Operation(const std::string& method, CefRefPtr<CefDict
     if (action == "show" || action == "hide") {
       page_visible_ = action == "show";
       Present();
-      if (page_visible_ && tab) CreateTab(*tab);
+      if (page_visible_ && tab) {
+        if (tab->browser) SyncTabViewMode(*tab, false);
+        else CreateTab(*tab);
+      }
     } else if (action == "retry") {
       if (session) {
         if (session->loaded) Save(entry_, *session);
         else Load(*session);
-        if (page_visible_) if (auto* selected = Find(session->selected)) CreateTab(*selected);
+        if (page_visible_) if (auto* selected = Find(session->selected)) {
+          if (selected->browser) SyncTabViewMode(*selected, false);
+          else CreateTab(*selected);
+        }
       }
     } else if (action == "close") {
       CloseTab(params->HasKey("tabId") ? params->GetInt("tabId") : session ? session->selected : 0);
@@ -673,7 +713,8 @@ std::string GuideBrowser::Operation(const std::string& method, CefRefPtr<CefDict
           Present();
           Save(entry_, *session);
         }
-        CreateTab(*selected);
+        if (selected->browser) SyncTabViewMode(*selected, false);
+        else CreateTab(*selected);
       }
     } else if (action == "zoomIn") {
       AdjustZoom(kGuideZoomStepPercent);
@@ -684,7 +725,7 @@ std::string GuideBrowser::Operation(const std::string& method, CefRefPtr<CefDict
     } else if (action == "zoomSet") {
       SetZoomPercent(params->GetInt("percent"));
     } else if (action == "toggleViewMode") {
-      ToggleActiveTabViewMode();
+      ToggleViewMode();
     } else if (!tab) {
       throw std::runtime_error("网页尚未打开。");
     } else if (action == "reload") {

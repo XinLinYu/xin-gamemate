@@ -12,8 +12,17 @@
 #include <MinHook.h>
 #include "overlay_hook_utils.h"
 #include "overlay_renderer.h"
+#include "overlay_d3d9.h"
+#include "overlay_opengl.h"
 #include "overlay_ime_candidates.h"
+#if defined(GAMEMATE_ENABLE_VULKAN)
 #include "overlay_vulkan.h"
+#else
+namespace gamemate::overlay {
+inline bool VulkanLayerLoaded() { return false; }
+inline void VulkanHostDisconnected() {}
+}
+#endif
 
 using namespace gamemate::overlay;
 using Microsoft::WRL::ComPtr;
@@ -106,9 +115,28 @@ SRWLOCK cursor_lock = SRWLOCK_INIT;
 RECT game_clip{};
 bool has_game_clip = false;
 bool cursor_borrowed = false;
+using D3D9PresentFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+using D3D9ResetFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using D3D9SwapChainPresentFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+using D3D9PresentExFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+using D3D9ResetExFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
+using WglSwapBuffersFn = BOOL (WINAPI*)(HDC);
+
 std::mutex graphics_mutex;
 Renderer renderer;
+D3D9Renderer d3d9_renderer;
+OpenGLRenderer opengl_renderer;
 thread_local unsigned vulkan_presentations = 0;
+thread_local unsigned d3d9_presentations = 0;
+thread_local unsigned opengl_presentations = 0;
+D3D9PresentFn original_d3d9_present = nullptr;
+D3D9ResetFn original_d3d9_reset = nullptr;
+D3D9SwapChainPresentFn original_d3d9_swapchain_present = nullptr;
+D3D9PresentExFn original_d3d9_present_ex = nullptr;
+D3D9ResetExFn original_d3d9_reset_ex = nullptr;
+WglSwapBuffersFn original_wgl_swap_buffers = nullptr;
+std::atomic<bool> d3d9_hooks_installed{false};
+std::atomic<bool> opengl_hook_installed{false};
 // Only a queue submitted synchronously by THIS swap chain's real Present can
 // identify an existing DX12 chain. Unrelated/last-used queues are never candidates.
 struct Presentation;
@@ -121,7 +149,8 @@ struct Presentation {
   bool ambiguous = false, target = false;
   explicit Presentation(IDXGISwapChain* value, UINT flags) : chain(value) {
     SwapChainTarget info{};
-    target = !probing_graphics && !vulkan_presentations && !(flags & DXGI_PRESENT_TEST) && ResolveSwapChainTarget(chain, target_window, info);
+    target = !probing_graphics && !vulkan_presentations && !d3d9_presentations && !opengl_presentations &&
+             !(flags & DXGI_PRESENT_TEST) && ResolveSwapChainTarget(chain, target_window, info);
     if (target) {
       if (auto* shared = shared_state.load()) InterlockedIncrement(&shared->present_calls);
       if (!PresentationQueue(chain)) chain->GetDevice(IID_PPV_ARGS(&device));
@@ -1311,10 +1340,217 @@ void ResetGraphicsHookTables() {
   present_hooks.Reset(); present_one_hooks.Reset(); resize_hooks.Reset(); resize_one_hooks.Reset();
   execute_hooks.Reset(); cmd_reset_hooks.Reset(); cmd_barrier_hooks.Reset(); cmd_enhanced_barrier_hooks.Reset();
   create_chain_hooks.Reset(); create_hwnd_hooks.Reset(); create_comp_hooks.Reset();
+  original_d3d9_present = nullptr; original_d3d9_reset = nullptr; original_d3d9_swapchain_present = nullptr;
+  original_d3d9_present_ex = nullptr; original_d3d9_reset_ex = nullptr; original_wgl_swap_buffers = nullptr;
+  d3d9_hooks_installed = false; opengl_hook_installed = false;
   AcquireSRWLockExclusive(&probed_vtables_lock);
   probed_d3d12_vtables.clear();
   ReleaseSRWLockExclusive(&probed_vtables_lock);
   ClearBarrierTracking();
+}
+
+struct CounterGuard {
+  unsigned& counter;
+  explicit CounterGuard(unsigned& c) : counter(c) { ++counter; }
+  ~CounterGuard() { --counter; }
+};
+
+void DrawD3D9Frame(IDirect3DDevice9* device, IDirect3DSwapChain9* swapchain, HWND dest_window) {
+  auto* shared = shared_state.load();
+  if (!shared || !Read(shared->alive)) return;
+  ++callbacks;
+  struct CallbackGuard { ~CallbackGuard() { --callbacks; } } cb_guard;
+  std::lock_guard lock(graphics_mutex);
+  const HRESULT hr = d3d9_renderer.Draw(device, swapchain, dest_window, *shared);
+  if (hr != S_FALSE) InterlockedIncrement(&shared->present_calls);
+  if (FAILED(hr) && hr != D3DERR_DEVICELOST && hr != D3DERR_DEVICENOTRESET) {
+    InterlockedExchange(&shared->render_error, hr);
+  }
+}
+
+HRESULT STDMETHODCALLTYPE D3D9PresentHook(IDirect3DDevice9* device, const RECT* src, const RECT* dst, HWND dest_window, const RGNDATA* dirty) {
+  if (!probing_graphics && !vulkan_presentations && !opengl_presentations && !d3d9_presentations) {
+    CounterGuard guard(d3d9_presentations);
+    DrawD3D9Frame(device, nullptr, dest_window);
+    return original_d3d9_present(device, src, dst, dest_window, dirty);
+  }
+  return original_d3d9_present(device, src, dst, dest_window, dirty);
+}
+
+HRESULT STDMETHODCALLTYPE D3D9ResetHook(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
+  if (!probing_graphics) {
+    std::lock_guard lock(graphics_mutex);
+    d3d9_renderer.Reset();
+  }
+  return original_d3d9_reset(device, params);
+}
+
+HRESULT STDMETHODCALLTYPE D3D9SwapChainPresentHook(IDirect3DSwapChain9* swapchain, const RECT* src, const RECT* dst, HWND dest_window, const RGNDATA* dirty, DWORD flags) {
+  if (!probing_graphics && !vulkan_presentations && !opengl_presentations && !d3d9_presentations) {
+    CounterGuard guard(d3d9_presentations);
+    ComPtr<IDirect3DDevice9> device;
+    if (swapchain && SUCCEEDED(swapchain->GetDevice(&device)) && device) {
+      DrawD3D9Frame(device.Get(), swapchain, dest_window);
+    }
+    return original_d3d9_swapchain_present(swapchain, src, dst, dest_window, dirty, flags);
+  }
+  return original_d3d9_swapchain_present(swapchain, src, dst, dest_window, dirty, flags);
+}
+
+HRESULT STDMETHODCALLTYPE D3D9PresentExHook(IDirect3DDevice9Ex* device, const RECT* src, const RECT* dst, HWND dest_window, const RGNDATA* dirty, DWORD flags) {
+  if (!probing_graphics && !vulkan_presentations && !opengl_presentations && !d3d9_presentations) {
+    CounterGuard guard(d3d9_presentations);
+    DrawD3D9Frame(device, nullptr, dest_window);
+    return original_d3d9_present_ex(device, src, dst, dest_window, dirty, flags);
+  }
+  return original_d3d9_present_ex(device, src, dst, dest_window, dirty, flags);
+}
+
+HRESULT STDMETHODCALLTYPE D3D9ResetExHook(IDirect3DDevice9Ex* device, D3DPRESENT_PARAMETERS* params, D3DDISPLAYMODEEX* fullscreen_mode) {
+  if (!probing_graphics) {
+    std::lock_guard lock(graphics_mutex);
+    d3d9_renderer.Reset();
+  }
+  return original_d3d9_reset_ex(device, params, fullscreen_mode);
+}
+
+BOOL WINAPI WglSwapBuffersHook(HDC dc) {
+  if (!probing_graphics && !vulkan_presentations && !d3d9_presentations && !opengl_presentations) {
+    CounterGuard guard(opengl_presentations);
+    if (auto* shared = shared_state.load(); shared && Read(shared->alive)) {
+      const HWND win = WindowFromDC(dc);
+      if (win && (win == target_window || GetAncestor(win, GA_ROOT) == target_window) && wglGetCurrentContext()) {
+        ++callbacks;
+        struct CallbackGuard { ~CallbackGuard() { --callbacks; } } cb_guard;
+        InterlockedIncrement(&shared->present_calls);
+        std::lock_guard lock(graphics_mutex);
+        opengl_renderer.Draw(dc, *shared);
+      }
+    }
+    return original_wgl_swap_buffers(dc);
+  }
+  return original_wgl_swap_buffers(dc);
+}
+
+void EnsureOpenGLHook(bool enable_immediately) {
+  if (opengl_hook_installed.load()) return;
+  HMODULE opengl = GetModuleHandleW(L"opengl32.dll");
+  if (!opengl) return;
+  void* swap_fn = reinterpret_cast<void*>(GetProcAddress(opengl, "wglSwapBuffers"));
+  if (!swap_fn) return;
+  std::lock_guard install_lock(hook_install_mutex);
+  if (opengl_hook_installed.load()) return;
+  void* installed = nullptr;
+  if (CreateHookSafe(swap_fn, reinterpret_cast<void*>(WglSwapBuffersHook),
+                     reinterpret_cast<void**>(&original_wgl_swap_buffers), &installed, false)) {
+    if (enable_immediately && installed) {
+      auto* shared = shared_state.load();
+      if (!shared || !Read(shared->alive)) return;
+      MH_EnableHook(installed);
+    }
+    opengl_hook_installed = true;
+  }
+}
+
+void EnsureD3D9Hooks(bool enable_immediately) {
+  if (d3d9_hooks_installed.load()) return;
+  HMODULE d3d9 = GetModuleHandleW(L"d3d9.dll");
+  if (!d3d9) return;
+  std::lock_guard install_lock(hook_install_mutex);
+  if (d3d9_hooks_installed.load()) return;
+
+  void* reset_fn = nullptr;
+  void* present_fn = nullptr;
+  void* swapchain_present_fn = nullptr;
+  void* present_ex_fn = nullptr;
+  void* reset_ex_fn = nullptr;
+  {
+    ProbeScope probe;
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{}; wc.hInstance = instance; wc.lpszClassName = L"XinGameMate.D3D9Probe"; wc.lpfnWndProc = DefWindowProcW;
+    RegisterClassW(&wc);
+    HWND window = CreateWindowW(wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, instance, nullptr);
+    if (window) {
+      D3DPRESENT_PARAMETERS pp{};
+      pp.Windowed = TRUE;
+      pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+      pp.hDeviceWindow = window;
+      pp.BackBufferFormat = D3DFMT_UNKNOWN;
+      pp.BackBufferWidth = 64;
+      pp.BackBufferHeight = 64;
+
+      using Create9ExFn = HRESULT (WINAPI*)(UINT, IDirect3D9Ex**);
+      using Create9Fn = IDirect3D9* (WINAPI*)(UINT);
+      if (const auto create_ex = reinterpret_cast<Create9ExFn>(GetProcAddress(d3d9, "Direct3DCreate9Ex"))) {
+        ComPtr<IDirect3D9Ex> d3d_ex;
+        ComPtr<IDirect3DDevice9Ex> dev_ex;
+        if (SUCCEEDED(create_ex(D3D_SDK_VERSION, &d3d_ex)) && d3d_ex) {
+          HRESULT hr = d3d_ex->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                              D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, nullptr, &dev_ex);
+          if (FAILED(hr)) {
+            hr = d3d_ex->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, nullptr, &dev_ex);
+          }
+          if (SUCCEEDED(hr) && dev_ex) {
+            auto** table = *reinterpret_cast<void***>(dev_ex.Get());
+            reset_fn = table[16];
+            present_fn = table[17];
+            present_ex_fn = table[121];
+            reset_ex_fn = table[132];
+            ComPtr<IDirect3DSwapChain9> sc;
+            if (SUCCEEDED(dev_ex->GetSwapChain(0, &sc)) && sc) {
+              swapchain_present_fn = (*reinterpret_cast<void***>(sc.Get()))[3];
+            }
+          }
+        }
+      }
+      if (!present_fn) {
+        if (const auto create9 = reinterpret_cast<Create9Fn>(GetProcAddress(d3d9, "Direct3DCreate9"))) {
+          ComPtr<IDirect3D9> d3d;
+          d3d.Attach(create9(D3D_SDK_VERSION));
+          ComPtr<IDirect3DDevice9> dev;
+          if (d3d) {
+            HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                           D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, &dev);
+            if (FAILED(hr)) {
+              hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                     D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, &dev);
+            }
+            if (SUCCEEDED(hr) && dev) {
+              auto** table = *reinterpret_cast<void***>(dev.Get());
+              reset_fn = table[16];
+              present_fn = table[17];
+              ComPtr<IDirect3DSwapChain9> sc;
+              if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
+                swapchain_present_fn = (*reinterpret_cast<void***>(sc.Get()))[3];
+              }
+            }
+          }
+        }
+      }
+      DestroyWindow(window);
+      UnregisterClassW(wc.lpszClassName, instance);
+    }
+  }
+
+  std::vector<void*> newly_installed;
+  auto install_one = [&](void* target, void* detour, void** orig) {
+    void* actual = nullptr;
+    if (target && CreateHookSafe(target, detour, orig, &actual, false) && actual) {
+      newly_installed.push_back(actual);
+    }
+  };
+  install_one(reset_fn, reinterpret_cast<void*>(D3D9ResetHook), reinterpret_cast<void**>(&original_d3d9_reset));
+  install_one(present_fn, reinterpret_cast<void*>(D3D9PresentHook), reinterpret_cast<void**>(&original_d3d9_present));
+  install_one(swapchain_present_fn, reinterpret_cast<void*>(D3D9SwapChainPresentHook), reinterpret_cast<void**>(&original_d3d9_swapchain_present));
+  install_one(present_ex_fn, reinterpret_cast<void*>(D3D9PresentExHook), reinterpret_cast<void**>(&original_d3d9_present_ex));
+  install_one(reset_ex_fn, reinterpret_cast<void*>(D3D9ResetExHook), reinterpret_cast<void**>(&original_d3d9_reset_ex));
+  if (enable_immediately) {
+    auto* shared = shared_state.load();
+    if (!shared || !Read(shared->alive)) return;
+    for (void* target : newly_installed) MH_EnableHook(target);
+  }
+  if (present_fn || present_ex_fn || swapchain_present_fn) d3d9_hooks_installed = true;
 }
 void HookSwapChainVtable(IDXGISwapChain* chain, bool record_error) {
   if (!chain) return;
@@ -1454,12 +1690,14 @@ bool InstallGraphics() {
   }
   queue.Reset(); device12.Reset(); factory2.Reset(); factory1.Reset();
   DestroyWindow(window); UnregisterClassW(wc.lpszClassName, instance);
-  return present_hooks.count > 0 || present_one_hooks.count > 0;
+  EnsureD3D9Hooks(false);
+  EnsureOpenGLHook(false);
+  return present_hooks.count > 0 || present_one_hooks.count > 0 || d3d9_hooks_installed.load() || opengl_hook_installed.load();
 }
 }
 
 namespace gamemate::overlay {
-Shared* BeginVulkanFrame() { ++callbacks; return presentation && presentation->target ? nullptr : shared_state.load(); }
+Shared* BeginVulkanFrame() { ++callbacks; return (presentation && presentation->target) || d3d9_presentations || opengl_presentations ? nullptr : shared_state.load(); }
 void EndVulkanFrame() { --callbacks; }
 void BeginVulkanPresentation() { ++vulkan_presentations; }
 void EndVulkanPresentation() { --vulkan_presentations; }
@@ -1478,7 +1716,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
     InterlockedExchange(&shared->error, ERROR_BUSY); InterlockedExchange(&shared->ready, -1);
     UnmapViewOfFile(shared); CloseHandle(mapping); running = false; return ERROR_BUSY;
   }
-  target_window = reinterpret_cast<HWND>(shared->target_window);
+  target_window = UnpackHwnd(shared->target_window);
   InterlockedExchange(&shared->vulkan_runtime, GetModuleHandleW(L"vulkan-1.dll") ? 1 : 0);
   InterlockedExchange(&shared->vulkan_layer, VulkanLayerLoaded() ? 1 : 0);
   retained_subclass = false;
@@ -1538,7 +1776,14 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   bool previous_interaction = false, previous_cursor = false, previous_expanded = false, previous_ime = false;
   LONG previous_ime_x = -1, previous_ime_y = -1;
   ResetHotkeyLatches();
+  unsigned runtime_probe_ticks = 0;
   while (ok && Read(shared->alive) && IsWindow(target_window) && WaitForSingleObject(host, 0) == WAIT_TIMEOUT) {
+    if (!Read(shared->presents) && (++runtime_probe_ticks % 20 == 0)) {
+      InterlockedExchange(&shared->vulkan_runtime, GetModuleHandleW(L"vulkan-1.dll") ? 1 : 0);
+      InterlockedExchange(&shared->vulkan_layer, VulkanLayerLoaded() ? 1 : 0);
+      if (!d3d9_hooks_installed.load() && GetModuleHandleW(L"d3d9.dll")) EnsureD3D9Hooks(true);
+      if (!opengl_hook_installed.load() && GetModuleHandleW(L"opengl32.dll")) EnsureOpenGLHook(true);
+    }
     PollOverlayHotkeys(shared);
     const bool expanded = Expanded(shared);
     if (expanded && !previous_expanded) keyboard_owned = true;
@@ -1578,7 +1823,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartOverlay(void* parameter) {
   while (callbacks.load()) Sleep(1);
   VulkanHostDisconnected();
   ClearBarrierTracking();
-  { std::lock_guard lock(graphics_mutex); renderer.Reset(); }
+  { std::lock_guard lock(graphics_mutex); renderer.Reset(); d3d9_renderer.Reset(); opengl_renderer.Reset(); }
   InterlockedExchange(&shared->ready, 0);
   if (host) CloseHandle(host);
   UnmapViewOfFile(shared); CloseHandle(mapping); running = false;

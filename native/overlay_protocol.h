@@ -3,12 +3,19 @@
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace gamemate::overlay {
 constexpr uint32_t kMagic = 0x58474d32;
-constexpr uint32_t kProtocol = 9;
+constexpr uint32_t kProtocol = 11;
+constexpr LONG kApiNone = 0;
+constexpr LONG kApiD3D9 = 9;
+constexpr LONG kApiD3D11 = 11;
+constexpr LONG kApiD3D12 = 12;
+constexpr LONG kApiOpenGL = 20;
+constexpr LONG kApiVulkan = 100;
 constexpr int kMaxWidth = 2560;
 constexpr int kMaxHeight = 2160;
 constexpr int kCaptureMaxEdge = 1920;
@@ -16,6 +23,12 @@ constexpr size_t kCaptureBufferBytes = static_cast<size_t>(kCaptureMaxEdge) * kC
 constexpr unsigned kInputCapacity = 128;
 constexpr int kCursorSize = 24;
 constexpr int kCursorCount = 5;
+inline uint64_t PackHwnd(HWND window) {
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(window));
+}
+inline HWND UnpackHwnd(uint64_t value) {
+  return reinterpret_cast<HWND>(static_cast<uintptr_t>(value));
+}
 enum CursorKind : LONG {
   kCursorArrow = 0,
   kCursorSizeWE = 1,
@@ -105,6 +118,8 @@ struct Shared {
   volatile LONG ime_tsf_reassociations = 0;
   volatile LONG ime_candidate_events = 0;
   volatile LONG ime_candidate_bytes = 0;
+  volatile LONG ime_light_theme = 0;
+  volatile LONG reserved_flags = 0;
   volatile LONG toggle_modifiers = 0;
   volatile LONG toggle_vk = 0;
   volatile LONG mode_modifiers = 0;
@@ -130,6 +145,23 @@ struct CaptureFrame {
   uint32_t reserved = 0;
   unsigned char pixels[kCaptureBufferBytes]{};
 };
+
+// Cross-architecture ABI contract shared verbatim between the x64 host and both
+// x64 and x86 overlay DLLs (ADR 0017). Any layout change must preserve exact
+// fixed-width alignment on both 32-bit and 64-bit MSVC builds.
+static_assert(sizeof(Candidates) == 2320, "Candidates ABI size mismatch across x86/x64");
+static_assert(sizeof(Input) == 296, "Input ABI size mismatch across x86/x64");
+static_assert(offsetof(Input, wparam) == 8, "Input::wparam ABI offset mismatch");
+static_assert(offsetof(Input, lparam) == 16, "Input::lparam ABI offset mismatch");
+static_assert(offsetof(Input, text) == 36, "Input::text ABI offset mismatch");
+static_assert(offsetof(Shared, target_window) == 16, "Shared::target_window ABI offset mismatch");
+static_assert(offsetof(Shared, capture_mapping) == 264, "Shared::capture_mapping ABI offset mismatch");
+static_assert(offsetof(Shared, candidates) == 456, "Shared::candidates ABI offset mismatch");
+static_assert(offsetof(Shared, inputs) == 2776, "Shared::inputs ABI offset mismatch");
+static_assert(offsetof(Shared, pixels) == 40664, "Shared::pixels ABI offset mismatch");
+static_assert(sizeof(Shared) == 40664 + static_cast<size_t>(kMaxWidth) * kMaxHeight * 4, "Shared ABI size mismatch across x86/x64");
+static_assert(offsetof(CaptureFrame, pixels) == 16, "CaptureFrame::pixels ABI offset mismatch");
+static_assert(sizeof(CaptureFrame) == 16 + kCaptureBufferBytes, "CaptureFrame ABI size mismatch across x86/x64");
 
 enum class CapturePixelFormat {
   Bgra8 = 0,
@@ -172,7 +204,8 @@ inline unsigned char LinearToSrgbByte(float v) {
 }
 
 inline bool WriteCaptureFrame(const wchar_t* mapping_name, const void* src_data, int src_width, int src_height,
-                              size_t src_pitch, CapturePixelFormat format, int& out_width, int& out_height) {
+                              size_t src_pitch, CapturePixelFormat format, int& out_width, int& out_height,
+                              bool flip_y = false) {
   if (!mapping_name || !mapping_name[0] || !src_data || src_width <= 0 || src_height <= 0) return false;
   HANDLE map = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mapping_name);
   if (!map) return false;
@@ -214,7 +247,8 @@ inline bool WriteCaptureFrame(const wchar_t* mapping_name, const void* src_data,
   };
 
   for (int dy = 0; dy < dst_h; ++dy) {
-    const int sy = dst_h == src_height ? dy : std::min(src_height - 1, static_cast<int>((static_cast<int64_t>(dy) * src_height) / dst_h));
+    int sy = dst_h == src_height ? dy : std::min(src_height - 1, static_cast<int>((static_cast<int64_t>(dy) * src_height) / dst_h));
+    if (flip_y) sy = src_height - 1 - sy;
     unsigned char* dst_row = frame->pixels + static_cast<size_t>(dy) * static_cast<size_t>(dst_w) * 4;
     if (dst_w == src_width && format == CapturePixelFormat::Bgra8) {
       std::memcpy(dst_row, base + static_cast<size_t>(sy) * src_pitch, static_cast<size_t>(dst_w) * 4);

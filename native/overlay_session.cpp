@@ -3,6 +3,7 @@
 #include <tlhelp32.h>
 #include <objbase.h>
 #include <cstddef>
+#include <cstdio>
 #include <stdexcept>
 #include "include/cef_parser.h"
 #include "game_library.h"
@@ -22,6 +23,12 @@ struct AttachFailure : std::runtime_error {
 std::filesystem::path HookPath() {
   wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
   return std::filesystem::path(path).parent_path() / L"XinGameMate.Overlay.dll";
+}
+std::filesystem::path HookPathX86() {
+  return HookPath().parent_path() / L"XinGameMate.Overlay.x86.dll";
+}
+std::filesystem::path HelperPathX86() {
+  return HookPath().parent_path() / L"XinGameMate.OverlayHelper.x86.exe";
 }
 uintptr_t RemoteModule(DWORD pid, const std::wstring& name, const std::filesystem::path& expected = {}) {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -51,6 +58,7 @@ OverlaySession::OverlaySession(HINSTANCE instance, bool test_mode, std::shared_p
     if (!shortcut_available_[index]) { shortcut_errors_[index] = "快捷键未能注册，请在设置中更换组合或释放占用后重试。"; Log("companion.hotkey_failed", GetLastError()); }
   }
   hotkeys_ = shortcut_available_[0] && shortcut_available_[1];
+  light_theme_ = library_->Preference("companionThemeResolved", "dark") == "light";
   Log("companion.hotkeys_registered", (shortcut_available_[0] ? 1 : 0) | (shortcut_available_[1] ? 2 : 0));
   if (!test_mode_) {
     RAWINPUTDEVICE rid{};
@@ -106,6 +114,10 @@ void OverlaySession::SetShortcut(const std::string& key, const std::string& valu
   hotkeys_ = shortcut_available_[0] && shortcut_available_[1];
   SyncShortcutsToShared();
   Log("companion.hotkey_changed");
+}
+void OverlaySession::SetLightTheme(bool light) {
+  light_theme_ = light;
+  if (shared_) InterlockedExchange(&shared_->ime_light_theme, light ? 1 : 0);
 }
 void OverlaySession::SyncShortcutsToShared() {
   if (!shared_) return;
@@ -265,8 +277,13 @@ bool OverlaySession::MatchesProcess(const GameProcess& target, bool test_target)
   if (error) return false;
   if (test_target) {
     if (!test_mode_) return false;
-    const auto expected = std::filesystem::weakly_canonical(HookPath().parent_path().parent_path().parent_path() / L"Release" / L"overlay_tests.exe", error);
-    return !error && _wcsicmp(path.c_str(), expected.c_str()) == 0;
+    const auto release_root = HookPath().parent_path().parent_path().parent_path() / L"Release";
+    const auto expected64 = std::filesystem::weakly_canonical(release_root / L"overlay_tests.exe", error);
+    if (!error && _wcsicmp(path.c_str(), expected64.c_str()) == 0) return true;
+    error.clear();
+    const auto expected32 = std::filesystem::weakly_canonical(
+        HookPath().parent_path().parent_path().parent_path().parent_path() / L"windows-x86" / L"Release" / L"overlay_tests_x86.exe", error);
+    return !error && _wcsicmp(path.c_str(), expected32.c_str()) == 0;
   }
   for (const auto& confirmed : confirmed_targets_) {
     const auto allowed = std::filesystem::weakly_canonical(confirmed, error);
@@ -313,7 +330,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   Stop();
   if (!same_target) transient_retries_ = 0;
   retry_after_ = 0;
-  attempted_target_ = captured; retry_on_foreground_ = false; diagnostics_ = {}; last_waiting_ = {};
+  attempted_target_ = captured; retry_on_foreground_ = false; vulkan_restart_emitted_ = false; diagnostics_ = {}; last_waiting_ = {};
   interactive_ = interactive;
   if (!GameSessions::IsCurrent(captured)) { std::lock_guard lock(mutex_); error_ = "原游戏进程已变化，请重新唤出。"; return; }
   // Preparing a different companion can activate its desktop window. Return focus
@@ -339,6 +356,7 @@ void OverlaySession::Connect(const GameProcess& captured) {
   }
   shared_->entry_size = MulDiv(44, static_cast<int>(host_ ? host_->CompanionDpi() : GetDpiForWindow(desktop_)), 96);
   shared_->host_pid = GetCurrentProcessId(); shared_->target_window = reinterpret_cast<uint64_t>(foreground);
+  shared_->ime_light_theme = light_theme_ ? 1 : 0;
   SyncShortcutsToShared();
   surface_->SetFrameSink([this](const void* pixels, int width, int height) { PublishFrame(pixels, width, height); });
   attach_started_ = GetTickCount64();
@@ -356,6 +374,112 @@ void OverlaySession::Connect(const GameProcess& captured) {
     catch (const std::exception& reason) { InterlockedExchange(&shared_->alive, 0); std::lock_guard lock(mutex_); phase_ = "failed"; error_ = reason.what(); failure_stage_ = "prepare"; failure_code_ = ERROR_GEN_FAILURE; LogState("overlay.attach_failed", failure_code_); }
   });
 }
+void OverlaySession::AttachX86(DWORD pid, const std::wstring& mapping_name, uint64_t created) {
+  const auto helper = HelperPathX86();
+  const auto dll = HookPathX86();
+  if (!std::filesystem::is_regular_file(helper) || !std::filesystem::is_regular_file(dll)) {
+    throw AttachFailure("component_file", ERROR_FILE_NOT_FOUND, "32 位原生覆盖组件缺失，请重新构建或恢复程序文件。");
+  }
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  HANDLE read_end = nullptr, write_end = nullptr;
+  if (!CreatePipe(&read_end, &write_end, &sa, 0)) {
+    throw AttachFailure("load_component", GetLastError(), "无法创建 32 位覆盖辅助通信通道。");
+  }
+  SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+
+  std::wstring cmd = L"\"" + helper.wstring() + L"\" --pid " + std::to_wstring(pid) +
+                     L" --created " + std::to_wstring(created) + L" --mapping \"" + mapping_name + L"\"";
+  STARTUPINFOW si{sizeof(si)};
+  si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  si.hStdOutput = write_end;
+  si.hStdError = write_end;
+  si.hStdInput = INVALID_HANDLE_VALUE;
+  PROCESS_INFORMATION pi{};
+  const BOOL launched = CreateProcessW(helper.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  CloseHandle(write_end);
+  if (!launched) {
+    const DWORD code = GetLastError();
+    CloseHandle(read_end);
+    throw AttachFailure("load_component", code, "无法启动 32 位覆盖辅助程序，接入未完成。");
+  }
+
+  std::string output;
+  const ULONGLONG deadline = GetTickCount64() + 8000;
+  char chunk[256]{};
+  while (true) {
+    DWORD avail = 0;
+    if (PeekNamedPipe(read_end, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+      DWORD read_bytes = 0;
+      if (ReadFile(read_end, chunk, std::min<DWORD>(avail, sizeof(chunk) - 1), &read_bytes, nullptr) && read_bytes > 0) {
+        if (output.size() < 512) output.append(chunk, read_bytes);
+      }
+    }
+    if (WaitForSingleObject(pi.hProcess, 10) == WAIT_OBJECT_0) {
+      DWORD read_bytes = 0;
+      while (PeekNamedPipe(read_end, nullptr, 0, nullptr, &avail, nullptr) && avail > 0 &&
+             ReadFile(read_end, chunk, std::min<DWORD>(avail, sizeof(chunk) - 1), &read_bytes, nullptr) && read_bytes > 0) {
+        if (output.size() < 512) output.append(chunk, read_bytes);
+      }
+      break;
+    }
+    if (GetTickCount64() >= deadline) {
+      TerminateProcess(pi.hProcess, WAIT_TIMEOUT);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      CloseHandle(read_end);
+      throw AttachFailure("load_component", WAIT_TIMEOUT, "32 位覆盖辅助程序超时，接入未完成。");
+    }
+  }
+  DWORD helper_exit = 0;
+  GetExitCodeProcess(pi.hProcess, &helper_exit);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  CloseHandle(read_end);
+
+  unsigned long tid = 0;
+  unsigned long long param_addr = 0;
+  if (helper_exit == 0 && std::sscanf(output.c_str(), "OK %lu %llx", &tid, &param_addr) == 2 && tid != 0) {
+    remote_parameter_ = reinterpret_cast<void*>(static_cast<uintptr_t>(param_addr));
+    remote_thread_ = OpenThread(SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(tid));
+    return;
+  }
+
+  char stage_buf[64]{};
+  unsigned long err_code = ERROR_GEN_FAILURE;
+  if (std::sscanf(output.c_str(), "ERR %63s %lu", stage_buf, &err_code) == 2) {
+    const std::string stage(stage_buf);
+    const DWORD code = static_cast<DWORD>(err_code);
+    if (stage == "module_identity") {
+      throw AttachFailure("module_identity", code, "游戏仍加载着另一构建目录的 32 位覆盖组件，请退出游戏后重新启动再使用新版伴侣。");
+    }
+    if (stage == "open_process") {
+      throw AttachFailure("open_process", code, "无法取得 32 位游戏接入权限（可能受系统或反作弊保护限制）。请保持游戏原有保护设置；可在主界面查看接入诊断。");
+    }
+    if (stage == "process_identity") {
+      throw AttachFailure("process_identity", code, "原游戏进程已变化，请重新唤出。");
+    }
+    if (stage == "architecture") {
+      throw AttachFailure("architecture", code, "目标游戏程序架构与 32 位覆盖组件不匹配。");
+    }
+    if (stage == "component_file") {
+      throw AttachFailure("component_file", code, "32 位原生覆盖组件缺失，请重新构建或恢复程序文件。");
+    }
+    if (stage == "component_export") {
+      throw AttachFailure("component_export", code, "32 位覆盖组件入口不完整，请重新构建。");
+    }
+    if (stage == "worker_parameter") {
+      throw AttachFailure("worker_parameter", code, "无法为 32 位游戏建立覆盖通道。");
+    }
+    if (stage == "start_worker") {
+      throw AttachFailure("start_worker", code, "无法启动 32 位覆盖组件，接入未完成。");
+    }
+    throw AttachFailure("load_component", code, "当前 32 位程序不允许加载覆盖组件，接入未完成。");
+  }
+  throw AttachFailure("load_component", helper_exit ? helper_exit : ERROR_GEN_FAILURE, "32 位覆盖辅助程序执行失败，接入未完成。");
+}
+
 void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint64_t created) {
   DWORD pid = 0; GetWindowThreadProcessId(target, &pid);
   process_ = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
@@ -372,48 +496,59 @@ void OverlaySession::Attach(HWND target, const std::wstring& mapping_name, uint6
   if (((static_cast<uint64_t>(started.dwHighDateTime) << 32) | started.dwLowDateTime) != created) throw AttachFailure("process_identity", ERROR_INVALID_HANDLE, "原游戏进程已变化，请重新唤出。");
   USHORT machine = 0, native = 0;
   if (!IsWow64Process2(process_, &machine, &native)) throw AttachFailure("architecture", GetLastError(), "无法读取游戏程序架构，接入未完成。");
-  if (machine != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_AMD64) throw AttachFailure("architecture", ERROR_EXE_MACHINE_TYPE_MISMATCH, "当前覆盖组件仅支持 Windows x64 程序。");
-  const auto dll = HookPath();
-  if (!std::filesystem::is_regular_file(dll)) throw AttachFailure("component_file", ERROR_FILE_NOT_FOUND, "原生覆盖组件缺失，请重新构建或恢复程序文件。");
-  RemoteModule(pid, dll.filename().wstring(), dll);
-  const std::wstring path = dll.wstring();
-  const size_t bytes = (path.size() + 1) * sizeof(wchar_t);
-  void* remote_path = VirtualAllocEx(process_, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-  if (!remote_path || !WriteProcessMemory(process_, remote_path, path.c_str(), bytes, nullptr)) { const DWORD code = GetLastError(); if (remote_path) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw AttachFailure("load_parameter", code, "无法准备原生覆盖组件。"); }
-  const auto kernel = GetModuleHandleW(L"kernel32.dll");
-  const auto loader = GetProcAddress(kernel, "LoadLibraryW");
-  HMODULE loader_module = nullptr;
-  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(loader), &loader_module);
-  wchar_t loader_name[MAX_PATH]{}; GetModuleFileNameW(loader_module, loader_name, MAX_PATH);
-  const uintptr_t remote_base = RemoteModule(pid, std::filesystem::path(loader_name).filename().wstring());
-  const auto remote_loader = reinterpret_cast<LPTHREAD_START_ROUTINE>(remote_base + reinterpret_cast<uintptr_t>(loader) - reinterpret_cast<uintptr_t>(loader_module));
-  HANDLE load = remote_base ? CreateRemoteThread(process_, nullptr, 0, remote_loader, remote_path, 0, nullptr) : nullptr;
-  if (!load) { const DWORD code = remote_base ? GetLastError() : ERROR_MOD_NOT_FOUND; VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw AttachFailure("load_component", code, "当前程序不允许加载覆盖组件，接入未完成。"); }
-  const auto wait = WaitForSingleObject(load, 3000); CloseHandle(load);
-  if (wait == WAIT_OBJECT_0) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE);
-  else throw AttachFailure("load_component", wait == WAIT_TIMEOUT ? WAIT_TIMEOUT : GetLastError(), "覆盖组件加载超时，接入未完成。");
-  const uintptr_t module = RemoteModule(pid, dll.filename().wstring(), dll);
-  if (!module) throw AttachFailure("load_component", ERROR_DLL_INIT_FAILED, "覆盖组件未能加载，当前环境尚未通过兼容验证。");
-  HMODULE local = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-  const auto entry = local ? GetProcAddress(local, "StartOverlay") : nullptr;
-  const uintptr_t offset = entry ? reinterpret_cast<uintptr_t>(entry) - reinterpret_cast<uintptr_t>(local) : 0;
-  if (local) FreeLibrary(local);
-  if (!offset) throw AttachFailure("component_export", ERROR_PROC_NOT_FOUND, "覆盖组件入口不完整，请重新构建。");
-  // Derive the random mapping name from its creation, never from a predictable
-  // PID. The worker receives an owned remote copy until it has exited.
-  const size_t name_bytes = (mapping_name.size() + 1) * sizeof(wchar_t);
-  remote_parameter_ = VirtualAllocEx(process_, nullptr, name_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-  if (!remote_parameter_ || !WriteProcessMemory(process_, remote_parameter_, mapping_name.c_str(), name_bytes, nullptr)) throw AttachFailure("worker_parameter", GetLastError(), "无法建立覆盖通道。");
-  remote_thread_ = CreateRemoteThread(process_, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(module + offset), remote_parameter_, 0, nullptr);
-  if (!remote_thread_) throw AttachFailure("start_worker", GetLastError(), "无法启动覆盖组件，接入未完成。");
+  const bool is_x64 = machine == IMAGE_FILE_MACHINE_UNKNOWN && native == IMAGE_FILE_MACHINE_AMD64;
+  const bool is_x86 = machine == IMAGE_FILE_MACHINE_I386 && native == IMAGE_FILE_MACHINE_AMD64;
+  if (!is_x64 && !is_x86) {
+    { std::lock_guard lock(mutex_); target_arch_ = "unsupported"; }
+    throw AttachFailure("architecture", ERROR_EXE_MACHINE_TYPE_MISMATCH, "当前覆盖组件仅支持 Windows x64 与 x86（32 位）程序。");
+  }
+  { std::lock_guard lock(mutex_); target_arch_ = is_x86 ? "x86" : "x64"; }
+  if (is_x86) {
+    AttachX86(pid, mapping_name, created);
+  } else {
+    const auto dll = HookPath();
+    if (!std::filesystem::is_regular_file(dll)) throw AttachFailure("component_file", ERROR_FILE_NOT_FOUND, "原生覆盖组件缺失，请重新构建或恢复程序文件。");
+    RemoteModule(pid, dll.filename().wstring(), dll);
+    const std::wstring path = dll.wstring();
+    const size_t bytes = (path.size() + 1) * sizeof(wchar_t);
+    void* remote_path = VirtualAllocEx(process_, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote_path || !WriteProcessMemory(process_, remote_path, path.c_str(), bytes, nullptr)) { const DWORD code = GetLastError(); if (remote_path) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw AttachFailure("load_parameter", code, "无法准备原生覆盖组件。"); }
+    const auto kernel = GetModuleHandleW(L"kernel32.dll");
+    const auto loader = GetProcAddress(kernel, "LoadLibraryW");
+    HMODULE loader_module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(loader), &loader_module);
+    wchar_t loader_name[MAX_PATH]{}; GetModuleFileNameW(loader_module, loader_name, MAX_PATH);
+    const uintptr_t remote_base = RemoteModule(pid, std::filesystem::path(loader_name).filename().wstring());
+    const auto remote_loader = reinterpret_cast<LPTHREAD_START_ROUTINE>(remote_base + reinterpret_cast<uintptr_t>(loader) - reinterpret_cast<uintptr_t>(loader_module));
+    HANDLE load = remote_base ? CreateRemoteThread(process_, nullptr, 0, remote_loader, remote_path, 0, nullptr) : nullptr;
+    if (!load) { const DWORD code = remote_base ? GetLastError() : ERROR_MOD_NOT_FOUND; VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE); throw AttachFailure("load_component", code, "当前程序不允许加载覆盖组件，接入未完成。"); }
+    const auto wait = WaitForSingleObject(load, 3000); CloseHandle(load);
+    if (wait == WAIT_OBJECT_0) VirtualFreeEx(process_, remote_path, 0, MEM_RELEASE);
+    else throw AttachFailure("load_component", wait == WAIT_TIMEOUT ? WAIT_TIMEOUT : GetLastError(), "覆盖组件加载超时，接入未完成。");
+    const uintptr_t module = RemoteModule(pid, dll.filename().wstring(), dll);
+    if (!module) throw AttachFailure("load_component", ERROR_DLL_INIT_FAILED, "覆盖组件未能加载，当前环境尚未通过兼容验证。");
+    HMODULE local = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    const auto entry = local ? GetProcAddress(local, "StartOverlay") : nullptr;
+    const uintptr_t offset = entry ? reinterpret_cast<uintptr_t>(entry) - reinterpret_cast<uintptr_t>(local) : 0;
+    if (local) FreeLibrary(local);
+    if (!offset) throw AttachFailure("component_export", ERROR_PROC_NOT_FOUND, "覆盖组件入口不完整，请重新构建。");
+    // Derive the random mapping name from its creation, never from a predictable
+    // PID. The worker receives an owned remote copy until it has exited.
+    const size_t name_bytes = (mapping_name.size() + 1) * sizeof(wchar_t);
+    remote_parameter_ = VirtualAllocEx(process_, nullptr, name_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote_parameter_ || !WriteProcessMemory(process_, remote_parameter_, mapping_name.c_str(), name_bytes, nullptr)) throw AttachFailure("worker_parameter", GetLastError(), "无法建立覆盖通道。");
+    remote_thread_ = CreateRemoteThread(process_, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(module + offset), remote_parameter_, 0, nullptr);
+    if (!remote_thread_) throw AttachFailure("start_worker", GetLastError(), "无法启动覆盖组件，接入未完成。");
+  }
   for (unsigned attempt = 0; attempt < 1200 && overlay::Read(shared_->alive); ++attempt) {
     const auto ready = overlay::Read(shared_->ready);
     if (ready == 1) { PostMessageW(window_, WM_APP + 1, 0, 0); return; }
-    if (ready == -1 || WaitForSingleObject(remote_thread_, 0) == WAIT_OBJECT_0) break;
+    if (ready == -1 || (remote_thread_ && WaitForSingleObject(remote_thread_, 0) == WAIT_OBJECT_0)) break;
     Sleep(10);
   }
   const auto code = overlay::Read(shared_->error);
-  DWORD exit_code = STILL_ACTIVE; GetExitCodeThread(remote_thread_, &exit_code);
+  DWORD exit_code = STILL_ACTIVE;
+  if (remote_thread_) GetExitCodeThread(remote_thread_, &exit_code);
   throw AttachFailure("install_hooks", code ? static_cast<DWORD>(code) : exit_code != STILL_ACTIVE && exit_code ? exit_code : WAIT_TIMEOUT, "当前图形呈现路径未能接入，请在主界面查看具体接入诊断。");
 }
 CapturedGameFrame OverlaySession::CaptureGameFrame(HWND fallback_window) {
@@ -574,16 +709,28 @@ void OverlaySession::Poll() {
   // A contended shared buffer must not discard the final, static paint (for
   // example the last resize frame). Republish the view's latest owned pixels.
   if (frame_pending_) surface_->RepublishFrame();
-  bool presenting = false, failed = false; std::string failure_message, failure_stage; int failure_code = 0;
-  { std::lock_guard lock(mutex_); presenting = phase_ == "attached"; failed = phase_ == "failed"; failure_message = error_; failure_stage = failure_stage_; failure_code = failure_code_; }
+  bool presenting = false, failed = false; std::string failure_message, failure_stage, arch; int failure_code = 0;
+  { std::lock_guard lock(mutex_); presenting = phase_ == "attached"; failed = phase_ == "failed"; failure_message = error_; failure_stage = failure_stage_; failure_code = failure_code_; arch = target_arch_; }
   if (failed) {
+    const std::string failed_entry = selected_id_;
     const bool visible = visible_; Stop(); if (visible) RequestCollapse(true);
-    std::lock_guard lock(mutex_); phase_ = "failed"; error_ = failure_message; failure_stage_ = failure_stage; failure_code_ = failure_code;
+    {
+      std::lock_guard lock(mutex_); phase_ = "failed"; error_ = failure_message; failure_stage_ = failure_stage; failure_code_ = failure_code; target_arch_ = arch;
+    }
     if (failure_stage == "install_hooks" && (failure_code == ERROR_TIMEOUT || failure_code == WAIT_TIMEOUT) && transient_retries_ < 3) {
       ++transient_retries_;
       retry_after_ = GetTickCount64() + 2500;
     } else {
       retry_after_ = 0;
+    }
+    if (compatibility_observed_ && !failed_entry.empty()) {
+      if (failure_stage == "architecture" && arch == "unsupported") {
+        compatibility_observed_(failed_entry, {CompatibilityObservationKind::DeterministicUnsupported, 0, "unsupported", IsCurrentProcessElevated(), "unsupported_arch", ""});
+      } else if (failure_stage == "unsupported_vulkan_x86") {
+        compatibility_observed_(failed_entry, {CompatibilityObservationKind::DeterministicUnsupported, 0, "x86", IsCurrentProcessElevated(), "unsupported_vulkan_x86", ""});
+      } else if (failure_stage == "open_process" && failure_code == ERROR_ACCESS_DENIED) {
+        compatibility_observed_(failed_entry, {CompatibilityObservationKind::DeterministicUnsupported, 0, arch, IsCurrentProcessElevated(), "protected_process", ""});
+      }
     }
     return;
   }
@@ -595,34 +742,55 @@ void OverlaySession::Poll() {
     std::lock_guard lock(mutex_);
     if (phase_ != "failed") { phase_ = "failed"; error_ = "游戏内覆盖绘制失败。"; failure_stage_ = "render"; failure_code_ = failure; LogState("overlay.render_failed", failure); }
   }
+  std::optional<CompatibilityObservation> presented_obs;
+  std::string presented_entry;
+  std::pair<std::string, DWORD> vulkan_restart_notify{"", 0};
   {
     std::lock_guard lock(mutex_);
-    if ((phase_ == "attaching" || phase_ == "waiting") && overlay::Read(shared_->presents) > 0 && !failure) {
+    const LONG api = overlay::Read(shared_->api);
+    const LONG calls = overlay::Read(shared_->present_calls);
+    const LONG presents = overlay::Read(shared_->presents);
+    const LONG queue_source = overlay::Read(shared_->queue_source);
+    const LONG queue_pending = overlay::Read(shared_->queue_pending);
+    const bool has_vk_runtime = overlay::Read(shared_->vulkan_runtime) != 0;
+    const bool has_vk_layer = overlay::Read(shared_->vulkan_layer) != 0;
+
+    if ((phase_ == "attaching" || phase_ == "waiting") && presents > 0 && !failure) {
       phase_ = "attached"; error_.clear(); failure_stage_.clear(); failure_code_ = 0; transient_retries_ = 0; retry_after_ = 0;
       ShowWindow(desktop_, SW_HIDE); visibility_changed_(foreground_ && visible_ && !collapsed_); LogState("overlay.presenting");
+      if (!selected_id_.empty() && api > 0) {
+        presented_entry = selected_id_;
+        presented_obs = CompatibilityObservation{CompatibilityObservationKind::Presented, static_cast<int>(api), target_arch_, IsCurrentProcessElevated(), "", ""};
+      }
+    } else if ((phase_ == "attaching" || phase_ == "waiting") && !failure && !calls && has_vk_runtime && !has_vk_layer && target_arch_ == "x86" && presentation_wait_ >= 2500) {
+      phase_ = "failed";
+      failure_stage_ = "unsupported_vulkan_x86";
+      failure_code_ = ERROR_NOT_SUPPORTED;
+      error_ = "检测到 32 位 Vulkan 游戏，当前版本暂不支持 32 位 Vulkan 覆盖。";
+      LogState("overlay.unsupported_vulkan_x86", ERROR_NOT_SUPPORTED);
+    } else if ((phase_ == "attaching" || phase_ == "waiting") && !failure && !calls && has_vk_runtime && !has_vk_layer && target_arch_ != "x86" && presentation_wait_ >= 2000) {
+      const bool entering = failure_stage_ != "vulkan_restart";
+      phase_ = "waiting";
+      failure_stage_ = "vulkan_restart";
+      failure_code_ = 0;
+      error_ = "检测到 Vulkan 游戏首次运行，已为您准备好伴侣配置。正常退出并重开一次游戏即可显示悬浮入口。";
+      if (entering) {
+        last_waiting_ = {api, calls, presents, queue_source, queue_pending, failure, overlay::Read(shared_->error)};
+        LogState("overlay.vulkan_restart_required", 0);
+      }
+      if (!vulkan_restart_emitted_ && attempted_target_ && !selected_id_.empty()) {
+        vulkan_restart_emitted_ = true;
+        vulkan_restart_notify = {selected_id_, attempted_target_->pid};
+      }
     } else if (phase_ == "attaching" && presentation_wait_ > 8000) {
       phase_ = "waiting"; failure_code_ = WAIT_TIMEOUT;
-      const LONG api = overlay::Read(shared_->api);
-      const LONG calls = overlay::Read(shared_->present_calls);
-      const LONG presents = overlay::Read(shared_->presents);
-      const LONG queue_source = overlay::Read(shared_->queue_source);
-      const LONG queue_pending = overlay::Read(shared_->queue_pending);
       failure_stage_ = queue_pending ? "presentation_queue" : calls ? "first_frame" : "presentation_entry";
       error_ = queue_pending ? "已收到游戏画面，正在等待可确认的呈现队列。" : "覆盖组件已加载，正在等待游戏呈现画面。";
-      if (!calls && overlay::Read(shared_->vulkan_runtime) && !overlay::Read(shared_->vulkan_layer))
-        error_ = "检测到 Vulkan 运行库，但本次游戏没有预加载伴侣 Layer。配置就绪后，请正常退出并重开这款游戏一次。";
       last_waiting_ = {api, calls, presents, queue_source, queue_pending, failure, overlay::Read(shared_->error)};
       LogState("overlay.presentation_waiting", WAIT_TIMEOUT);
     } else if (phase_ == "waiting" && !failure) {
-      const LONG api = overlay::Read(shared_->api);
-      const LONG calls = overlay::Read(shared_->present_calls);
-      const LONG presents = overlay::Read(shared_->presents);
-      const LONG queue_source = overlay::Read(shared_->queue_source);
-      const LONG queue_pending = overlay::Read(shared_->queue_pending);
       failure_stage_ = queue_pending ? "presentation_queue" : calls ? "first_frame" : "presentation_entry";
       error_ = queue_pending ? "已收到游戏画面，正在等待可确认的呈现队列。" : "覆盖组件已加载，正在等待游戏呈现画面。";
-      if (!calls && overlay::Read(shared_->vulkan_runtime) && !overlay::Read(shared_->vulkan_layer))
-        error_ = "检测到 Vulkan 运行库，但本次游戏没有预加载伴侣 Layer。配置就绪后，请正常退出并重开这款游戏一次。";
       const bool changed = api != last_waiting_.api || (calls > 0) != (last_waiting_.calls > 0) ||
           presents != last_waiting_.presents || queue_source != last_waiting_.queue_source ||
           queue_pending != last_waiting_.queue_pending || failure != last_waiting_.render_error;
@@ -631,6 +799,10 @@ void OverlaySession::Poll() {
         LogState("overlay.waiting_updated", WAIT_TIMEOUT);
       }
     }
+  }
+  if (presented_obs && compatibility_observed_) compatibility_observed_(presented_entry, *presented_obs);
+  if (vulkan_restart_notify.second && vulkan_restart_needed_) {
+    vulkan_restart_needed_(vulkan_restart_notify.first, vulkan_restart_notify.second);
   }
   overlay::Input input;
   InterlockedExchange(&shared_->ime_requested, surface_->text_input_active() ? 1 : 0);
@@ -658,6 +830,8 @@ std::string OverlaySession::Status() {
   {
     std::lock_guard lock(mutex_); result->SetString("phase", phase_); result->SetString("error", error_);
     result->SetString("failureStage", failure_stage_); result->SetInt("failureCode", failure_code_);
+    result->SetString("targetArch", target_arch_);
+    result->SetBool("vulkanRestartRequired", failure_stage_ == "vulkan_restart");
   }
   result->SetString("entryId", selected_id_);
   result->SetInt("targetPid", attempted_target_ ? attempted_target_->pid : 0);

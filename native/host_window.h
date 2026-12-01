@@ -44,6 +44,7 @@ class HostWindow {
   const CompanionSettings& settings() const { return settings_; }
   const std::string& settings_error() const { return settings_error_; }
   void ToggleMaximize();
+  void ApplyTheme(bool light);
   void ResolveClose(const std::string& action, bool remember);
   void SetDraggableRegions(const std::vector<CefDraggableRegion>& regions);
   void RequestQuit();

@@ -108,11 +108,12 @@ HRESULT Renderer::UpdateCandidates(Shared& shared, const RECT& client, UINT dpi)
   if (!ReadCandidates(shared, snapshot, &frame)) return S_OK;
   const auto bounds = CandidateBounds(shared, snapshot, dpi, client);
   const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
-  if (candidate_frame_ == frame && candidate_dpi_ == dpi && candidate_width_ == width && candidate_height_ == height) return S_OK;
-  candidates_ = snapshot; candidate_frame_ = frame; candidate_dpi_ = dpi; candidate_width_ = width; candidate_height_ = height;
+  const bool light = Read(shared.ime_light_theme) != 0;
+  if (candidate_frame_ == frame && candidate_dpi_ == dpi && candidate_width_ == width && candidate_height_ == height && candidate_light_ == light) return S_OK;
+  candidates_ = snapshot; candidate_frame_ = frame; candidate_dpi_ = dpi; candidate_width_ = width; candidate_height_ = height; candidate_light_ = light;
   candidate_view_.Reset(); candidate_texture_.Reset();
   if (!snapshot.count || width <= 0 || height <= 0) return S_OK;
-  const auto pixels = CandidateBitmap(snapshot, dpi, width, height);
+  const auto pixels = CandidateBitmap(snapshot, dpi, width, height, light);
   if (pixels.empty()) return E_OUTOFMEMORY;
   D3D11_TEXTURE2D_DESC desc{}; desc.Width = width; desc.Height = height; desc.MipLevels = desc.ArraySize = 1;
   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_IMMUTABLE; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -212,7 +213,7 @@ HRESULT Renderer::Draw(IDXGISwapChain* chain, Shared& shared) {
   if (FAILED(hr)) return hr;
   ComPtr<ID3D11RenderTargetView> target;
   if (FAILED(hr = device_->CreateRenderTargetView(buffer.Get(), nullptr, &target))) return hr;
-  const HWND root_window = reinterpret_cast<HWND>(shared.target_window);
+  const HWND root_window = UnpackHwnd(shared.target_window);
   SwapChainTarget target_info{};
   if (!ResolveSwapChainTarget(chain, root_window, target_info)) return S_FALSE;
   RECT client{};

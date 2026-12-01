@@ -33,8 +33,15 @@ import type {
   ModelsListResponse,
 } from './host';
 import { SafeMarkdown } from './SafeMarkdown';
+import { ImageLightbox, providerLabel } from './UiPrimitives';
 
 const MAX_TURN_ATTACHMENTS = 5;
+
+const QUICK_PROMPTS = [
+  '当前进度卡关路线怎么走？',
+  '推荐针对当前阶段的配装与打法',
+  '帮我整理当前游戏待办和备忘录重点',
+] as const;
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -46,25 +53,14 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-const PROVIDER_LABELS: Record<string, string> = {
-  deepseek: 'DeepSeek',
-  glm: '智谱 GLM',
-  qwen: '通义千问',
-  doubao: '豆包 / 火山方舟',
-};
-
 const STAGE_LABELS: Record<string, string> = {
-  preparing: '正在读取当前游戏记录…',
-  summarizing: '对话较长，正在整理较早对话摘要…',
+  preparing: '正在读取游戏记录…',
+  summarizing: '正在整理对话摘要…',
   searching: '正在联网检索攻略…',
   answering: '正在生成回答…',
 };
 
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : '操作未能完成，请重试。';
-
-function providerLabel(provider: string): string {
-  return PROVIDER_LABELS[provider] ?? (provider || '模型');
-}
 
 function formatShortTime(iso: string): string {
   if (!iso) return '';
@@ -893,11 +889,25 @@ export function CompanionAi({
           </div>
         ) : turns.length === 0 ? (
           <div className="ai-empty-state">
-            <Sparkles size={22} className="companion-ai-icon" />
+            <Sparkles size={20} className="companion-ai-icon" />
             <h3>关于「{gameName}」，想问什么？</h3>
-            <p>每次提问会自动附带当前游戏的完整待办与备忘录；涉及攻略自动联网检索并附真实来源，查询本机记录则直接作答。</p>
-            {recordsCount === 0 && (
-              <p className="ai-empty-records-hint">当前游戏暂无待办或备忘录，你仍可直接提问，AI 会结合游戏名称与实时攻略解答。</p>
+            <p>{recordsCount !== null && recordsCount > 0 ? `已关联本游戏 ${recordsCount} 条记录，按需自动联网检索。` : '结合当前游戏名称与实时联网攻略作答。'}</p>
+            {!passive && !modelBlockedReason && (
+              <div className="ai-quick-prompts" role="group" aria-label="快捷提问">
+                {QUICK_PROMPTS.map(prompt => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="ai-quick-chip"
+                    onClick={() => {
+                      setDraft(prompt);
+                      composerRef.current?.focus();
+                    }}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
             )}
           </div>
         ) : (
@@ -970,12 +980,6 @@ export function CompanionAi({
                         </button>
                       )}
                     </header>
-
-                    {turn.skippedHistoryImages && (
-                      <p className="ai-history-skip-note" role="status">
-                        <ImageOff size={11} />当前纯文本模型仅读取历史文字，不回看旧截图。
-                      </p>
-                    )}
 
                     {showProgress && (
                       <div className="ai-stage-row" role="status">
@@ -1118,7 +1122,7 @@ export function CompanionAi({
               className="ai-composer-input"
               aria-label="输入 AI 提问"
               rows={2}
-              placeholder={modelBlockedReason ? '请先在主界面配置可用的联网大模型…' : '提问攻略、配装或结合截图分析…（可点击截图或 Ctrl+V 贴图，Enter 发送）'}
+              placeholder={modelBlockedReason ? '请先在主界面配置模型…' : '问攻略、配装或贴图…'}
               value={draft}
               disabled={sending}
               onChange={event => setDraft(event.target.value)}
@@ -1232,27 +1236,7 @@ export function CompanionAi({
         </div>
       )}
 
-      {lightbox && (
-        <div
-          className="ai-lightbox-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-label="查看大图"
-          onClick={() => setLightbox(null)}
-        >
-          <div className="ai-lightbox-card" onClick={event => event.stopPropagation()}>
-            <header className="ai-lightbox-head">
-              <span>{lightbox.width} × {lightbox.height}</span>
-              <button type="button" className="icon-button" aria-label="关闭大图" onClick={() => setLightbox(null)}>
-                <X size={14} />
-              </button>
-            </header>
-            <div className="ai-lightbox-body">
-              <img src={lightbox.url} alt="游戏截图大图" />
-            </div>
-          </div>
-        </div>
-      )}
+      {lightbox && <ImageLightbox image={lightbox} onClose={() => setLightbox(null)} />}
     </section>
   );
 }

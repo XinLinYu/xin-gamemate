@@ -77,7 +77,7 @@ In-game typing works smoothly with both built-in Windows IMEs and popular third-
       <br />
       <strong>🌐 Built-In Guide Browser</strong>
       <br />
-      <sub>Search Baidu, Bing, Google, Bilibili, YouTube, and Xiaoheihe with your game's name pre-filled. Opens mobile-friendly pages by default, with one-click desktop toggle and zoom per tab.</sub>
+      <sub>Search Baidu, Bing, Google, Bilibili, YouTube, and Xiaoheihe with your game's name pre-filled. Opens desktop pages by default with a sticky one-click mobile toggle and custom page zoom.</sub>
     </td>
     <td align="center" width="33%">
       <img src="docs/assets/screenshots/companion-ai.png" alt="In-Game Companion: AI Assistant with Screenshot Q&A" />
@@ -93,9 +93,9 @@ In-game typing works smoothly with both built-in Windows IMEs and popular third-
 
 ### 📺 Widescreen Video & Click-Through Companion Mode
 
-Want to keep a boss guide or farming video running while you play? Simply drag the companion wider and switch the tab to Desktop view. Clicking fullscreen inside video sites fills only the companion window instead of taking over your entire display.
+Want to keep a boss guide or farming video running while you play? Simply drag the companion wider (or toggle Mobile view anytime when reading vertically — your preference sticks across tabs and restarts). Clicking fullscreen inside video sites fills only the companion window instead of taking over your entire display.
 
-Press `Ctrl + Alt + M` to toggle **Companion Mode** — the navigation bar and controls fade away, leaving only a subtle corner indicator while all mouse clicks pass straight through to your game. Sign in once inside the built-in browser and your session is shared cleanly across every game.
+Press `Ctrl + Alt + M` to toggle **Companion Mode** — the navigation bar and controls fade away, leaving only an ultra-thin centered top pill (keeping corner web controls unobstructed) while all mouse clicks pass straight through to your game. Sign in once inside the built-in browser and your session is shared cleanly across every game.
 
 <p align="center">
   <img src="docs/assets/screenshots/companion-passive.jpg" alt="In-Game Companion in Widescreen Click-Through Companion Mode" width="880" />
@@ -107,7 +107,7 @@ Press `Ctrl + Alt + M` to toggle **Companion Mode** — the navigation bar and c
 
 - **All your games in one place**: Auto-discover installed Steam games with covers and titles in one click, or manually add any desktop game or shortcut from other platforms.
 - **Fast browsing & quick actions**: Switch between a borderless poster wall and compact list view, pin your current favorites, filter by source, or press `Ctrl + K` to jump anywhere from the Command Palette.
-- **Plan between sessions**: Open any game entry offline to update your to-do list, organize memos, or revisit past AI conversations and guide citations.
+- **Automatic compatibility tracking & offline hub**: Automatically records verified status and detected graphics APIs as you play, while letting you open any game entry offline to update to-dos, memos, and past AI conversations.
 
 <p align="center">
   <img src="docs/assets/screenshots/game-detail.png" alt="Game Details and Per-Game Notes Workspace" width="900" />
@@ -129,7 +129,7 @@ Your API keys are encrypted locally using Windows built-in data protection and a
 
 ### 🎨 Light & Dark Themes, Custom Shortcuts & Seamless Updates
 
-- **Independent theme choices**: Dark mode by default, plus Light and Follow System — configurable separately for the main window and the in-game companion.
+- **Independent native-synced themes**: Dark mode by default, plus Light and Follow System — configurable separately for the main window and the in-game companion, with native window borders and in-game IME candidate panels synced in real time.
 - **Record your own hotkeys**: Customize every global shortcut with real-time conflict detection.
 - **Quiet auto-updates**: Checks for new official releases on launch, verifies integrity in the background, and lets you upgrade in place while keeping every game entry, note, and setting intact.
 
@@ -141,12 +141,12 @@ Your API keys are encrypted locally using Windows built-in data protection and a
 
 ## Download & Quick Start
 
-Download the latest release (**`v1.2.0`**) from the [**GitHub Releases page**](https://github.com/XinLinYu/xin-gamemate/releases/latest):
+Download the latest release (**`v1.3.0`**) from the [**GitHub Releases page**](https://github.com/XinLinYu/xin-gamemate/releases/latest):
 
 | Package | Filename | Best For |
 | :--- | :--- | :--- |
-| **Standard Installer (Recommended)** | `XinGameMate-Setup-1.2.0-x64.exe` | Most players: installs to your user folder **without admin privileges**, creates shortcuts, and supports automatic in-place upgrades |
-| **Portable Archive** | `XinGameMate-1.2.0-portable-x64.zip` | Players who prefer a standalone zip: extract anywhere and run, sharing the same local profile |
+| **Standard Installer (Recommended)** | `XinGameMate-Setup-1.3.0-x64.exe` | Most players: installs to your user folder **without admin privileges**, creates shortcuts, and supports automatic in-place upgrades |
+| **Portable Archive** | `XinGameMate-1.3.0-portable-x64.zip` | Players who prefer a standalone zip: extract anywhere and run, sharing the same local profile |
 
 > [!TIP]
 > **Windows SmartScreen Notice**  
@@ -156,7 +156,7 @@ Download the latest release (**`v1.2.0`**) from the [**GitHub Releases page**](h
 
 - **OS**: Windows 11 (64-bit, version 21H2 or newer)
 - **Runtime**: Self-contained — no extra runtimes or external browsers required
-- **Supported Games**: Most 64-bit DirectX 11, DirectX 12, and Vulkan games *(games with strict anti-cheat, 32-bit executables, or certain exclusive fullscreen modes may not display the overlay)*
+- **Supported Games**: Most 64-bit and 32-bit DirectX 9, DirectX 11, DirectX 12, OpenGL, and 64-bit Vulkan games *(self-contained with no separate helper install; games with strict kernel anti-cheat or 32-bit Vulkan may not display the overlay)*
 
 ### Quick Start in 4 Steps
 
@@ -204,11 +204,11 @@ Download the latest release (**`v1.2.0`**) from the [**GitHub Releases page**](h
 
 **Q: Why doesn't the overlay show up when my game or Steam was launched by a game booster or as Administrator?**  
 A: For safety, Xin GameMate runs with standard user privileges by default, so Windows prevents it from attaching to elevated processes. When an elevated game or Steam client is detected, Xin GameMate alerts you automatically:
-- **Recommended**: Restart Steam or the game with normal privileges (supports DirectX 11, DirectX 12, and Vulkan).
-- **On-demand Elevation**: If your game or booster requires administrator rights, click **Restart as Administrator** in the top banner or under *Settings → Privileges* for a temporary elevated session (works with elevated DX11/DX12 games; elevated Vulkan games still require normal privileges due to OS security boundaries). Once you fully quit the app, normal privileges are automatically restored on next launch.
+- **Recommended**: Restart Steam or the game with normal privileges (supports all DirectX 9, DirectX 11, DirectX 12, OpenGL, and Vulkan games).
+- **On-demand Elevation**: If your game or booster requires administrator rights, click **Restart as Administrator** in the top banner or under *Settings → Privileges* for a temporary elevated session (works with elevated DX9/DX11/DX12/OpenGL games; elevated Vulkan games still require normal privileges due to OS security boundaries). Once you fully quit the app, normal privileges are automatically restored on next launch.
 
 **Q: Why didn't the overlay appear on my very first launch of a Vulkan game?**  
-A: To avoid interfering with unrelated apps, Xin GameMate only activates Vulkan support for imported games after confirming them. Simply close and reopen that Vulkan game once after its first run.
+A: To avoid interfering with unrelated apps, Xin GameMate only activates Vulkan support for imported games after confirming them. On first launch, Xin GameMate shows a subtle system tray notice once registration finishes — simply close and reopen that Vulkan game once to enable the overlay.
 
 **Q: How do I reopen the main window after closing it to the tray?**  
 A: Double-click the Xin GameMate icon in your Windows system tray (bottom-right corner), or right-click it to quit completely. You can customize the close button behavior anytime in Settings.

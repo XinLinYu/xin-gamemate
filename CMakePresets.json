@@ -12,12 +12,21 @@
         "CEF_ROOT": "${sourceDir}/.deps/cef-media",
         "CEF_DEBUG_INFO_FLAG": "/Z7"
       }
+    },
+    {
+      "name": "windows-x86",
+      "displayName": "Windows x86 / MSVC / Overlay & Helper",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "Win32",
+      "binaryDir": "${sourceDir}/out/build/windows-x86"
     }
   ],
   "buildPresets": [
-    { "name": "windows-x64", "configurePreset": "windows-x64", "configuration": "Release", "jobs": 4 }
+    { "name": "windows-x64", "configurePreset": "windows-x64", "configuration": "Release", "jobs": 4 },
+    { "name": "windows-x86", "configurePreset": "windows-x86", "configuration": "Release", "jobs": 4 }
   ],
   "testPresets": [
-    { "name": "windows-x64", "configurePreset": "windows-x64", "configuration": "Release", "output": { "outputOnFailure": true } }
+    { "name": "windows-x64", "configurePreset": "windows-x64", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "windows-x86", "configurePreset": "windows-x86", "configuration": "Release", "output": { "outputOnFailure": true } }
   ]
 }

@@ -1,0 +1,3 @@
+LIBRARY XinGameMate.Overlay.x86.dll
+EXPORTS
+  StartOverlay

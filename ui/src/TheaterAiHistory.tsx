@@ -10,24 +10,13 @@ import {
   LoaderCircle,
   Sparkles,
   Trash2,
-  X,
 } from 'lucide-react';
 import { callHost } from './host';
 import type { AiConversation, AiTurn } from './host';
 import { SafeMarkdown } from './SafeMarkdown';
-
-const PROVIDER_LABELS: Record<string, string> = {
-  deepseek: 'DeepSeek',
-  glm: '智谱 GLM',
-  qwen: '通义千问',
-  doubao: '豆包 / 火山方舟',
-};
+import { ImageLightbox, providerLabel } from './UiPrimitives';
 
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : '操作未能完成，请重试。';
-
-function providerLabel(provider: string): string {
-  return PROVIDER_LABELS[provider] ?? (provider || '模型');
-}
 
 function formatShortTime(iso: string): string {
   if (!iso) return '';
@@ -57,14 +46,6 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
   const copyTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => () => { window.clearTimeout(copyTimer.current); }, []);
-  useEffect(() => {
-    if (!lightbox) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setLightbox(null);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lightbox]);
 
   const loadTurns = useCallback(async (conversationId: string, showSpinner = false) => {
     if (!conversationId) {
@@ -92,8 +73,11 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
         : (list[0]?.id ?? '');
       setSelectedId(nextId);
       selectedIdRef.current = nextId;
-      if (nextId) await loadTurns(nextId);
-      else setTurns([]);
+      if (!nextId) {
+        setTurns([]);
+        return;
+      }
+      await loadTurns(nextId);
     } catch (reason) {
       setError(errorText(reason));
     } finally {
@@ -156,8 +140,11 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
       const nextId = remaining[0]?.id ?? '';
       setSelectedId(nextId);
       selectedIdRef.current = nextId;
-      if (nextId) await loadTurns(nextId, true);
-      else setTurns([]);
+      if (!nextId) {
+        setTurns([]);
+        return;
+      }
+      await loadTurns(nextId, true);
     } catch (reason) {
       setError(errorText(reason));
     } finally {
@@ -169,7 +156,7 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
     return (
       <div className="dialog-empty" role="status" aria-busy="true">
         <LoaderCircle size={20} className="spin" />
-        <p>正在加载 AI 对话历史…</p>
+        <p>正在加载 AI 对话…</p>
       </div>
     );
   }
@@ -186,9 +173,9 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
 
       {conversations.length === 0 ? (
         <div className="theater-ai-empty">
-          <Sparkles size={22} />
-          <h3>还没有这个游戏的 AI 对话记录</h3>
-          <p>进入游戏后在伴侣窗口「AI」页发起提问，完整对话与来源引用会自动同步到这里供随时回看。</p>
+          <Sparkles size={20} />
+          <h3>暂无 AI 对话</h3>
+          <p>游戏内在伴侣「AI」页发起的提问与来源引用会同步至此。</p>
         </div>
       ) : (
         <>
@@ -223,7 +210,7 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
                 className="text-button theater-ai-delete"
                 onClick={() => setConfirmDelete(true)}
               >
-                <Trash2 size={13} />删除这组对话
+                <Trash2 size={13} />删除对话
               </button>
             )}
           </div>
@@ -232,8 +219,8 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
             <div className="theater-ai-delete-confirm" role="alertdialog" aria-label="确认删除对话">
               <p>
                 {selectedConv.generating
-                  ? `「${selectedConv.title}」正在伴侣窗口生成回答，删除将立即中断本次生成并永久移除记录。`
-                  : `确定删除对话「${selectedConv.title}」吗？删除后无法恢复。`}
+                  ? `「${selectedConv.title}」正在生成回答，删除将立即中断并移除记录。`
+                  : `删除对话「${selectedConv.title}」？删除后无法恢复。`}
               </p>
               <div>
                 <button type="button" className="secondary-button" disabled={deleting} onClick={() => setConfirmDelete(false)}>取消</button>
@@ -246,9 +233,9 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
 
           {selectedConv && (
             <div className="theater-ai-meta-bar">
-              <span>只读回看 · {selectedConv.turnCount} 轮问答{selectedConv.updatedAt ? ' · 更新于 ' + formatShortTime(selectedConv.updatedAt) : ''}</span>
+              <span>{selectedConv.turnCount} 轮问答{selectedConv.updatedAt ? ' · 更新于 ' + formatShortTime(selectedConv.updatedAt) : ''}</span>
               {selectedConv.generating && (
-                <span className="ai-turn-badge streaming"><LoaderCircle size={11} className="spin" />伴侣生成中…</span>
+                <span className="ai-turn-badge streaming"><LoaderCircle size={11} className="spin" />生成中…</span>
               )}
             </div>
           )}
@@ -256,16 +243,16 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
           {loadingTurns ? (
             <div className="dialog-empty" role="status">
               <LoaderCircle size={18} className="spin" />
-              <p>正在加载问答内容…</p>
+              <p>正在加载问答…</p>
             </div>
           ) : turns.length === 0 ? (
-            <p className="record-empty">这组对话还没有提问记录。</p>
+            <p className="record-empty">暂无提问记录</p>
           ) : (
             <div className="ai-turns theater-ai-turns">
               {selectedConv?.hasSummary && (
                 <div className="ai-summary-notice">
                   <History size={12} />
-                  <span>此对话已自动整理较早对话摘要，下方展示完整原始历史。</span>
+                  <span>较早轮次已生成对话摘要，下方展示完整原文。</span>
                 </div>
               )}
               {turns.map(turn => (
@@ -305,15 +292,9 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
                         </span>
                       )}
                       {turn.status === 'completed' && turn.sources.length === 0 && (
-                        <span className="ai-turn-badge local-only" title="本轮未触发外部联网，基于当时游戏记录与模型知识回答">未联网</span>
+                        <span className="ai-turn-badge local-only" title="本轮未触发外部联网，基于游戏记录与模型知识回答">未联网</span>
                       )}
                     </header>
-
-                    {turn.skippedHistoryImages && (
-                      <p className="ai-history-skip-note">
-                        <ImageOff size={11} />本轮使用纯文本模型，仅读取历史文字，未回看旧截图。
-                      </p>
-                    )}
 
                     {turn.reasoning && (
                       <details className="ai-reasoning">
@@ -332,7 +313,7 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
 
                     {turn.sources.length > 0 && (
                       <div className="ai-sources" aria-label="来源引用">
-                        <span className="ai-sources-label"><Globe size={11} />来源 ({turn.sources.length}) · 点击复制链接</span>
+                        <span className="ai-sources-label"><Globe size={11} />来源 ({turn.sources.length})</span>
                         <div className="ai-sources-list">
                           {turn.sources.map((source, idx) => {
                             const isCopied = copiedUrl === source.url;
@@ -363,27 +344,7 @@ export function TheaterAiHistory({ gameId }: { gameId: string }) {
           )}
         </>
       )}
-      {lightbox && (
-        <div
-          className="ai-lightbox-modal is-main-window"
-          role="dialog"
-          aria-modal="true"
-          aria-label="查看大图"
-          onClick={() => setLightbox(null)}
-        >
-          <div className="ai-lightbox-card" onClick={event => event.stopPropagation()}>
-            <header className="ai-lightbox-head">
-              <span>{lightbox.width} × {lightbox.height}</span>
-              <button type="button" className="icon-button" aria-label="关闭大图" onClick={() => setLightbox(null)}>
-                <X size={14} />
-              </button>
-            </header>
-            <div className="ai-lightbox-body">
-              <img src={lightbox.url} alt="游戏截图大图" />
-            </div>
-          </div>
-        </div>
-      )}
+      {lightbox && <ImageLightbox image={lightbox} mainWindow onClose={() => setLightbox(null)} />}
     </section>
   );
 }

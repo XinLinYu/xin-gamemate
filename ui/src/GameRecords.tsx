@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Check, ChevronDown, CircleAlert, FileText, ListTodo, LoaderCircle, Plus, Trash2 } from 'lucide-react';
 import type { GameRecord } from './host';
 import { useRecords } from './records';
@@ -12,8 +12,10 @@ export function GameRecords({ gameId, passive = false }: { gameId: string; passi
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [justSaved, setJustSaved] = useState(false);
   const todoInput = useRef<HTMLInputElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
+  const hadDrafts = useRef(false);
   const record = records.find(item => item.id === selected);
   const draft = state.drafts[selected];
   const unsaved = Object.values(state.drafts).filter(item => item.error || item.conflict).length;
@@ -23,6 +25,19 @@ export function GameRecords({ gameId, passive = false }: { gameId: string; passi
   const todos = records.filter(item => item.kind === 'todo' && !item.completed);
   const memos = records.filter(item => item.kind === 'memo');
   const open = (id: string) => { setSelected(id); setConfirmDelete(false); setDeleteError(''); };
+
+  useEffect(() => {
+    if (saving || pending > 0) {
+      hadDrafts.current = true;
+      setJustSaved(false);
+      return;
+    }
+    if (!hadDrafts.current || unsaved > 0) return;
+    hadDrafts.current = false;
+    setJustSaved(true);
+    const timer = window.setTimeout(() => setJustSaved(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [saving, pending, unsaved]);
 
   function addTodo() {
     if (!todo.trim()) return;
@@ -53,9 +68,7 @@ export function GameRecords({ gameId, passive = false }: { gameId: string; passi
         <input type="checkbox" aria-label={(item.completed ? '恢复待办：' : '完成待办：') + item.title} checked={item.completed} disabled={passive || status?.conflict}
           onChange={event => store.edit(item.id, { completed: event.target.checked })} />
         <span className="todo-check-visual" aria-hidden="true">
-          <svg width="10" height="10" viewBox="0 0 14 14" fill="none">
-            <path d="M2.5 7.2L5.6 10.3L11.5 3.8" stroke="#ffffff" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
+          <Check size={11} strokeWidth={2.75} />
         </span>
       </span>
       <button type="button" className="record-todo-title" disabled={passive} onClick={() => open(item.id)} title="编辑待办">
@@ -64,6 +77,8 @@ export function GameRecords({ gameId, passive = false }: { gameId: string; passi
       </button>
     </li>;
   }
+
+  const showStatusPill = unsaved > 0 || saving || pending > 0 || justSaved;
 
   return <section className="records-panel" aria-label="游戏记录" data-entry-id={gameId}>
     {state.error && <div className="records-load-error" role="alert"><CircleAlert size={16} /><span>{state.error}</span>{!state.removed && <button type="button" className="text-button" onClick={() => { void store.load(); }}>重新加载</button>}</div>}
@@ -99,28 +114,26 @@ export function GameRecords({ gameId, passive = false }: { gameId: string; passi
         </div>
       </section> : <footer className="record-editor-footer">
         <span className="record-save-state" role="status">
-          {draft?.saving ? <><LoaderCircle size={13} className="spin" />正在保存</> : draft ? !record.title.trim() && !record.body.trim() && !record.revision ? '开始输入，自动保存' : '尚未保存' : <><Check size={13} />已保存</>}
+          {draft?.saving ? <><LoaderCircle size={13} className="spin" />正在保存</> : draft ? !record.title.trim() && !record.body.trim() && !record.revision ? '输入即自动保存' : '尚未保存' : <><Check size={13} />已保存</>}
         </span>
         <button type="button" ref={deleteButton} className="text-button record-delete" disabled={passive || !!draft?.saving} onClick={() => { setConfirmDelete(true); setDeleteError(''); }}>
           <Trash2 size={14} />删除{record.kind === 'todo' ? '待办' : '备忘录'}
         </button>
       </footer>}
     </div> : state.loaded ? <div className="records-overview">
-      <div className="records-topbar">
-        <span className="flat-section-label" style={{ margin: 0 }}>记录工作区</span>
-        <div className={'records-status' + (!unsaved && !saving && !pending ? ' is-synced' : '')} role="status">
-          {unsaved ? <><CircleAlert size={13} />{unsaved} 条未保存</> : saving ? <><LoaderCircle size={13} className="spin" />正在保存</> : pending ? <><FileText size={13} />{pending} 条草稿待保存</> : <><Check size={13} />已自动保存</>}
-        </div>
-      </div>
-
       <section className="records-group" aria-label="待办事项">
-        <header><h2><ListTodo size={16} />待办事项<span>{todos.length}</span></h2></header>
+        <header>
+          <h2><ListTodo size={15} />待办事项<span>{todos.length}</span></h2>
+          {showStatusPill && <div className={'records-status' + (justSaved && !unsaved && !saving && !pending ? ' is-synced' : '')} role="status">
+            {unsaved ? <><CircleAlert size={13} />{unsaved} 条未保存</> : saving ? <><LoaderCircle size={13} className="spin" />正在保存</> : pending ? <><FileText size={13} />{pending} 条待保存</> : <><Check size={13} />已保存</>}
+          </div>}
+        </header>
         {!passive && <form className="record-add-todo" onSubmit={event => { event.preventDefault(); addTodo(); }}>
-          <input ref={todoInput} aria-label="新待办内容" placeholder="添加一件待办事项，回车即存…" value={todo} onChange={event => setTodo(event.target.value)}
+          <input ref={todoInput} aria-label="新待办内容" placeholder="添加待办，回车即存…" value={todo} onChange={event => setTodo(event.target.value)}
             onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault(); }} />
           <button type="submit" className="icon-button" aria-label="添加待办" title="添加待办" disabled={!todo.trim()}><Plus size={16} /></button>
         </form>}
-        {todos.length ? <ul className="record-todos">{todos.map(todoRow)}</ul> : <p className="record-empty">{completed.length ? '当前待办已全部完成' : '暂无待办事项'}</p>}
+        {todos.length ? <ul className="record-todos">{todos.map(todoRow)}</ul> : <p className="record-empty">{completed.length ? '待办已全部完成' : '暂无待办事项'}</p>}
         {!!completed.length && <details className="records-completed">
           <summary><ChevronDown size={13} />已完成<span>{completed.length}</span></summary>
           <ul className="record-todos">{completed.map(todoRow)}</ul>
@@ -129,8 +142,8 @@ export function GameRecords({ gameId, passive = false }: { gameId: string; passi
 
       <section className="records-group" aria-label="备忘录">
         <header>
-          <h2><FileText size={16} />备忘录<span>{memos.length}</span></h2>
-          <button type="button" className="text-button" disabled={passive} onClick={() => open(store.create('memo'))}><Plus size={14} />新建备忘录</button>
+          <h2><FileText size={15} />备忘录<span>{memos.length}</span></h2>
+          {memos.length > 0 && <button type="button" className="text-button" disabled={passive} onClick={() => open(store.create('memo'))}><Plus size={14} />新建</button>}
         </header>
         {memos.length ? <ul className="record-memos">
           {memos.map(item => <li key={item.id}>
@@ -142,7 +155,10 @@ export function GameRecords({ gameId, passive = false }: { gameId: string; passi
               <span className="record-memo-preview">{item.body ? item.body.replace(/\s+/g, ' ').slice(0, 120) : '点击开始记录…'}</span>
             </button>
           </li>)}
-        </ul> : <div className="record-memos-empty"><FileText size={16} /><p>还没有备忘录，点击右上角新建。</p></div>}
+        </ul> : passive ? <p className="record-empty">暂无备忘录</p> : <button type="button" className="record-memos-empty record-memos-empty-btn" onClick={() => open(store.create('memo'))}>
+          <Plus size={15} />
+          <span>新建备忘录</span>
+        </button>}
       </section>
     </div> : null}
   </section>;

@@ -30,6 +30,7 @@
 #include "vulkan_integration.h"
 #include "web_client.h"
 #include "app_updater.h"
+#include "compatibility.h"
 #include "process_privilege.h"
 
 namespace gamemate {
@@ -145,7 +146,7 @@ class AssetFactory final : public CefSchemeHandlerFactory {
   IMPLEMENT_REFCOUNTING(AssetFactory);
 };
 
-CefRefPtr<CefDictionaryValue> EntryJson(const GameEntry& entry) {
+CefRefPtr<CefDictionaryValue> EntryJson(const GameEntry& entry, LocalData* data = nullptr) {
   auto result = CefDictionaryValue::Create();
   result->SetString("id", entry.id);
   result->SetString("name", entry.name);
@@ -153,14 +154,20 @@ CefRefPtr<CefDictionaryValue> EntryJson(const GameEntry& entry) {
   result->SetString("cover", entry.cover.empty() ? "" : "/assets/covers/" + entry.cover + "?v=" + entry.metadata_at);
   result->SetBool("imported", entry.imported);
   result->SetBool("pinned", entry.pin_order > 0);
-  // Importing or dispatching a launch is not evidence of overlay compatibility.
-  result->SetString("compatibility", "unverified");
+  // Observed per-entry local compatibility verdict (defaults to "unverified" until observed).
+  std::string compat_status = "unverified";
+  if (entry.imported && data) {
+    try {
+      compat_status = ResolveCompatibility(data->ReadEntry(entry.id, kCompatibilityDataKey), kVersion).status;
+    } catch (...) {}
+  }
+  result->SetString("compatibility", compat_status);
   return result;
 }
 
-std::string EntriesJson(const std::vector<GameEntry>& entries) {
+std::string EntriesJson(const std::vector<GameEntry>& entries, LocalData* data = nullptr) {
   auto list = CefListValue::Create();
-  for (size_t index = 0; index < entries.size(); ++index) list->SetDictionary(index, EntryJson(entries[index]));
+  for (size_t index = 0; index < entries.size(); ++index) list->SetDictionary(index, EntryJson(entries[index], data));
   auto value = CefValue::Create();
   value->SetList(list);
   return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
@@ -318,7 +325,8 @@ bool ValidParameters(const std::string& method, CefRefPtr<CefDictionaryValue> re
     const auto id = params->GetString("id").ToString();
     if (method.starts_with("data.")) {
       const auto key = params->GetString("key").ToString();
-      if (!IsEntryId(id) || params->GetType("key") != VTYPE_STRING || !IsDataKey(key) || key.starts_with("recognition.") || key == "window.settings" || key == kGuideSessionKey) return false;
+      if (!IsEntryId(id) || params->GetType("key") != VTYPE_STRING || !IsDataKey(key) ||
+          key.starts_with("recognition.") || key.starts_with("compatibility.") || key == "window.settings" || key == kGuideSessionKey) return false;
       if (method == "data.read") return params->GetSize() == 2;
       return params->GetSize() == 3 && params->GetType("value") == VTYPE_STRING && params->GetString("value").ToString().size() <= 49152;
     }
@@ -848,26 +856,26 @@ class ShellClient final : public CefClient,
       auto pending = pending_.extract(query_id);
       if (!pending.empty()) {
         auto output = CefValue::Create();
-        if (entry) output->SetDictionary(EntryJson(*entry));
+        if (entry) output->SetDictionary(EntryJson(*entry, &library_->data()));
         else output->SetNull();
         if (error.empty()) pending.mapped()->Success(CefWriteJSON(output, JSON_WRITER_DEFAULT));
         else pending.mapped()->Failure(500, error);
       }
     } else if (method == "library.list") {
-      callback->Success(EntriesJson(library_->List()));
+      callback->Success(EntriesJson(library_->List(), &library_->data()));
     } else if (method == "library.import") {
       const auto params = dictionary->GetDictionary("params");
       const auto values = params->GetList("ids");
       std::vector<std::string> ids;
       for (size_t index = 0; index < values->GetSize(); ++index) ids.push_back(values->GetString(index).ToString());
-      callback->Success(EntriesJson(library_->Import(ids, params->HasKey("name") ? params->GetString("name").ToString() : "")));
+      callback->Success(EntriesJson(library_->Import(ids, params->HasKey("name") ? params->GetString("name").ToString() : ""), &library_->data()));
       app_.LibraryChanged(); app_.StartMetadata();
     } else if (method == "library.rename" || method == "library.pin") {
       const auto params = dictionary->GetDictionary("params");
       const auto id = params->GetString("id").ToString();
       if (method == "library.rename") library_->Rename(id, params->GetString("name").ToString());
       else library_->Pin(id, params->GetBool("pinned"));
-      callback->Success(EntriesJson(library_->List())); app_.LibraryChanged();
+      callback->Success(EntriesJson(library_->List(), &library_->data())); app_.LibraryChanged();
     } else if (method == "library.directory") {
       library_->OpenDirectory(owner_.handle(), dictionary->GetDictionary("params")->GetString("id").ToString()); callback->Success("{}");
     } else if (method == "library.open") {
@@ -907,10 +915,12 @@ class ShellClient final : public CefClient,
       }
     } else if (method == "library.get") {
       const auto entry = library_->Find(dictionary->GetDictionary("params")->GetString("id").ToString());
-      auto details = EntryJson(entry);
+      const auto compat = ResolveCompatibility(library_->data().ReadEntry(entry.id, kCompatibilityDataKey), kVersion);
+      auto details = EntryJson(entry, &library_->data());
       details->SetString("launchEntry", entry.launch);
-      details->SetString("compatibilityReason", "尚未取得这份游戏安装的完整悬浮验证结果。");
-      details->SetString("compatibilityConditions", "游戏版本、图形接口、显示模式及保护状态均待验证。");
+      details->SetString("compatibility", compat.status);
+      details->SetString("compatibilityReason", compat.reason);
+      details->SetString("compatibilityConditions", compat.conditions);
       auto value = CefValue::Create();
       value->SetDictionary(details);
       callback->Success(CefWriteJSON(value, JSON_WRITER_DEFAULT));
@@ -1328,6 +1338,40 @@ void ShellApp::NotifyPrivilegeMismatch(const std::string& entry_id, DWORD pid) {
     Log("session.privilege_notified", static_cast<int>(pid));
   }
 }
+void ShellApp::NotifyVulkanRestart(const std::string& entry_id, DWORD pid) {
+  if (quitting_ || test_mode_ || !window_ || !pid) return;
+  const auto key = std::make_pair(entry_id, pid);
+  if (vulkan_restart_notified_.contains(key)) return;
+  if (vulkan_restart_notified_.size() >= 64) vulkan_restart_notified_.erase(vulkan_restart_notified_.begin());
+  vulkan_restart_notified_.insert(key);
+  std::wstring display = L"当前游戏";
+  if (!entry_id.empty() && library_) {
+    try {
+      const auto entry = library_->Find(entry_id);
+      const auto wide = CefString(entry.name).ToWString();
+      if (!wide.empty()) display = L"「" + wide + L"」";
+    } catch (...) {}
+  }
+  const std::wstring body = L"已为" + display + L"准备好 Vulkan 伴侣配置，正常退出并重开一次游戏即可在画面内显示悬浮入口。";
+  if (window_->ShowTrayNotification(L"Vulkan 伴侣配置已就绪，请重开游戏一次", body)) {
+    Log("session.vulkan_restart_notified", static_cast<int>(pid));
+  }
+}
+void ShellApp::RecordGameCompatibility(const std::string& entry_id, const CompatibilityObservation& obs) {
+  if (quitting_ || entry_id.empty() || !library_) return;
+  try {
+    const auto existing = library_->data().ReadEntry(entry_id, kCompatibilityDataKey);
+    const auto merged = MergeCompatibilityObservation(existing, obs, kVersion);
+    if (!merged) return;
+    library_->data().WriteEntry(entry_id, kCompatibilityDataKey, *merged);
+    Log("compatibility.updated entry=" + entry_id + " kind=" +
+        (obs.kind == CompatibilityObservationKind::Presented ? "verified" : "unsupported") +
+        " api=" + std::to_string(obs.api) + " arch=" + obs.arch + " reason=" + obs.reason_code);
+    LibraryChanged();
+  } catch (const std::exception&) {
+    Log("compatibility.write_failed");
+  }
+}
 void ShellApp::CancelAiForGame(const std::string& game_id) {
   if (ai_chat_) ai_chat_->CancelForGame(game_id);
   if (drafts_) drafts_->ClearForGame(game_id);
@@ -1600,6 +1644,12 @@ void ShellApp::OnContextInitialized() {
     if (!captured || GameSessions::IsPlatformClient(*captured)) return false;
     return !sessions_->Match(*captured, false).empty();
   });
+  overlay_->SetVulkanRestartHandler([this](const std::string& entry_id, DWORD pid) {
+    NotifyVulkanRestart(entry_id, pid);
+  });
+  overlay_->SetCompatibilityHandler([this](const std::string& entry_id, const CompatibilityObservation& obs) {
+    RecordGameCompatibility(entry_id, obs);
+  });
   PollSessions();
   window_->SetTrayHandler([this](const std::string& action) { TrayCompanion(action); });
   if (EnsureCompanion(std::string(kUiUrl) + "#entry")) {
@@ -1719,6 +1769,7 @@ void ShellApp::ForgetCompanion(const std::string& id) {
   sessions_->Forget(id);
   companion_visibility_.erase(id);
   std::erase_if(privilege_notified_, [&](const auto& item) { return item.first == id; });
+  std::erase_if(vulkan_restart_notified_, [&](const auto& item) { return item.first == id; });
   active_target_.reset();
   pending_token_.clear(); pending_target_.reset(); association_previous_id_.clear();
   if (companion_) companion_->SetAssociation("");
@@ -1747,6 +1798,8 @@ void ShellApp::PollSessions() {
         if (session.id == self->companion_id_) current_exited = session.status == "exited";
         if (session.access_status == "privilege_mismatch" && session.access_pid) {
           self->NotifyPrivilegeMismatch(session.id, session.access_pid);
+        } else if (session.access_status == "protected_process" && session.access_pid) {
+          self->RecordGameCompatibility(session.id, {CompatibilityObservationKind::DeterministicUnsupported, 0, "", IsCurrentProcessElevated(), "protected_process", ""});
         }
       }
       if (current_exited && self->active_target_ && sessions->error().empty() && self->companion_) {
@@ -1821,6 +1874,7 @@ bool ShellApp::RevealForeground(HWND window) {
   if (access.access_status == "protected_process") {
     Log("overlay.access_denied entry=" + access.entry_id + " pid=" + std::to_string(target->pid),
         static_cast<int>(access.error ? access.error : ERROR_ACCESS_DENIED));
+    RecordGameCompatibility(access.entry_id, {CompatibilityObservationKind::DeterministicUnsupported, 0, "", IsCurrentProcessElevated(), "protected_process", ""});
     throw std::runtime_error("当前游戏进程拒绝访问（可能受系统或反作弊保护限制），暂无法接入游戏内伴侣。");
   }
   const auto matches = sessions_->Match(*target);
@@ -1992,8 +2046,17 @@ std::string ShellApp::SoftwareSettings() {
   auto value = CefValue::Create(); value->SetDictionary(result); return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
 }
 void ShellApp::SetSoftwareSetting(const std::string& key, const std::string& value) {
-  if ((key == "toggleShortcut" || key == "modeShortcut") && overlay_) overlay_->SetShortcut(key, value);
-  else library_->SetPreference(key, value);
+  if ((key == "toggleShortcut" || key == "modeShortcut") && overlay_) {
+    overlay_->SetShortcut(key, value);
+    return;
+  }
+  library_->SetPreference(key, value);
+  if (key == "mainThemeResolved" && window_) window_->ApplyTheme(value == "light");
+  if (key == "companionThemeResolved") {
+    const bool light = value == "light";
+    if (companion_) companion_->ApplyTheme(light);
+    if (overlay_) overlay_->SetLightTheme(light);
+  }
 }
 
 void ShellApp::SetWebVisible(bool visible) {

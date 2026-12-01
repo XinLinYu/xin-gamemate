@@ -22,13 +22,23 @@ try {
 } finally { Pop-Location }
 Push-Location $projectRoot
 try {
+    & $cmakeExe --preset windows-x86
+    $configure86Exit = $LASTEXITCODE
+    if ($configure86Exit -ne 0) { throw "x86 overlay CMake configure failed ($configure86Exit)." }
+    & $cmakeExe --build --preset windows-x86
+    $build86Exit = $LASTEXITCODE
+    if ($build86Exit -ne 0) { throw "x86 overlay build failed ($build86Exit)." }
+    $ctestExe = Join-Path (Split-Path $cmakeExe) 'ctest.exe'
+    & $ctestExe --preset windows-x86
+    $test86Exit = $LASTEXITCODE
+    if ($test86Exit -ne 0) { throw "x86 overlay tests failed ($test86Exit)." }
+
     & $cmakeExe --preset windows-x64 "-DPOWERSHELL_EXECUTABLE=$(Join-Path $PSHOME 'pwsh.exe')"
     $configureExit = $LASTEXITCODE
     if ($configureExit -ne 0) { throw "CMake configure failed ($configureExit)." }
     & $cmakeExe --build --preset windows-x64
     $buildExit = $LASTEXITCODE
     if ($buildExit -ne 0) { throw "Native build failed ($buildExit)." }
-    $ctestExe = Join-Path (Split-Path $cmakeExe) 'ctest.exe'
     & $ctestExe --preset windows-x64
     $testExit = $LASTEXITCODE
     if ($testExit -ne 0) { throw "Host policy tests failed ($testExit)." }

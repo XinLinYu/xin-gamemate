@@ -18,7 +18,7 @@ foreach ($f in @($setupExe, $portableZip, $sumsFile)) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Missing release package artifact: $f" }
 }
 
-# Snapshot real user data & real HKCU Vulkan LoaderSettings BEFORE testing (zero-contamination guard!)
+# Snapshot real user data, real HKCU Vulkan LoaderSettings, real Uninstall key & Start Menu BEFORE testing (zero-contamination guard!)
 $realDataDir = Join-Path $env:LOCALAPPDATA 'XinGameMate'
 $realDbMeta = if (Test-Path -LiteralPath (Join-Path $realDataDir 'library.sqlite3')) {
     $item = Get-Item -LiteralPath (Join-Path $realDataDir 'library.sqlite3')
@@ -26,6 +26,16 @@ $realDbMeta = if (Test-Path -LiteralPath (Join-Path $realDataDir 'library.sqlite
 } else { 'ABSENT' }
 $realVkReg = @(Get-ItemProperty -Path 'HKCU:\SOFTWARE\Khronos\Vulkan\LoaderSettings' -ErrorAction SilentlyContinue |
     ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { "$($_.Name)=$($_.Value)" } }) -join ';'
+$uninstKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B48C2E6F-9A7D-4C2B-8E5A-3F1D6C90A7E2}_is1'
+$realUninstReg = if (Test-Path -LiteralPath $uninstKey) {
+    @(Get-ItemProperty -LiteralPath $uninstKey |
+        ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } }) -join ';'
+} else { 'ABSENT' }
+$startMenuPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Xin GameMate.lnk'
+$realStartMenu = if (Test-Path -LiteralPath $startMenuPath) {
+    $smItem = Get-Item -LiteralPath $startMenuPath
+    "$($smItem.Length)|$($smItem.LastWriteTimeUtc.Ticks)"
+} else { 'ABSENT' }
 
 $checks = @()
 function Assert-Check([string]$Name, [bool]$Condition) {
@@ -103,6 +113,8 @@ $portableExe = Join-Path $portableDir 'XinGameMate.exe'
 Assert-Check 'Portable ZIP extracts complete runtime and licenses' (
     (Test-Path -LiteralPath $portableExe) -and
     (Test-Path -LiteralPath (Join-Path $portableDir 'XinGameMate.Overlay.dll')) -and
+    (Test-Path -LiteralPath (Join-Path $portableDir 'XinGameMate.Overlay.x86.dll')) -and
+    (Test-Path -LiteralPath (Join-Path $portableDir 'XinGameMate.OverlayHelper.x86.exe')) -and
     (Test-Path -LiteralPath (Join-Path $portableDir 'XinGameMate.Vulkan.json')) -and
     (Test-Path -LiteralPath (Join-Path $portableDir 'licenses/Vulkan-Headers.txt')) -and
     (Test-Path -LiteralPath (Join-Path $portableDir 'licenses/Chromium-CREDITS.html'))
@@ -139,10 +151,12 @@ $installProc = Start-Process -FilePath $setupExe -ArgumentList @(
 Assert-Check 'Inno Setup silent install succeeds with exit code 0' ($installProc.ExitCode -eq 0)
 $installedExe = Join-Path $isoInstall 'XinGameMate.exe'
 $uninstaller = Join-Path $isoInstall 'unins000.exe'
-Assert-Check 'Installed directory contains app, overlay, Vulkan manifest, licenses, and uninstaller' (
+Assert-Check 'Installed directory contains app, x64/x86 overlay, helper, Vulkan manifest, licenses, and uninstaller' (
     (Test-Path -LiteralPath $installedExe) -and
     (Test-Path -LiteralPath $uninstaller) -and
     (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.Overlay.dll')) -and
+    (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.Overlay.x86.dll')) -and
+    (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.OverlayHelper.x86.exe')) -and
     (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.Vulkan.json')) -and
     (Test-Path -LiteralPath (Join-Path $isoInstall 'licenses/Vulkan-Headers.txt'))
 )
@@ -190,7 +204,8 @@ Set-Content -LiteralPath (Join-Path $isoData 'vulkan/vk_loader_settings.json') -
 $overwriteCheckProc = Start-Process -FilePath $setupExe -ArgumentList @(
     '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
     "/DIR=`"$isoInstall`"", '/TASKS=""',
-    "/DATADIR=`"$isoData`"", '/NOREGISTRY'
+    "/DATADIR=`"$isoData`"", '/NOREGISTRY',
+    "/OLDDIR=`"$isoInstall`"", "/OLDVERSION=`"$version`""
 ) -Wait -PassThru
 Assert-Check 'Same-dir same-major overwrite install succeeds with exit code 0' ($overwriteCheckProc.ExitCode -eq 0)
 $vkAfterOverwrite = Get-Content -LiteralPath (Join-Path $isoData 'vulkan/vk_loader_settings.json') -Raw
@@ -201,7 +216,8 @@ $isoInstallRelocated = Join-Path $scratchRoot 'installed-app-relocated'
 $relocateProc = Start-Process -FilePath $setupExe -ArgumentList @(
     '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
     "/DIR=`"$isoInstallRelocated`"", '/TASKS=""',
-    "/DATADIR=`"$isoData`"", '/NOREGISTRY'
+    "/DATADIR=`"$isoData`"", '/NOREGISTRY',
+    "/OLDDIR=`"$isoInstall`"", "/OLDVERSION=`"$version`""
 ) -Wait -PassThru
 Assert-Check 'Relocated directory upgrade triggers clean uninstall-then-install and succeeds' ($relocateProc.ExitCode -eq 0)
 Start-Sleep -Milliseconds 800
@@ -243,18 +259,20 @@ $installedExe = Join-Path $isoInstall 'XinGameMate.exe'
 $uninstaller = Join-Path $isoInstall 'unins000.exe'
 Set-Content -LiteralPath (Join-Path $isoData 'vulkan/vk_loader_settings.json') -Value $vkSentinelJson -NoNewline
 
-# 5. Locked XinGameMate.Overlay.dll check (simulating running game locking overlay DLL)
-$lockStream = [IO.File]::Open((Join-Path $isoInstall 'XinGameMate.Overlay.dll'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-try {
-    $lockedProc = Start-Process -FilePath $setupExe -ArgumentList @(
-        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
-        "/DIR=`"$isoInstall`"", '/TASKS=""',
-        "/DATADIR=`"$isoData`"", '/NOREGISTRY'
-    ) -Wait -PassThru
-    Assert-Check 'Silent upgrade aborts cleanly when XinGameMate.Overlay.dll is locked by a game' ($lockedProc.ExitCode -ne 0)
-} finally {
-    $lockStream.Close()
-    $lockStream.Dispose()
+# 5. Locked XinGameMate.Overlay.dll & XinGameMate.Overlay.x86.dll checks (simulating running x64/x86 game locking overlay DLL)
+foreach ($overlayName in @('XinGameMate.Overlay.dll', 'XinGameMate.Overlay.x86.dll')) {
+    $lockStream = [IO.File]::Open((Join-Path $isoInstall $overlayName), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $lockedProc = Start-Process -FilePath $setupExe -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+            "/DIR=`"$isoInstall`"", '/TASKS=""',
+            "/DATADIR=`"$isoData`"", '/NOREGISTRY'
+        ) -Wait -PassThru
+        Assert-Check "Silent upgrade aborts cleanly when $overlayName is locked by a game" ($lockedProc.ExitCode -ne 0)
+    } finally {
+        $lockStream.Close()
+        $lockStream.Dispose()
+    }
 }
 
 # 6. Uninstall — Default Preserve Data Mode (no /PURGEDATA)
@@ -264,8 +282,11 @@ $uninstKeep = Start-Process -FilePath $uninstaller -ArgumentList @(
 ) -Wait -PassThru
 Assert-Check 'Silent uninstall (preserve-data default) succeeds' ($uninstKeep.ExitCode -eq 0)
 Start-Sleep -Milliseconds 1200
-Assert-Check 'Uninstall removed installed XinGameMate.exe and XinGameMate.Overlay.dll' (
-    -not (Test-Path -LiteralPath $installedExe) -and -not (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.Overlay.dll'))
+Assert-Check 'Uninstall removed installed XinGameMate.exe, x64/x86 overlay DLLs, and x86 helper' (
+    -not (Test-Path -LiteralPath $installedExe) -and
+    -not (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.Overlay.dll')) -and
+    -not (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.Overlay.x86.dll')) -and
+    -not (Test-Path -LiteralPath (Join-Path $isoInstall 'XinGameMate.OverlayHelper.x86.exe'))
 )
 Assert-Check 'Default uninstall preserved user SQLite, AI attachments, web session, and vulkan/programs.json' (
     (Test-Path -LiteralPath (Join-Path $isoData 'library.sqlite3')) -and
@@ -297,18 +318,25 @@ Assert-Check '/PURGEDATA uninstall completely removed isolated app directory and
     -not (Test-Path -LiteralPath $installedExe) -and -not (Test-Path -LiteralPath $isoData)
 )
 
-# 8. Zero-contamination guard on real user data & real HKCU Vulkan registry
+# 8. Zero-contamination guard on real user data, Vulkan registry, Uninstall key & Start Menu
 $realDbMetaAfter = if (Test-Path -LiteralPath (Join-Path $realDataDir 'library.sqlite3')) {
     $item = Get-Item -LiteralPath (Join-Path $realDataDir 'library.sqlite3')
     "$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
 } else { 'ABSENT' }
 $realVkRegAfter = @(Get-ItemProperty -Path 'HKCU:\SOFTWARE\Khronos\Vulkan\LoaderSettings' -ErrorAction SilentlyContinue |
     ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { "$($_.Name)=$($_.Value)" } }) -join ';'
+$realUninstRegAfter = if (Test-Path -LiteralPath $uninstKey) {
+    @(Get-ItemProperty -LiteralPath $uninstKey |
+        ForEach-Object { $_.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } }) -join ';'
+} else { 'ABSENT' }
+$realStartMenuAfter = if (Test-Path -LiteralPath $startMenuPath) {
+    $smItem = Get-Item -LiteralPath $startMenuPath
+    "$($smItem.Length)|$($smItem.LastWriteTimeUtc.Ticks)"
+} else { 'ABSENT' }
 Assert-Check 'Real %LOCALAPPDATA%\XinGameMate\library.sqlite3 completely untouched' ($realDbMeta -eq $realDbMetaAfter)
 Assert-Check 'Real HKCU\SOFTWARE\Khronos\Vulkan\LoaderSettings completely untouched' ($realVkReg -eq $realVkRegAfter)
-
-$uninstKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B48C2E6F-9A7D-4C2B-8E5A-3F1D6C90A7E2}_is1'
-Assert-Check 'Zero stray Uninstall registry entry remains after isolated uninstall' (-not (Test-Path -LiteralPath $uninstKey))
+Assert-Check 'Real HKCU Uninstall registry entry completely untouched' ($realUninstReg -eq $realUninstRegAfter)
+Assert-Check 'Real Start Menu shortcut completely untouched' ($realStartMenu -eq $realStartMenuAfter)
 
 $reportPath = Join-Path $outputRoot 'installer-verification.json'
 [ordered]@{

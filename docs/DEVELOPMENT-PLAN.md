@@ -1,10 +1,10 @@
 # Xin GameMate 开发待办清单
 
-状态：当前版本 **`v1.2.0`**（正式显示名称 **`Xin GameMate`**，发布者 **`Xinlindeyu`**）。详见 [v1.2.0 发布说明](RELEASE-V1.2.0.md)、[v1.1.0 发布说明](RELEASE-V1.1.0.md) 与 [v1.0.0 发布说明](RELEASE-V1.0.md)。
+状态：当前版本 **`v1.3.0`**（正式显示名称 **`Xin GameMate`**，发布者 **`Xinlindeyu`**）。详见 [v1.3.0 发布说明](RELEASE-V1.3.0.md)、[v1.2.0 发布说明](RELEASE-V1.2.0.md)、[v1.1.0 发布说明](RELEASE-V1.1.0.md) 与 [v1.0.0 发布说明](RELEASE-V1.0.md)。
 
-2026-12-01 路线图收敛与实测回填（`grill-with-docs` 共识，含 [ADR 0017](adr/0017-x86-overlay-helper-and-legacy-backends.md) 与 [ADR 0018](adr/0018-default-desktop-web-view-and-sticky-preference.md)）：
+2026-12-01 `v1.3.0` 兼容阶段 2 与内置浏览器默认桌面版持久视图升级（含 [ADR 0017](adr/0017-x86-overlay-helper-and-legacy-backends.md) 与 [ADR 0018](adr/0018-default-desktop-web-view-and-sticky-preference.md)）：
 - 同步补齐 `v1.2.0` 记录与用户实机／实网验收结论：模块 **02、08、09、12** 及 **`v1.0-4`** 正式收口勾选 `[x]`；模块 **11** 已完成必验服务商 **DeepSeek** 的多轮问答、长对话摘要、来源跳转与多模态截图提问实测，模块 **10 / 11** 因 GLM / Qwen / Doubao 暂缺真实 API Key 仍严守口径保留未勾选 `[ ]`（标记为条件具备时复测，不阻塞新版本迭代）。
-- 确定近期主线与产品边界：跳过 `v1.2.1`，先收口当前开源门面文档（`README.md` / `README_EN.md` / `LICENSE` / 截图）与计划文档，再直进 **`v1.3.0`**（首步落地内置浏览器**默认桌面版视图与全软件持久偏好**，随后推进**兼容阶段 2**：`D3D9 / D3D11 / OpenGL × (x64 + x86)` 覆盖与内置短生命周期 `XinGameMate.OverlayHelper.x86.exe`、D3D9/OpenGL 覆盖层纯净抓帧、Vulkan 首次识别引导优化与**自动判别伴侣兼容状态**；暂不做 32 位 Vulkan）；多平台游戏来源扩展（兼容阶段 3：Epic / Ubisoft Connect / EA App）顺延至 **`v1.4.0`**；中短期维持中文 Windows 11 玩家核心定位（`README_EN.md` 作开源仓库门面，暂不做全量多语言 UI，自定义 OpenAI 兼容模型接入留待后续独立评估）。
+- 完整落地 **`v1.3.0`**：内置攻略浏览器改为默认桌面版（电脑端）并以`软件共享资料`持久记住玩家手切视图（0 标签可切、多标签统一同步）；补齐内置短生命周期 `XinGameMate.OverlayHelper.x86.exe` + `XinGameMate.Overlay.x86.dll` 及 **Direct3D 9 / OpenGL**（x64 + x86）原生覆盖与纯净抓帧；缩短 64 位 Vulkan 首次识别等待至 2 秒并增加单进程单次不抢焦点托盘轻提醒；将主界面与游戏详情的`伴侣兼容状态`升级为基于真实覆盖出图／确定性障碍的本地持久化自动判别（升级新版本自动重置旧版「不支持」重验）。多平台游戏来源扩展（兼容阶段 3：Epic / Ubisoft Connect / EA App）为下一规划版本 **`v1.4.0`**；中短期维持中文 Windows 11 玩家核心定位（`README_EN.md` 作开源仓库门面，暂不做全量多语言 UI，自定义 OpenAI 兼容模型接入留待后续独立评估）。
 
 2026-11-30 `v1.2.0` 竖屏比例化伴侣与移动端网页视图升级（含 [ADR 0016](adr/0016-portrait-proportional-companion-and-mobile-web-view.md)）：
 - 游戏内伴侣窗口全面升级为 `9:16` 竖屏修长形态与右侧默认停靠，按目标游戏画面高度比例自适应（`window.settings` v3），并统一改用目标游戏窗口所在显示器 DPI，彻底解决 4K / 2K / 1080p 画面占比悬殊与多屏 DPI 错配；
@@ -273,9 +273,9 @@
 
 - [x] **竖屏比例化伴侣窗口、目标窗 DPI 基准、双向缩放光标与默认移动端网页视图**（2026-11-30 发布，详见 [v1.2.0 发布说明](RELEASE-V1.2.0.md) 与 [ADR 0016](adr/0016-portrait-proportional-companion-and-mobile-web-view.md)）
 
-### `v1.3.0` 阶段（下一主线版本）
+### `v1.3.0` 阶段（已完成开发与自动化验收，待真实 32 位／OpenGL／D3D9 游戏实测）
 
-- [ ] **兼容阶段 2｜内置浏览器默认桌面版持久视图、32 位（x86）覆盖、Direct3D 9 / OpenGL 后端、Vulkan 首次引导与自动伴侣兼容状态判别**
+- [x] **兼容阶段 2｜内置浏览器默认桌面版持久视图、32 位（x86）覆盖、Direct3D 9 / OpenGL 后端、Vulkan 首次引导与自动伴侣兼容状态判别**
 
   目标：按 [ADR 0018](adr/0018-default-desktop-web-view-and-sticky-preference.md) 与 [ADR 0017](adr/0017-x86-overlay-helper-and-legacy-backends.md)，先将内置攻略浏览器改为默认桌面版且持久记住玩家手切视图模式，再补齐 `D3D9 / D3D11 / OpenGL × (x64 + x86)`（连同现有 x64 `DX12 + Vulkan`）完整实用原生覆盖矩阵，解决《Raging Loop》《BattleBlock Theater》及各类 32 位／OpenGL／老 DX9 正规 Steam 游戏；同步消除首次进入 Vulkan 游戏的 8 秒静默黑洞，并将主界面与游戏详情的`伴侣兼容状态`由静态写死升级为基于真实运行观测的自动判别。
 
@@ -289,6 +289,12 @@
     - 成功完成覆盖首帧呈现（`presents > 0` 且无渲染错误）自动更新为 **`已验证可用`**，并持久化记录观测到的图形接口、架构、是否经由`管理员模式`、验证日期与伴侣版本；
     - `权限不匹配`、Vulkan 首次未重开、加载超时等可恢复／瞬态故障绝不改标「不支持」（也不冲掉已有「已验证可用」）；仅在命中确定性不可兼容障碍（不支持的架构／32 位 Vulkan，或明确非权限不足导致的强反作弊／`进程受保护`拒绝接入）时才自动标为红色 **`不支持`** 并写明原因与观测版本；
     - 永不锁死伴侣入口：伴侣升级至更高版本后，旧版本产生的「不支持」自动回退为「待验证」重新验证；任何时候再次出图成功立刻刷新为「已验证可用」。
+
+  完成日期：2026-12-01（详见 [v1.3.0 发布说明](RELEASE-V1.3.0.md)）。已完成全部代码实现、双架构构建、端到端验证与安装包交付：
+  - **双架构构建与原生 CTest**：`windows-x86` Release（3/3 通过：`native_overlay_protocol_x86`、`native_overlay_d3d9_hooks_x86`、`native_overlay_opengl_hooks_x86`）与 `windows-x64` Release + `tsc --noEmit` / `vite build`（14/14 非前台套件全通过，含新增兼容状态自动判别单测、`native_overlay_d3d9_hooks`、`native_overlay_opengl_hooks` 及真实 64 位宿主跨进程注入 32 位 D3D9 / OpenGL 目标并回读绘制前纯净帧的 34 项 `native_overlay_x86_helper_e2e`）。
+  - **真实 CEF 端到端与自动更新回归**：隔离双重启 CEF 校验 16/16 全通过（验证 `v1.3.0`、0 标签默认桌面版与切移动版、关全标签保持移动版、SQLite `guideWebViewMode=mobile` 重启恢复、`compatibility.status` 前端写拒 400、旧版 `unsupported` 跨版本自动回退 `unverified` 及主界面三态角标实时渲染）；`tests/smoke-updater.mjs` 22/22 全通过。
+  - **界面与原生双主题同步升级**：完成「曜石流光策展画布」全面视觉交互升级（样式按领域拆分至 `ui/src/styles/`，抽出通用组件至 `ui/src/UiPrimitives.tsx`），同步升级覆盖协议至 `v11` 实现 Win32 宿主窗口背景／DWM 边框与游戏内原生 GDI 中文输入法候选框深浅双主题实时同步，并完成全量双架构重编与自动化回归（x86 3/3、x64 非前台 14/14、`tests/smoke-updater.mjs` 22/22）。
+  - **安装包与便携 ZIP 交付验证**：`scripts/package-release.ps1` 产出 `XinGameMate-Setup-1.3.0-x64.exe`（135.14 MB）、`XinGameMate-1.3.0-portable-x64.zip`（186.18 MB）与 `SHA256SUMS.txt`（全部 5 个可执行/DLL 携带 `1.3.0` `VS_VERSION_INFO`）；同步加固 `installer/XinGameMate.iss` 的 `/NOREGISTRY` 隔离边界并在 `scripts/verify-installer.ps1` 取得 37/37 全通过（含 x64 与 x86 覆盖 DLL 双占锁拒绝升级及真实数据、Vulkan 注册表、卸载注册表与开始菜单快捷方式四项零污染校验）。验收边界：真实 32 位／OpenGL／Direct3D 9 游戏（如《Raging Loop》等）现场游玩保留于下方矩阵由用户实机验收。
 
 ### `v1.4.0` 阶段（后续扩展）
 
@@ -334,7 +340,7 @@
 | **DX12 × x64（常规）** | 《Kingdom Rush Vengeance》等 | Steam 启动与覆盖共存、启动期长加载、全流程 | `v1.0` 必验 | **用户实测通过**（2026-12-01） |
 | **DX12 × x64（晚接入 / Agility SDK）** | 《Slay the Spire 2》（Godot 4.5 D3D12）等 | 已创建交换链晚接入、Steam 覆盖层共存、独占全屏 | `v1.0` 必验 | **用户实测通过**（2026-11-27 / 2026-12-01） |
 | **Vulkan × x64** | 本机真实 Vulkan 游戏 | 定向 `LoaderSettings` 首次启用重开、启动器交接 | `v1.0` 必验 | **用户实测通过**（2026-12-01） |
-| **x86 / OpenGL / D3D9** | 《Raging Loop》（x86）等 | 32 位内置辅助接入、OpenGL / D3D9 原生绘制与纯净抓帧 | `v1.3.0` | 排入兼容阶段 2（下一版本） |
+| **x86 / OpenGL / D3D9** | 《Raging Loop》（x86）等 | 32 位内置辅助接入、OpenGL / D3D9 原生绘制与纯净抓帧 | `v1.3.0` | **已实现并通过跨架构自动化验证**（2026-12-01），待用户真实游戏实测 |
 
 ### 4. 独立 Windows 11 安装、升级与卸载验收（对应模块 12 / ADR 0013）
 
@@ -349,4 +355,4 @@
 
 以上清单覆盖已完成的基础与业务模块（01–12，其中 10 / 11 仅 GLM / Qwen / Doubao 缺真实 Key 保留条件复测）、`v1.0` 收口四步、`v1.1.0` 权限诊断与按需管理员模式／TSF 与第三方中文输入法兼容／游戏内快捷键协同触发、`v1.2.0` 竖屏比例化伴侣与移动端网页视图，以及 `v1.3.0` / `v1.4.0` 兼容与多平台扩展专项。中短期继续聚焦中文 Windows 11 玩家核心体验（`README_EN.md` 作开源仓库门面，暂不纳入全量多语言 UI；自定义 OpenAI 兼容协议模型接入留待后续独立评估）。综合搜索、AI 防剧透提示程度控制、攻略片段／图片固定显示、备忘录富文本与图片附件、网页文件下载、账号与云同步、本地备份导出导入、手柄直接操作伴侣、MOD、模拟器专项适配和游戏存档功能继续冻结，不因本清单自动纳入开发。
 
-当前进度：当前版本 **`v1.2.0`**（详见 [v1.2.0 发布说明](RELEASE-V1.2.0.md)、[v1.1.0 发布说明](RELEASE-V1.1.0.md) 与 [v1.0.0 正式版发布说明](RELEASE-V1.0.md)）。下一步先收口开源门面文档（`README.md` / `README_EN.md` / `LICENSE` / 截图）与本轮文档同步，随后直接推进 **`v1.3.0`**（内置浏览器默认桌面版持久视图 + 兼容阶段 2：x86 / Direct3D 9 / OpenGL / Vulkan 首次引导 + 自动判别伴侣兼容状态），其后按规划推进 **`v1.4.0`**（兼容阶段 3：Epic / Ubisoft Connect / EA App）。
+当前进度：当前版本 **`v1.3.0`**（详见 [v1.3.0 发布说明](RELEASE-V1.3.0.md)、[v1.2.0 发布说明](RELEASE-V1.2.0.md)、[v1.1.0 发布说明](RELEASE-V1.1.0.md) 与 [v1.0.0 正式版发布说明](RELEASE-V1.0.0.md)）。`v1.3.0` 全部开发、跨架构自动化测试与安装包验证已完成，待用户使用真实 32 位／OpenGL／D3D9 游戏体验验收；下一规划版本为 **`v1.4.0`**（兼容阶段 3：Epic / Ubisoft Connect / EA App）。

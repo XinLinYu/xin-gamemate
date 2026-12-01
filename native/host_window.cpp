@@ -57,6 +57,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   icon_ = LoadAppIcon(GetSystemMetricsForDpi(SM_CXICON, dpi));
   small_icon_ = LoadAppIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi));
   if (!icon_ || !small_icon_) return false;
+  const bool light_theme = library_->Preference(companion_ ? "companionThemeResolved" : "mainThemeResolved", "dark") == "light";
   WNDCLASSEXW window_class{sizeof(window_class)};
   window_class.style = CS_DBLCLKS;
   window_class.lpfnWndProc = WindowProc;
@@ -64,7 +65,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   window_class.hIcon = icon_;
   window_class.hIconSm = small_icon_;
   window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  background_ = CreateSolidBrush(RGB(12, 16, 24));
+  background_ = CreateSolidBrush(light_theme ? RGB(245, 247, 251) : RGB(9, 12, 18));
   window_class.hbrBackground = background_;
   window_class.lpszClassName = companion_ ? L"XinGameMate.CompanionWindow" : L"XinGameMate.MainWindow";
   if (!RegisterClassExW(&window_class)) {
@@ -91,7 +92,7 @@ bool HostWindow::Create(HINSTANCE instance) {
   if (!hwnd_) { Log("window.create_failed", static_cast<int>(GetLastError())); return false; }
   placement_dpi_ = GetDpiForWindow(hwnd_);
   if (companion_) { surface_ = new OffscreenView(hwnd_); ApplyOpacity(); }
-  const BOOL dark = TRUE;
+  const BOOL dark = light_theme ? FALSE : TRUE;
   DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
   {
     const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
@@ -726,12 +727,24 @@ void HostWindow::ConfirmClose() {
     return;
   }
   const int choice = FramelessMessageBox(hwnd_, tray_available_
-      ? L"是否隐藏到系统托盘？\n\n选择“是”：隐藏窗口，可从托盘恢复。\n选择“否”：彻底退出 Xin GameMate。\n选择“取消”：继续使用。"
-      : L"系统托盘暂不可用，无法隐藏窗口。\n\n是否彻底退出 Xin GameMate？",
+      ? L"隐藏到系统托盘后，进入游戏仍可随时唤出伴侣。\n\n“是”隐藏到托盘，“否”彻底退出。"
+      : L"系统托盘暂不可用，是否彻底退出 Xin GameMate？",
       L"关闭 Xin GameMate", tray_available_ ? MB_YESNOCANCEL : MB_YESNO);
   close_dialog_open_ = false;
   if (tray_available_ && choice == IDYES) Hide();
   else if ((tray_available_ && choice == IDNO) || (!tray_available_ && choice == IDYES)) RequestQuit();
+}
+
+void HostWindow::ApplyTheme(bool light) {
+  if (!hwnd_) return;
+  const BOOL dark = light ? FALSE : TRUE;
+  DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+  HBRUSH next = CreateSolidBrush(light ? RGB(245, 247, 251) : RGB(9, 12, 18));
+  if (!next) return;
+  SetClassLongPtrW(hwnd_, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(next));
+  if (background_) DeleteObject(background_);
+  background_ = next;
+  InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
 void HostWindow::ShowLoadFailure(int code) {

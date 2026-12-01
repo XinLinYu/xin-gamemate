@@ -1,31 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ArrowLeft, ArrowRight, Check, CircleAlert, Download, FolderOpen, Gamepad2, Layers, LoaderCircle, Lock, Minus, MousePointer2, MousePointer2Off, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, CircleAlert, Download, Eye, EyeOff, FolderOpen, LoaderCircle, Minus, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react';
 import appLogo from './assets/xingamemate-icon.png';
 import { callHost } from './host';
 import type { GameEntry, Preferences, SteamStatus } from './host';
-import { monogramInitial, monogramTone } from './ambientColor';
 import { ShortcutList } from './ShortcutSettings';
+import { GameArtwork } from './UiPrimitives';
 
 const STEPS = [
   { id: 1, title: '开始' },
   { id: 2, title: '导入游戏' },
-  { id: 3, title: '伴侣手感' },
-  { id: 4, title: '窗口习惯' },
+  { id: 3, title: '游戏内伴侣' },
+  { id: 4, title: '关闭习惯' },
 ] as const;
 
 type StepId = 1 | 2 | 3 | 4;
-
-function CandidateArtwork({ game }: { game: GameEntry }) {
-  const [failed, setFailed] = useState(false);
-  if (game.cover && !failed) {
-    return <img src={game.cover} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />;
-  }
-  return <span className={'cover-fallback tone-' + monogramTone(game.name)}>
-    <span className="cover-monogram" aria-hidden="true">{monogramInitial(game.name)}</span>
-    <span className="cover-fallback-name">{game.name}</span>
-  </span>;
-}
 
 export function Onboarding({
   trayAvailable,
@@ -51,12 +40,11 @@ export function Onboarding({
   const [importing, setImporting] = useState(false);
   const [pickingManual, setPickingManual] = useState(false);
 
-  // Step 3 interactive companion sandbox
   const [sandboxOpen, setSandboxOpen] = useState(false);
   const [sandboxPassive, setSandboxPassive] = useState(false);
   const [sandboxOpacity, setSandboxOpacity] = useState(92);
+  const [demoDone, setDemoDone] = useState(false);
 
-  // Step 4 close preference
   const [chosenClose, setChosenClose] = useState<Preferences['closeAction']>(
     closeAction === 'ask' && trayAvailable ? 'hide' : closeAction,
   );
@@ -64,7 +52,6 @@ export function Onboarding({
 
   const progressRef = useRef<HTMLElement>(null);
 
-  // Keep sliding active underline synced with active step pill via GPU transform
   useLayoutEffect(() => {
     const nav = progressRef.current;
     if (!nav) return;
@@ -90,14 +77,14 @@ export function Onboarding({
       setDirection(nextDir);
       setStep(target);
     };
-    if (typeof document.startViewTransition === 'function') {
-      const transition = document.startViewTransition(() => flushSync(apply));
-      void transition.finished.finally(() => {
-        delete document.documentElement.dataset.onboardingDir;
-      });
-    } else {
+    if (typeof document.startViewTransition !== 'function') {
       apply();
+      return;
     }
+    const transition = document.startViewTransition(() => flushSync(apply));
+    void transition.finished.finally(() => {
+      delete document.documentElement.dataset.onboardingDir;
+    });
   }
 
   async function scanSteam() {
@@ -197,7 +184,7 @@ export function Onboarding({
         {index > 0 && <span className={'onboarding-step-line' + (step > index ? ' filled' : '')} aria-hidden="true" />}
         <button type="button" data-step={item.id} className={'onboarding-step-pill' + (step === item.id ? ' active' : step > item.id ? ' done' : '')}
           disabled={importing || savingClose} onClick={() => navigateStep(item.id)}>
-          <span className="onboarding-step-badge">{step > item.id ? <Check size={11} strokeWidth={2.5} /> : item.id}</span>
+          <span className="onboarding-step-dot" aria-hidden="true">{step > item.id ? <Check size={10} strokeWidth={2.75} /> : null}</span>
           <span>{item.title}</span>
         </button>
       </div>)}
@@ -206,41 +193,26 @@ export function Onboarding({
     <div className={'onboarding-stage' + (step === 2 ? ' is-full' : '')} key={step} data-dir={direction}>
       {step === 1 && <div className="onboarding-inner onboarding-welcome">
         <div className="onboarding-logo-wrap ob-stagger-1">
-          <img src={appLogo} width={78} height={78} alt="" />
+          <img src={appLogo} width={76} height={76} alt="" />
         </div>
-        <h1 className="ob-stagger-1">欢迎使用 Xin GameMate</h1>
-        <p className="onboarding-lead ob-stagger-2">专注无打扰的游戏伴侣——游玩时随时唤出待办、备忘录与攻略，不切屏、不中断节奏。</p>
-        <div className="onboarding-points ob-stagger-2">
-          <div className="onboarding-point ob-row-1">
-            <Gamepad2 size={18} />
-            <div><strong>本机游戏库统一管理</strong><span>自动发现 Steam 游戏或手动添加任意程序，每款游戏资料彼此独立。</span></div>
-          </div>
-          <div className="onboarding-point ob-row-2">
-            <Layers size={18} />
-            <div><strong>游戏内悬浮伴侣</strong><span>快捷键即时唤出，切入陪伴模式后点击自动穿透回游戏。</span></div>
-          </div>
-          <div className="onboarding-point ob-row-3">
-            <Lock size={18} />
-            <div><strong>本地存储，隐私可控</strong><span>游戏待办、备忘录与攻略会话全部保留在你自己的电脑中。</span></div>
-          </div>
-        </div>
+        <h1 className="ob-stagger-1">Xin GameMate</h1>
+        <p className="onboarding-lead ob-stagger-2">游戏内随时可唤出的攻略、记录与 AI 伴侣。</p>
         <div className="onboarding-actions ob-stagger-3">
-          <button type="button" className="secondary-button" onClick={onFinish}>跳过，直接进入游戏库</button>
-          <button type="button" className="primary-button" onClick={() => navigateStep(2)}>开始快速配置<ArrowRight size={15} /></button>
+          <button type="button" className="secondary-button" onClick={onFinish}>跳过</button>
+          <button type="button" className="primary-button" onClick={() => navigateStep(2)}>导入游戏<ArrowRight size={15} /></button>
         </div>
       </div>}
 
       {step === 2 && <div className="onboarding-inner onboarding-import">
         <div className="onboarding-step-head ob-stagger-1">
           <div>
-            <h2>导入你的首批游戏</h2>
-            <p>勾选本机已安装的 Steam 游戏，或手动添加其他本机游戏程序。</p>
+            <h2>导入你的游戏</h2>
           </div>
           <div className="onboarding-head-meta">
-            {available.length > 0 && <span className="selection-count">已选 {selected.length} / {available.length} 款</span>}
+            {available.length > 0 && <span className="selection-count">已选 {selected.length} / {available.length}</span>}
             {available.length > 0 && <button type="button" className="text-button" disabled={scanning || importing}
               onClick={() => setSelected(allPicked ? [] : available.map(item => item.id))}>
-              {allPicked ? '取消全选' : '全选未导入'}
+              {allPicked ? '取消全选' : '全选'}
             </button>}
           </div>
         </div>
@@ -252,16 +224,16 @@ export function Onboarding({
         </details>}
 
         <div className="onboarding-import-body ob-stagger-2">
-          {scanning ? <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" /><p>正在扫描本机 Steam 游戏库…</p></div> :
+          {scanning ? <div className="dialog-empty" role="status"><LoaderCircle size={24} className="spin" /><p>正在扫描 Steam 安装库…</p></div> :
             candidates.length === 0 ? <div className="dialog-empty">
               <Download size={28} strokeWidth={1.4} />
-              <p>未在本机检测到 Steam 游戏，可手动选择 Steam 库目录或直接添加游戏程序。</p>
+              <p>未检测到本机 Steam 游戏，可手动选择目录或游戏程序。</p>
             </div> : <div className="candidate-list games-grid onboarding-candidate-grid" role="group" aria-label="可导入的 Steam 游戏">
               {candidates.map(game => {
                 const checked = game.imported || selected.includes(game.id);
                 return <button key={game.id} type="button" className="candidate-card" aria-label={game.name} aria-pressed={checked} disabled={importing || game.imported}
                   onClick={() => setSelected(prev => prev.includes(game.id) ? prev.filter(id => id !== game.id) : [...prev, game.id])}>
-                  <span className="game-cover"><CandidateArtwork game={game} /></span>
+                  <span className="game-cover"><GameArtwork game={game} /></span>
                   <span className="candidate-title">{game.name}</span>
                   <span className="game-source">{game.imported ? '已在游戏库' : 'Steam'}</span>
                   <span className="selection-mark" aria-hidden="true"><Check size={13} /></span>
@@ -288,46 +260,50 @@ export function Onboarding({
       {step === 3 && <div className="onboarding-inner onboarding-sandbox">
         <div className="onboarding-step-head ob-stagger-1">
           <div>
-            <h2>提前熟悉游戏内伴侣手感</h2>
-            <p>在下方模拟游戏画面中试一次展开、调节透明度与切换陪伴模式，也可按习惯修改快捷键。</p>
+            <h2>游戏内伴侣</h2>
           </div>
         </div>
 
         <div className={'playground-stage ob-stagger-2' + (sandboxOpen ? ' is-open' : '')}>
           <div className="playground-guide">
-            {!sandboxOpen ? '第 1 步：点击右侧 44 DIP 悬浮入口展开竖屏伴侣' : !sandboxPassive ? '第 2 步：拖动底栏透明度，或点右上角图标切换「陪伴模式」' : '陪伴模式下鼠标点击会直接穿透到游戏，再按快捷键即可恢复操作'}
+            {!sandboxOpen ? '点击右侧悬浮入口展开伴侣' : !sandboxPassive ? '试着调节透明度或进入陪伴模式' : '陪伴模式：画面保持可见，鼠标穿透游戏'}
           </div>
-          {!sandboxOpen ? <button type="button" className="floating-entry playground-orb" aria-label="试着展开模拟伴侣" onClick={() => setSandboxOpen(true)}>
+          {!sandboxOpen ? <button type="button" className="floating-entry playground-orb" aria-label="展开模拟伴侣" onClick={() => setSandboxOpen(true)}>
             <img src={appLogo} width={28} height={28} alt="" />
           </button> : <div className={'playground-hud' + (sandboxPassive ? ' is-passive' : '')} style={{ opacity: sandboxOpacity / 100 }}>
-            {!sandboxPassive && <div className="playground-hud-top">
+            {sandboxPassive ? <div className="playground-hud-passive-bar">
+              <button type="button" className="playground-passive-pill" onClick={() => setSandboxPassive(false)}>
+                <EyeOff size={11} />陪伴中 · 点击恢复操作
+              </button>
+            </div> : <div className="playground-hud-top">
               <div className="playground-hud-tabs">
-                <strong style={{ color: '#74c5ff' }}>记录</strong>
+                <strong className="playground-hud-tab-active">记录</strong>
                 <span>搜索</span>
                 <span>AI</span>
               </div>
-              <div style={{ display: 'flex', gap: '4px' }}>
-                <button type="button" className="icon-button" style={{ width: 24, height: 24, color: '#eef3fb' }} title="切换陪伴模式" onClick={() => setSandboxPassive(true)}><MousePointer2 size={13} /></button>
-                <button type="button" className="icon-button" style={{ width: 24, height: 24, color: '#8b99b0' }} title="收起为悬浮入口" onClick={() => { setSandboxOpen(false); setSandboxPassive(false); }}><Minus size={13} /></button>
+              <div className="playground-hud-actions">
+                <button type="button" className="icon-button playground-hud-btn" title="进入陪伴模式" onClick={() => setSandboxPassive(true)}><Eye size={13} /></button>
+                <button type="button" className="icon-button playground-hud-btn" title="收起为悬浮入口" onClick={() => { setSandboxOpen(false); setSandboxPassive(false); }}><Minus size={13} /></button>
               </div>
             </div>}
             <div className="playground-hud-body">
-              {sandboxPassive ? <div className="playground-hud-passive">
-                <span>陪伴模式已开启：攻略与视频保持可见，操作权完全交回游戏。</span>
-                <button type="button" className="secondary-button" style={{ minHeight: 28, padding: '3px 12px', fontSize: 11.5, color: '#74c5ff', borderColor: 'rgba(116,197,255,0.35)' }} onClick={() => setSandboxPassive(false)}><MousePointer2Off size={13} />返回操作</button>
-              </div> : <div className="playground-hud-notes">
-                <p>默认靠右展开的竖屏伴侣，不遮挡游戏正中央视野。</p>
-                <p>支持四边四角自由拖拉调大小，双击顶栏可一键还原默认竖屏。</p>
-                <p>攻略网页默认移动版单栏阅读，也可按标签页一键切回桌面版。</p>
-              </div>}
+              <div className="playground-demo-card">
+                <button type="button" className={'playground-demo-todo' + (demoDone ? ' is-done' : '')} disabled={sandboxPassive} onClick={() => setDemoDone(v => !v)}>
+                  <span className="playground-demo-box">{demoDone && <Check size={10} strokeWidth={2.8} />}</span>
+                  <span>第三回隐藏支线：翠笠武师</span>
+                </button>
+                <div className="playground-demo-tip">
+                  <Sparkles size={12} />
+                  <span>二阶段落雷可用聚形散气绕后规避</span>
+                </div>
+              </div>
             </div>
             {!sandboxPassive && <div className="playground-hud-foot">
               <div className="playground-hud-opacity">
-                <SlidersHorizontal size={12} style={{ flexShrink: 0 }} />
+                <SlidersHorizontal size={12} className="playground-hud-slider-icon" />
                 <input type="range" min={30} max={100} step={5} value={sandboxOpacity} aria-label="模拟伴侣透明度" onChange={event => setSandboxOpacity(Number(event.target.value))} />
                 <span className="mono">{sandboxOpacity}%</span>
               </div>
-              <span className="playground-hud-hint">30%–100%</span>
             </div>}
           </div>}
         </div>
@@ -345,30 +321,29 @@ export function Onboarding({
       {step === 4 && <div className="onboarding-inner onboarding-close-step">
         <div className="onboarding-step-head ob-stagger-1">
           <div>
-            <h2>关闭主界面时的行为</h2>
-            <p>后续随时可以在设置中调整。</p>
+            <h2>关闭主界面时</h2>
           </div>
         </div>
 
         <div className="onboarding-radio-list ob-stagger-2" role="radiogroup" aria-label="关闭主界面时的行为">
           <button type="button" role="radio" aria-checked={chosenClose === 'hide'} disabled={!trayAvailable} className="onboarding-radio-item ob-row-1" onClick={() => setChosenClose('hide')}>
             <div>
-              <strong>隐藏到系统托盘{trayAvailable && <span className="rec-tag">推荐</span>}</strong>
-              <p>{trayAvailable ? '关闭主窗口后在后台安静待命，进入游戏即可随时唤出伴侣。' : '当前环境系统托盘暂不可用。'}</p>
+              <strong>隐藏到系统托盘</strong>
+              <p>{trayAvailable ? '后台待命，进入游戏随时唤出伴侣。' : '当前环境系统托盘暂不可用。'}</p>
             </div>
             {chosenClose === 'hide' && <Check size={17} />}
           </button>
           <button type="button" role="radio" aria-checked={chosenClose === 'ask'} className="onboarding-radio-item ob-row-2" onClick={() => setChosenClose('ask')}>
             <div>
-              <strong>每次关闭时询问</strong>
-              <p>点击关闭按钮时由你临时选择隐藏到托盘或彻底退出。</p>
+              <strong>每次询问</strong>
+              <p>关闭窗口时临时选择隐藏或退出。</p>
             </div>
             {chosenClose === 'ask' && <Check size={17} />}
           </button>
           <button type="button" role="radio" aria-checked={chosenClose === 'quit'} className="onboarding-radio-item ob-row-3" onClick={() => setChosenClose('quit')}>
             <div>
-              <strong>直接彻底退出</strong>
-              <p>关闭主界面时一并退出游戏内伴侣后台进程。</p>
+              <strong>彻底退出</strong>
+              <p>关闭主界面并退出游戏内伴侣。</p>
             </div>
             {chosenClose === 'quit' && <Check size={17} />}
           </button>
@@ -378,7 +353,7 @@ export function Onboarding({
           <button type="button" className="secondary-button" disabled={savingClose} onClick={() => navigateStep(3)}><ArrowLeft size={14} />上一步</button>
           <button type="button" className="primary-button" disabled={savingClose} onClick={() => { void completeOnboarding(); }}>
             {savingClose && <LoaderCircle size={15} className="spin" />}
-            完成并进入游戏库
+            进入游戏库
           </button>
         </div>
       </div>}

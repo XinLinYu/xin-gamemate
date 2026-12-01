@@ -24,7 +24,7 @@ function check(name, condition) {
 // Synthetic realistic-size installer payload (~1.5 MB) so progress & streaming work realistically.
 const installerBytes = crypto.randomBytes(1536 * 1024);
 const installerSha256 = crypto.createHash('sha256').update(installerBytes).digest('hex');
-const installerName = 'XinGameMate-Setup-1.3.0-x64.exe';
+const installerName = 'XinGameMate-Setup-1.4.0-x64.exe';
 
 let serverMode = 'valid'; // 'valid' | 'tampered' | 'up_to_date'
 let latestHits = 0;
@@ -38,8 +38,8 @@ const server = http.createServer((req, res) => {
     if (serverMode === 'up_to_date') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        tag_name: 'v1.2.0',
-        name: 'Xin GameMate v1.2.0',
+        tag_name: 'v1.3.0',
+        name: 'Xin GameMate v1.3.0',
         draft: false,
         prerelease: false,
         body: 'Current release',
@@ -48,12 +48,12 @@ const server = http.createServer((req, res) => {
       return;
     }
     const payload = {
-      tag_name: 'v1.3.0',
-      name: 'Xin GameMate v1.3.0',
+      tag_name: 'v1.4.0',
+      name: 'Xin GameMate v1.4.0',
       draft: false,
       prerelease: false,
       published_at: '2026-12-01T08:00:00Z',
-      html_url: 'https://github.com/XinLinYu/xin-gamemate/releases/tag/v1.3.0',
+      html_url: 'https://github.com/XinLinYu/xin-gamemate/releases/tag/v1.4.0',
       body: '## 本次更新\n- 支持启动自动检查更新与后台静默下载\n- 底部 Dock 栏新增 Lucide 风格升级入口与 SHA-256 校验\n- 安装程序支持智能覆盖升级与必要时提示卸载重装\n- [外部链接应保持纯文本不可点击](https://example.invalid/evil)',
       assets: [
         {
@@ -188,7 +188,7 @@ try {
   check('Mock release server received latest, SHA256SUMS, and installer requests', latestHits >= 1 && sumsHits >= 1 && binHits >= 1);
 
   const statusResp = await mainCdp.query('update.status');
-  check('update.status returns verified ready payload', statusResp.ok && statusResp.data.status === 'ready' && statusResp.data.latestVersion === '1.3.0' && statusResp.data.sha256 === installerSha256 && statusResp.data.progressPercent === 100);
+  check('update.status returns verified ready payload', statusResp.ok && statusResp.data.status === 'ready' && statusResp.data.latestVersion === '1.4.0' && statusResp.data.sha256 === installerSha256 && statusResp.data.progressPercent === 100);
 
   // Verify exact position: immediately to the RIGHT of the Settings button in bottom dock, with Lucide SVG icon & no overlap
   const dockGeometry = await mainCdp.evaluate(`(() => {
@@ -239,10 +239,10 @@ try {
     const badLinks = m.querySelectorAll('a[href]').length;
     const installBtn = m.querySelector('.update-install-cta');
     return {
-      hasVersions: text.includes('v1.2.0') && text.includes('v1.3.0'),
+      hasVersions: text.includes('v1.3.0') && text.includes('v1.4.0'),
       hasShaBadge: text.includes('SHA-256 已校验'),
       hasNotes: text.includes('支持启动自动检查更新') && text.includes('安装程序支持智能覆盖升级'),
-      hasPolicyNote: text.includes('默认执行覆盖升级') && text.includes('随时取消'),
+      hasPolicyNote: text.includes('覆盖升级将保留游戏库、记录与模型配置'),
       noExternalAnchors: badLinks === 0,
       hasInstallCta: !!installBtn && !installBtn.disabled,
     };
@@ -271,7 +271,7 @@ try {
   await waitFor(`!document.querySelector('dialog.update-modal')`);
   await mainCdp.evaluate(`document.documentElement.dataset.theme = 'dark'`);
   await mainCdp.evaluate(`document.querySelector('.bottom-dock button[title="设置"]').click()`);
-  check('Settings About page displays verified update status and upgrade button', await waitFor(`document.querySelector('.about-update-status.is-ready')?.textContent?.includes('v1.3.0') && !!document.querySelector('.about-upgrade-btn')`));
+  check('Settings About page displays verified update status and upgrade button', await waitFor(`document.querySelector('.about-update-status.is-ready')?.textContent?.includes('v1.4.0') && !!document.querySelector('.about-upgrade-btn')`));
   await mainCdp.evaluate(`document.querySelector('.about-group')?.scrollIntoView({ block: 'end' })`);
   await mainCdp.evaluate(`new Promise(r => setTimeout(r, 250))`);
   await writeFile(path.join(output, 'updater-about.png'), Buffer.from((await mainCdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));

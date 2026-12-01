@@ -6,7 +6,7 @@
 ; explicit user confirmation and cancel option).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #ifndef CleanUninstallBelowVersion
   #define CleanUninstallBelowVersion "1.0.0"
@@ -46,11 +46,12 @@ CloseApplications=no
 RestartApplications=no
 DirExistsWarning=no
 UsePreviousAppDir=yes
-VersionInfoVersion=1.2.0.0
+CreateUninstallRegKey=not IsNoRegistry
+VersionInfoVersion=1.3.0.0
 VersionInfoTextVersion={#MyAppVersion}
 VersionInfoCompany=Xinlindeyu
 VersionInfoProductName=Xin GameMate
-VersionInfoProductVersion=1.2.0.0
+VersionInfoProductVersion=1.3.0.0
 VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoDescription=Xin GameMate 安装程序
 
@@ -66,8 +67,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Xin GameMate"; Filename: "{app}\XinGameMate.exe"
-Name: "{autodesktop}\Xin GameMate"; Filename: "{app}\XinGameMate.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Xin GameMate"; Filename: "{app}\XinGameMate.exe"; Check: not IsNoRegistry
+Name: "{autodesktop}\Xin GameMate"; Filename: "{app}\XinGameMate.exe"; Tasks: desktopicon; Check: not IsNoRegistry
 
 [Run]
 Filename: "{app}\XinGameMate.exe"; Description: "{cm:LaunchProgram,Xin GameMate}"; Flags: nowait postinstall skipifsilent
@@ -149,6 +150,11 @@ begin
       Exit;
     end;
   end;
+end;
+
+function IsNoRegistry(): Boolean;
+begin
+  Result := HasCmdSwitch('/NOREGISTRY');
 end;
 
 function EffectiveDataDir(): string;
@@ -257,26 +263,29 @@ end;
 
 function EnsureFilesUnlocked(const TargetDir: string; IsSilent: Boolean): Boolean;
 var
-  OverlayDll, HostDll, HostExe: string;
-  Locked: Boolean;
+  OverlayDll, OverlayX86Dll, HelperX86Exe, HostDll, HostExe: string;
+  Locked, OverlayLocked: Boolean;
 begin
   Result := True;
   OverlayDll := AddBackslash(TargetDir) + 'XinGameMate.Overlay.dll';
+  OverlayX86Dll := AddBackslash(TargetDir) + 'XinGameMate.Overlay.x86.dll';
+  HelperX86Exe := AddBackslash(TargetDir) + 'XinGameMate.OverlayHelper.x86.exe';
   HostDll := AddBackslash(TargetDir) + 'XinGameMate.dll';
   HostExe := AddBackslash(TargetDir) + 'XinGameMate.exe';
 
   while True do
   begin
-    Locked := IsFileLocked(OverlayDll) or IsFileLocked(HostDll) or IsFileLocked(HostExe);
+    OverlayLocked := IsFileLocked(OverlayDll) or IsFileLocked(OverlayX86Dll);
+    Locked := OverlayLocked or IsFileLocked(HelperX86Exe) or IsFileLocked(HostDll) or IsFileLocked(HostExe);
     if not Locked then Exit;
     if IsSilent then
     begin
       Result := False;
       Exit;
     end;
-    if IsFileLocked(OverlayDll) then
+    if OverlayLocked then
     begin
-      if MsgBox('检测到仍有正在运行的游戏占用了 XinGameMate.Overlay.dll。' + #13#10#13#10 +
+      if MsgBox('检测到仍有正在运行的游戏占用了 Xin GameMate 覆盖组件（XinGameMate.Overlay.dll / XinGameMate.Overlay.x86.dll）。' + #13#10#13#10 +
                 '为避免影响正在游玩的游戏或导致覆盖组件版本错配，请先正常退出对应游戏，再点击「重试」继续；或点击「取消」中止操作。',
                 mbError, MB_RETRYCANCEL) = IDCANCEL then
       begin
@@ -430,6 +439,8 @@ begin
     Result := (OldDir <> '') or (OldUninstaller <> '');
     Exit;
   end;
+
+  if GNoRegistryCleanup then Exit;
 
   if RegKeyExists(HKCU, GM_UNINSTALL_REG_KEY) then
   begin
@@ -621,7 +632,7 @@ begin
   end;
   if not EnsureFilesUnlocked(AppDir, WizardSilent) then
   begin
-    Result := '检测到仍有正在运行的游戏占用 XinGameMate.Overlay.dll，安装已取消。请先关闭游戏后重试。';
+    Result := '检测到仍有正在运行的游戏占用 XinGameMate.Overlay.dll / XinGameMate.Overlay.x86.dll，安装已取消。请先关闭游戏后重试。';
     Exit;
   end;
 end;

@@ -264,6 +264,8 @@ export interface OverlayStatus extends ShortcutPreferences {
   error: string;
   failureStage: string;
   failureCode: number;
+  targetArch?: string;
+  vulkanRestartRequired?: boolean;
   presentCalls: number;
   queueSource: number;
   queuePending: boolean;

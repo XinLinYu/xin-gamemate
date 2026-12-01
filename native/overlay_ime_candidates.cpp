@@ -11,7 +11,7 @@ bool ImeCandidates::UsesOverlay() const {
 void ImeCandidates::Attach(Shared& shared, HIMC context) {
   shared_ = &shared; context_ = context;
   if (pending_update_ && WriteCandidates(shared, pending_)) pending_update_ = false;
-  const UINT dpi = GetDpiForWindow(reinterpret_cast<HWND>(shared.target_window));
+  const UINT dpi = GetDpiForWindow(UnpackHwnd(shared.target_window));
   if (dpi != dpi_) {
     dpi_ = dpi; Candidates candidates;
     if (ReadCandidates(shared, candidates) && candidates.count) Publish(candidates);
